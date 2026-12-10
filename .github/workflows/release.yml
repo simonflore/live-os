@@ -46,4 +46,5 @@ jobs:
       - name: Draft release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/*.tar.gz --draft --title "Live OS ${GITHUB_REF_NAME#v}" --notes "Draft: check before publishing."
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz --draft --title "Live OS ${GITHUB_REF_NAME#v}" --notes "Draft: check before publishing."
