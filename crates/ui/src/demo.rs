@@ -62,7 +62,7 @@ pub fn demo_set() -> Set {
         date: None,
         synced_at: None,
         medley_mode: false,
-        device: "NS4".into(),
+        device: "KEYS".into(),
         entries: vec![
             Entry::Song(a),
             Entry::Song(b),

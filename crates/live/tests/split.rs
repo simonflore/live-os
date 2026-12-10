@@ -239,8 +239,8 @@ fn a_sound_that_plays_keeps_its_host_through_a_brain_restart() {
     rig.stop();
 }
 
-/// With no brain that stays up there is nobody to play the set: the engine ends as failed, so
-/// the supervisor's crash rules apply (a restart, then safe mode).
+/// With no brain that stays up there is nobody to play the set: the engine gives up after three
+/// young deaths and exits with the safe-mode code, so the supervisor goes to safe mode at once.
 #[test]
 fn an_engine_that_can_keep_no_brain_ends_as_failed() {
     let mut rig = Rig::start("no-brain");
@@ -253,6 +253,6 @@ fn an_engine_that_can_keep_no_brain_ends_as_failed() {
     std::fs::remove_file(&sock).unwrap();
     kill(brain);
     let st = wait_for(Duration::from_secs(40), "lived ends", || rig.lived.try_wait().unwrap());
-    assert_eq!(st.code(), Some(1), "{}", rig.log());
+    assert_eq!(st.code(), Some(supervisor::policy::EXIT_SAFE_MODE), "{}", rig.log());
     assert!(rig.log().contains("giving up"), "{}", rig.log());
 }

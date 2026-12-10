@@ -67,7 +67,7 @@ pub struct PerformView {
     /// Nothing before this position.
     pub at_start: bool,
     pub cur_name: String,
-    /// The device program this step sends, "NS4 A:23"; "" when none.
+    /// The device program this step sends, "KEYS A:23"; "" when none.
     pub cur_program: String,
     pub step_no: usize,
     pub step_count: usize,
@@ -286,10 +286,10 @@ mod tests {
         assert_eq!(v.prev_name, "Start of set");
         assert!(!v.prev_is_song && v.at_start);
         assert_eq!(v.cur_name, "Intro");
-        assert_eq!(v.cur_program, "NS4 A:11");
+        assert_eq!(v.cur_program, "KEYS A:11");
         assert_eq!((v.step_no, v.step_count), (1, 6));
         assert_eq!(v.next_name, "Verse");
-        assert_eq!(v.next_hint, "Step 2 of 6 · NS4 A:12");
+        assert_eq!(v.next_hint, "Step 2 of 6 · KEYS A:12");
         assert!(!v.next_is_song && !v.at_end);
         assert_eq!(v.steps[0].state, StepState::Current);
         assert_eq!(v.steps[1].state, StepState::Upcoming);
@@ -349,7 +349,7 @@ mod tests {
         assert_eq!(v.cur_name, "Whole song");
         assert_eq!(v.step_count, 1);
         assert!(v.steps.is_empty());
-        assert_eq!(v.cur_program, "NS4 B:40");
+        assert_eq!(v.cur_program, "KEYS B:40");
     }
 
     #[test]
