@@ -1,0 +1,216 @@
+{
+ "api": 1,
+ "prefixes": [
+  "Piano {layer} "
+ ],
+ "list": {
+  "kind": "piano"
+ },
+ "first": {
+  "name": "PIANO",
+  "at": [
+   0,
+   1
+  ],
+  "graphic": {
+   "type": "list"
+  },
+  "items": [],
+  "knobs": [
+   [
+    "Volume",
+    "Timbre",
+    "KB Touch",
+    "Dyn Comp"
+   ]
+  ]
+ },
+ "tabs": [
+  {
+   "name": "TOUCH",
+   "at": [
+    0,
+    0
+   ],
+   "graphic": {
+    "type": "touch",
+    "touch": "KB Touch",
+    "octave": "Octave"
+   },
+   "items": [
+    {
+     "type": "choice",
+     "field": "KB Touch",
+     "title": "TOUCH",
+     "cols": 3
+    },
+    {
+     "type": "choice",
+     "field": "Octave",
+     "title": "OCTAVE",
+     "cols": 5
+    }
+   ],
+   "knobs": [
+    [
+     "KB Touch",
+     "Octave",
+     "Volume",
+     "Timbre"
+    ]
+   ]
+  },
+  {
+   "name": "PEDAL",
+   "at": [
+    1,
+    1
+   ],
+   "graphic": {
+    "type": "release",
+    "sustain": "Sustain",
+    "soft": "Soft Release",
+    "res": "String Res"
+   },
+   "items": [
+    {
+     "type": "switches",
+     "title": "KEY UP",
+     "fields": [
+      [
+       "Sustain",
+       "Sustain"
+      ],
+      [
+       "Soft Release",
+       "Soft Release"
+      ]
+     ],
+     "cols": 2
+    },
+    {
+     "type": "switches",
+     "title": "ACOUSTICS",
+     "fields": [
+      [
+       "String Res",
+       "String Res"
+      ],
+      [
+       "Pedal Noise",
+       "Pedal Noise"
+      ]
+     ],
+     "cols": 2
+    }
+   ],
+   "knobs": [
+    [
+     "Sustain",
+     "Soft Release",
+     "String Res",
+     "Pedal Noise"
+    ]
+   ]
+  },
+  {
+   "name": "TIMBRE",
+   "at": [
+    0,
+    2
+   ],
+   "graphic": {
+    "type": "eq",
+    "timbre": "Timbre"
+   },
+   "items": [
+    {
+     "type": "choice",
+     "field": "Timbre",
+     "title": "TIMBRE",
+     "cols": 3
+    },
+    {
+     "type": "choice",
+     "field": "Unison",
+     "title": "UNISON",
+     "cols": 4
+    }
+   ],
+   "knobs": [
+    [
+     "Timbre",
+     "Unison",
+     "Volume",
+     "Dyn Comp"
+    ]
+   ]
+  },
+  {
+   "name": "DYN COMP",
+   "at": [
+    0,
+    3
+   ],
+   "graphic": {
+    "type": "comp",
+    "amount": "Dyn Comp"
+   },
+   "items": [
+    {
+     "type": "choice",
+     "field": "Dyn Comp",
+     "title": "DYN COMP",
+     "cols": 4
+    }
+   ],
+   "knobs": [
+    [
+     "Dyn Comp",
+     "Volume",
+     "Timbre",
+     "KB Touch"
+    ]
+   ]
+  },
+  {
+   "name": "OUT",
+   "at": [
+    0,
+    4
+   ],
+   "graphic": {
+    "type": "out",
+    "level": "Volume",
+    "zone": "KB Zone"
+   },
+   "items": [
+    {
+     "type": "choice",
+     "field": "KB Zone",
+     "title": "KB ZONE",
+     "cols": 6
+    },
+    {
+     "type": "knob",
+     "field": "Volume",
+     "title": "LEVEL"
+    }
+   ],
+   "knobs": [
+    [
+     "Volume",
+     "KB Zone",
+     "Octave",
+     "Sustain"
+    ]
+   ]
+  }
+ ],
+ "knobs": [
+  "Volume",
+  "Timbre",
+  "KB Touch",
+  "Dyn Comp"
+ ]
+}

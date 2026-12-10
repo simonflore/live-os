@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Gigmeister
+// What the screens are given to show: one struct per kind of row, tile or card. Everything in them is
+// worked out in Rust (src/view.rs, src/sound.rs, ...); app.slint and widgets.slint only place it.
+
+// A step of the song that has its own sounds: its index in the song's steps, and name.
+export struct SoundStep {
+    index: int,
+    name: string,
+}
+
+// A Wi-Fi network (src/wifi.rs): bars 0..4.
+// A MIDI device on the Rig page: whether it is plugged in, its lamps, its last message and its
+// roles (KEYS, AUX, PEDALS, CTRL, SOUND, CLOCK in that order).
+export struct MidiDevItem {
+    name: string,
+    present: bool,
+    input: bool,
+    output: bool,
+    rx: bool,
+    tx: bool,
+    last: string,
+    keys: bool,
+    aux: bool,
+    pedals: bool,
+    ctrl: bool,
+    sound: bool,
+    clock: bool,
+}
+
+// A row of the program-change table (Follow PC).
+export struct PatchItem {
+    label: string,
+    target: string,
+    here: bool,
+    learning: bool,
+}
+
+export struct WifiNet {
+    path: string,
+    name: string,
+    bars: int,
+    secured: bool,
+    saved: bool,
+    connected: bool,
+}
+
+export struct StepCell {
+    label: string,
+    // 0 past, 1 current, 2 upcoming
+    state: int,
+    // rig::kind index: Palette.kind(k)
+    kind: int,
+}
+
+export struct Row {
+    // 0 song, 1 break, 2 cue, 3 line
+    kind: int,
+    number: string,
+    title: string,
+    detail: string,
+    medley: string,
+    // -1 for a note
+    song: int,
+    current: bool,
+    done: bool,
+    // A song's steps as rig::kind indexes: its map in the kind colours.
+    kinds: [int],
+}
+
+export struct ChordItem {
+    // 0 chords, 1 section, 2 comment, 3 repeat label
+    kind: int,
+    text: string,
+    // A section's kind of step (Palette.kind).
+    tone: int,
+    // A section that is the step playing now.
+    current: bool,
+    in-group: bool,
+    x: length,
+    y: length,
+    w: length,
+    size: length,
+}
+
+export struct LayerItem {
+    name: string,
+    preset: string,
+    zone: string,
+    // The zone over the keybed's 37 keys (C3..C6), 0..1.
+    zone-from: float,
+    zone-to: float,
+    transpose: string,
+    level: string,
+    mute: bool,
+    loading: bool,
+    failed: bool,
+    // 0..1, a dB scale
+    meter: float,
+    color: color,
+    selected: bool,
+    // The sources its morphs follow, short ("WHL·PED"), "" for none.
+    morphs: string,
+}
+
+// One morph of what the Sound page edits: its source ("WHL"), its parameter, start → end.
+export struct MorphItem {
+    index: int,
+    source: string,
+    name: string,
+    range: string,
+}
+
+export struct KnobItem {
+    name: string,
+    display: string,
+    value: float,
+    touched: bool,
+    // Sound page: this parameter is on the same Q-Link of the Perform page.
+    // Perform page: Keep value is on.
+    pinned: bool,
+    // Perform page: what its morph follows ("wheel", "aftertouch", "pedal"), "" for none.
+    source: string,
+    // Sound page: this parameter is on the same Q-Link of the sound's quick page.
+    quick: bool,
+}
+
+export struct SectionChip {
+    name: string,
+    color: color,
+    current: bool,
+    // index among all sections, -1 for an empty pad
+    index: int,
+}
+
+// A unit of the chain being edited, drawn as a pedal (only the units in use).
+export struct FxPedal {
+    unit: int,
+    name: string,
+    family: string,
+    icon: string,
+    color: color,
+    on: bool,
+    selected: bool,
+}
+
+// One unit type for the FX picker, indexed by its type number: its family and place in it.
+export struct FxType {
+    family: int,
+    pos: int,
+    name: string,
+}
+
+export struct FxFamily {
+    name: string,
+    icon: string,
+    color: color,
+}
+
+export struct SendItem {
+    name: string,
+    val: float,
+}
+
+export struct PluginItem {
+    name: string,
+    maker: string,
+}
+
+// A preset of the library (step or sound) as the sheet shows it.
+export struct PresetItem {
+    name: string,
+    sounds: string,
+    from: string,
+}
+
+// One shape of a sound's panel (its plugin's MPC skin), in the skin's 1280 x 628 pixels.
+// kind 0: an image (its clip in the image's pixels, clip-w 0 for all of it); 1: a box; 2: a dial
+// (a circle); 3: text.
+export struct PanelDraw {
+    kind: int,
+    x: length,
+    y: length,
+    w: length,
+    h: length,
+    img: image,
+    clip-x: int,
+    clip-y: int,
+    clip-w: int,
+    clip-h: int,
+    color: color,
+    border: color,
+    text: string,
+    size: length,
+    align: int,
+    bold: bool,
+}
+
+// A place on the panel a touch turns a parameter: mode 0 drag, 1 toggle, 2 pick `target`.
+export struct PanelZone {
+    x: length,
+    y: length,
+    w: length,
+    h: length,
+    param: int,
+    mode: int,
+    value: float,
+    target: float,
+}
+
+// A plugin of the Open MPC catalog. state 0: get it, 1 installed, 2 installing, 3 failed.
+export struct StoreItem {
+    id: string,
+    name: string,
+    maker: string,
+    detail: string,
+    // 0 get, 1 installed, 2 installing, 3 failed, 4 update, 5 removing
+    state: int,
+    tested: bool,
+    cpu: string,
+    beta: bool,
+    has-thumb: bool,
+    thumb: image,
+}

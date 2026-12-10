@@ -1,0 +1,501 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Gigmeister
+// The arpeggiator on screen (design "Live OS arpeggiator", 2026-12-09): the Sound page's ARP tab
+// for the selected sound, and the strip that names the Q-Links while ARP is held.
+// Ours: modes as keys, the four Q-Link settings in the same order as the hold (Q1 rate, Q2
+// gate, Q3 octaves, Q4 fill), the lane as steps to tap, then the switches.
+
+import { Palette, Label, Pressable, Key, SectionLabel, QBadge, Type, Shape } from "theme.slint";
+import { Icon } from "icons.slint";
+
+// One lane step as the screen draws it.
+export struct ArpStep {
+    // 0 play, 1 rest, 2 tie.
+    kind: int,
+    accent: int,
+    octave: int,
+    ratchet: int,
+    long: bool,
+    // "" auto, "1".."4" a held note, "CH" the chord.
+    pick: string,
+}
+
+export struct ArpPatternItem {
+    name: string,
+    style: string,
+}
+
+export struct ArpTrackItem {
+    track: int,
+    name: string,
+    notes: string,
+}
+
+// A setting with its name, value, and − + keys; `q` > 0 shows which Q-Link turns it while ARP
+// is held.
+component ArpField inherits Rectangle {
+    in property <string> name;
+    in property <string> value;
+    in property <int> q;
+    in property <bool> on;
+    callback step(int);
+    border-radius: Shape.key;
+    background: Palette.card;
+    border-width: 1px;
+    border-color: Palette.rule;
+    if root.q > 0: QBadge { x: parent.width - 40px; y: 8px; number: root.q; tone: Palette.label; }
+    Label { x: 10px; y: 10px; text: root.name; }
+    Text {
+        x: 10px;
+        y: 26px;
+        width: parent.width - 20px;
+        text: root.value;
+        font-family: Type.face;
+        font-size: 22px;
+        font-weight: 700;
+        color: root.on ? Palette.edit : Palette.text;
+        overflow: elide;
+    }
+    for d[j] in [-1, 1]: Key {
+        x: 6px + j * (parent.width - 12px) / 2;
+        y: parent.height - Shape.floor - 4px;
+        width: (parent.width - 18px) / 2;
+        height: Shape.floor;
+        clicked => { root.step(d); }
+        Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: d > 0 ? "+" : "−"; font-size: Type.body; color: Palette.text; }
+    }
+}
+
+// A switch or a cycling setting: its name small on top, its state under it.
+component ArpKey inherits Key {
+    in property <string> name;
+    in property <string> value;
+    height: Shape.floor + 4px;
+    lamp: true;
+    tone: Palette.edit;
+    Label { x: 0; y: 10px; width: parent.width; horizontal-alignment: center; text: root.name; font-size: 12px; }
+    Text {
+        x: 4px;
+        y: 26px;
+        width: parent.width - 8px;
+        horizontal-alignment: center;
+        text: root.value;
+        font-family: Type.face;
+        font-size: 17px;
+        font-weight: 700;
+        color: root.on ? Palette.text : Palette.text2;
+        overflow: elide;
+    }
+}
+
+export component ArpTab inherits Rectangle {
+    in property <bool> has;
+    in property <bool> on;
+    in property <color> accent: Palette.edit;
+    in property <string> sound;
+    in property <int> mode;
+    in property <[string]> modes: ["UP", "DOWN", "UP-DOWN", "AS PLAYED", "RANDOM", "CHORD", "THUMB"];
+    in property <string> rate;
+    in property <string> gate;
+    in property <string> octaves;
+    in property <string> octave-dir;
+    in property <string> swing;
+    in property <string> fill;
+    in property <string> velocity;
+    in property <string> restart;
+    in property <bool> latch;
+    in property <bool> pedal-latches;
+    in property <bool> song-grid;
+    in property <[ArpStep]> lane;
+    in-out property <int> sel: -1;
+    in-out property <bool> confirm-remove;
+    // The library sheet: 0 closed, 1 patterns, 2 from a MIDI file.
+    in-out property <int> lib: 0;
+    in property <[ArpPatternItem]> patterns;
+    in property <[string]> midi-files;
+    in property <int> midi-file: -1;
+    in property <[ArpTrackItem]> midi-tracks;
+    in property <int> midi-bar: 1;
+    property <int> applied: -1;
+    callback send(string);
+    function edit(field: string, delta: int) {
+        root.send("{\"cmd\":\"arp_edit\",\"field\":\"" + field + "\",\"delta\":" + delta + "}");
+    }
+    property <int> s: min(root.sel, root.lane.length - 1);
+    // Where the rows under the lane start: one row of steps up to 16, two past that.
+    property <length> below: root.lane.length > 16 ? 398px : 338px;
+
+    // No arp yet: what it is and one key to add it.
+    if !root.has: Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: 220px;
+        border-radius: Shape.key;
+        background: Palette.card;
+        border-width: 1px;
+        border-color: Palette.border;
+        Icon { x: 22px; y: 22px; width: 34px; height: 34px; name: "arp"; tint: Palette.text2; }
+        Text { x: 72px; y: 22px; text: "Arp"; font-size: 24px; font-weight: 800; color: Palette.text; }
+        Text {
+            x: 72px;
+            y: 62px;
+            width: 700px;
+            wrap: word-wrap;
+            text: "Hold keys and " + root.sound + " plays them as a pattern, in the song's tempo. Saved with this step. On stage: tap ARP to turn it on or off, hold ARP and turn the Q-Links for rate, gate, octaves and fill.";
+            font-size: Type.body;
+            color: Palette.text2;
+        }
+        for k[j] in [{ label: "PATTERNS", lib: 1 }, { label: "FROM MIDI", lib: 2 }]: Key {
+            x: 72px + j * 170px;
+            y: parent.height - 80px;
+            width: 160px;
+            height: 64px;
+            clicked => {
+                root.lib = k.lib;
+                root.applied = -1;
+                if (k.lib == 2) { root.edit("midi_list", 0); }
+            }
+            Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: k.label; font-size: Type.body; font-weight: 700; color: Palette.text; }
+        }
+        Key {
+            x: parent.width - 260px;
+            y: parent.height - 80px;
+            width: 238px;
+            height: 64px;
+            on: true;
+            tone: Palette.edit;
+            clicked => { root.edit("add", 1); }
+            Icon { x: 22px; y: (parent.height - 24px) / 2; name: "plus"; tint: Palette.text; }
+            Text { x: 58px; height: parent.height; vertical-alignment: center; text: "ADD ARP"; font-size: Type.body; font-weight: 700; color: Palette.text; }
+        }
+    }
+
+    // ON and the mode.
+    if root.has: SectionLabel { x: 0; y: 0; width: parent.width; text: "MODE"; }
+    if root.has: Key {
+        x: 0;
+        y: 22px;
+        width: 92px;
+        height: Shape.floor + 4px;
+        on: root.on;
+        lamp: true;
+        tone: Palette.now;
+        clicked => { root.edit("on", 1); }
+        Text { y: 8px; width: parent.width; height: parent.height - 8px; horizontal-alignment: center; vertical-alignment: center; text: root.on ? "ARP ON" : "ARP OFF"; font-size: 16px; font-weight: 700; color: root.on ? Palette.text : Palette.text2; }
+    }
+    for m[i] in root.has ? root.modes : []: Key {
+        x: 104px + i * 101px;
+        y: 22px;
+        width: 96px;
+        height: Shape.floor + 4px;
+        on: root.mode == i;
+        tone: root.accent;
+        clicked => { root.edit("mode_index", i); }
+        Text { y: 8px; width: parent.width; height: parent.height - 8px; horizontal-alignment: center; vertical-alignment: center; text: m; font-size: 15px; font-weight: 700; color: root.mode == i ? Palette.text : Palette.text2; }
+    }
+
+    // The settings, the Q-Link ones first in the hold's order.
+    if root.has: SectionLabel { x: 0; y: 92px; width: parent.width; text: "PLAY  ·  HOLD ARP: Q1-Q4 TURN THESE"; }
+    for f[i] in root.has ? [
+        { name: "RATE", value: root.rate, field: "rate", q: 1 },
+        { name: "GATE", value: root.gate, field: "gate", q: 2 },
+        { name: "OCTAVES", value: root.octaves, field: "octaves", q: 3 },
+        { name: "FILL", value: root.fill, field: "fill", q: 4 },
+        { name: "OCT. WAY", value: root.octave-dir, field: "octave_dir", q: 0 },
+        { name: "SWING", value: root.swing, field: "swing", q: 0 },
+    ] : []: ArpField {
+        x: i * 136px;
+        y: 112px;
+        width: 128px;
+        height: 112px;
+        name: f.name;
+        value: f.value;
+        q: f.q;
+        step(d) => { root.edit(f.field, d); }
+    }
+
+    // The lane: tap a step to pick it, tap it again for rest, then tie.
+    if root.has: SectionLabel { x: 0; y: 238px; width: parent.width - 440px; text: "LANE  ·  " + root.lane.length + " STEPS  ·  TAP AGAIN: REST, TIE"; }
+    for k[j] in root.has ? [{ label: "PATTERNS", lib: 1 }, { label: "FROM MIDI", lib: 2 }] : []: Key {
+        x: parent.width - 430px + j * 140px;
+        y: 228px;
+        width: 132px;
+        height: 40px;
+        clicked => {
+            root.lib = k.lib;
+            root.applied = -1;
+            if (k.lib == 2) { root.edit("midi_list", 0); }
+        }
+        Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: k.label; font-size: 14px; font-weight: 700; color: Palette.text; }
+    }
+    for d[j] in root.has ? [-1, 1] : []: Key {
+        x: parent.width - 140px + j * 72px;
+        y: 228px;
+        width: 66px;
+        height: 40px;
+        clicked => { root.edit("length", d); }
+        Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: d > 0 ? "+ STEP" : "− STEP"; font-size: 14px; font-weight: 700; color: Palette.text; }
+    }
+    for st[i] in root.has ? root.lane : []: Pressable {
+        x: mod(i, 16) * 50.75px;
+        y: 272px + floor(i / 16) * 60px;
+        width: 46px;
+        height: 56px;
+        border-radius: Shape.key;
+        background: st.kind == 0 ? root.accent.transparentize(st.accent > 0 ? 0% : st.accent < 0 ? 65% : 35%) : Palette.key;
+        border-width: root.s == i ? 2px : 1px;
+        border-color: root.s == i ? Palette.text : Palette.key-edge;
+        clicked => {
+            if (root.s == i) {
+                root.edit("step:" + i + ":kind", 1);
+            } else {
+                root.sel = i;
+            }
+        }
+        // A tie runs on from the step before.
+        if st.kind == 2: Rectangle { x: -6px; y: (parent.height - 10px) / 2; width: parent.width; height: 10px; border-radius: 3px; background: root.accent.transparentize(30%); }
+        if st.kind == 1: Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: "–"; font-size: 20px; color: Palette.over; }
+        Text { x: 4px; y: 3px; text: i + 1; font-size: 11px; color: st.kind == 0 ? Palette.on-lit : Palette.over; }
+        if st.kind == 0 && st.octave != 0: Text { y: 20px; width: parent.width; horizontal-alignment: center; text: (st.octave > 0 ? "+" : "") + st.octave; font-size: 14px; font-weight: 700; color: Palette.on-lit; }
+        if st.kind == 0 && st.pick != "": Text { y: 20px; x: 0; width: parent.width - 4px; horizontal-alignment: right; text: st.pick; font-size: 11px; font-weight: 700; color: Palette.on-lit; }
+        if st.kind == 0 && st.ratchet > 1: Text { y: parent.height - 20px; width: parent.width; horizontal-alignment: center; text: "×" + st.ratchet; font-size: 13px; font-weight: 700; color: Palette.on-lit; }
+        if st.kind == 0 && st.long: Rectangle { x: 4px; y: parent.height - 5px; width: parent.width - 8px; height: 2px; background: Palette.on-lit; }
+    }
+
+    // The step picked: its accent, octave, note, ratchet and length.
+    if root.has && root.s >= 0: SectionLabel { x: 0; y: root.below; width: parent.width; text: "STEP " + (root.s + 1); }
+    if root.has && root.s < 0: Text { x: 0; y: root.below; width: parent.width; text: "Tap a step for its accent, octave, note and ratchet."; font-size: Type.body; color: Palette.text2; }
+    for k[i] in root.has && root.s >= 0 ? [
+        { name: "ACCENT", value: root.lane[root.s].accent > 0 ? "ACCENT" : root.lane[root.s].accent < 0 ? "SOFT" : "NORMAL", field: "accent", on: root.lane[root.s].accent != 0, d: root.lane[root.s].accent >= 1 ? -2 : 1 },
+        { name: "OCTAVE −", value: (root.lane[root.s].octave > 0 ? "+" : "") + root.lane[root.s].octave, field: "octave", on: root.lane[root.s].octave != 0, d: -1 },
+        { name: "OCTAVE +", value: (root.lane[root.s].octave > 0 ? "+" : "") + root.lane[root.s].octave, field: "octave", on: root.lane[root.s].octave != 0, d: 1 },
+        { name: "NOTE", value: root.lane[root.s].pick == "" ? "AUTO" : root.lane[root.s].pick == "CH" ? "CHORD" : "NOTE " + root.lane[root.s].pick, field: "pick", on: root.lane[root.s].pick != "", d: 1 },
+        { name: "RATCHET", value: "×" + root.lane[root.s].ratchet, field: "ratchet", on: root.lane[root.s].ratchet > 1, d: 1 },
+        { name: "LENGTH", value: root.lane[root.s].long ? "LONG" : "GATE", field: "long", on: root.lane[root.s].long, d: 1 },
+    ] : []: ArpKey {
+        x: i * 136px;
+        y: root.below + 20px;
+        width: 128px;
+        name: k.name;
+        value: k.value;
+        on: k.on;
+        clicked => {
+            if (k.field == "accent" && k.d == -2) {
+                // Accent, then soft: one tap down past normal.
+                root.edit("step:" + root.s + ":accent", -1);
+                root.edit("step:" + root.s + ":accent", -1);
+            } else {
+                root.edit("step:" + root.s + ":" + k.field, k.d);
+            }
+        }
+    }
+
+    // The switches, and the song's timing (every arp and part of the song follows it).
+    for k[i] in root.has ? [
+        { name: "LATCH", value: root.latch ? "ON" : "OFF", field: "latch", on: root.latch },
+        { name: "PEDAL LATCHES", value: root.pedal-latches ? "ON" : "OFF", field: "pedal_latches", on: root.pedal-latches },
+        { name: "STARTS AGAIN", value: root.restart, field: "restart", on: false },
+        { name: "VELOCITY", value: root.velocity, field: "velocity", on: false },
+        { name: "SONG TIMING", value: root.song-grid ? "GRID" : "FREE", field: "timing", on: root.song-grid },
+    ] : []: ArpKey {
+        x: i * 136px;
+        y: root.below + 90px;
+        width: 128px;
+        name: k.name;
+        value: k.value;
+        on: k.on;
+        clicked => { root.confirm-remove = false; root.edit(k.field, 1); }
+    }
+    if root.has: Key {
+        x: 5 * 136px;
+        y: root.below + 90px;
+        width: 128px;
+        height: Shape.floor + 4px;
+        on: root.confirm-remove;
+        tone: Palette.red;
+        clicked => {
+            if (root.confirm-remove) {
+                root.edit("remove", 1);
+                root.confirm-remove = false;
+                root.sel = -1;
+            } else {
+                root.confirm-remove = true;
+            }
+        }
+        Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: root.confirm-remove ? "SURE?" : "REMOVE ARP"; font-size: 15px; font-weight: 700; color: root.confirm-remove ? Palette.red : Palette.text2; }
+    }
+
+    // The library: patterns to start from, or a figure from a song's MIDI file. It covers the tab.
+    if root.lib > 0: Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        background: Palette.surface;
+        TouchArea { }
+        for k[j] in [{ label: "PATTERNS", lib: 1 }, { label: "FROM MIDI FILE", lib: 2 }]: Key {
+            x: j * 196px;
+            y: 0;
+            width: 188px;
+            height: Shape.floor;
+            on: root.lib == k.lib;
+            tone: root.accent;
+            clicked => {
+                root.lib = k.lib;
+                if (k.lib == 2) { root.edit("midi_list", 0); }
+            }
+            Text { y: 4px; width: parent.width; height: parent.height - 4px; horizontal-alignment: center; vertical-alignment: center; text: k.label; font-size: 16px; font-weight: 700; color: root.lib == k.lib ? Palette.text : Palette.text2; }
+        }
+        Key {
+            x: parent.width - 140px;
+            y: 0;
+            width: 140px;
+            height: Shape.floor;
+            clicked => { root.lib = 0; }
+            Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: "DONE"; font-size: 16px; font-weight: 700; color: Palette.text; }
+        }
+        // Patterns: a tap sets mode, rate, gate, octaves and the lane; hold keys and try the next.
+        if root.lib == 1: Text { x: 0; y: 66px; width: parent.width; text: "A tap sets the mode, rate, gate, octaves and lane. Hold a chord and try them one after another."; font-size: 15px; color: Palette.text2; }
+        if root.lib == 1: Flickable {
+            x: 0;
+            y: 94px;
+            width: parent.width;
+            height: parent.height - self.y;
+            content-height: max(self.height, ceil(root.patterns.length / 3) * 92px);
+            for pt[i] in root.patterns: Pressable {
+                x: mod(i, 3) * 272px;
+                y: floor(i / 3) * 92px;
+                width: 264px;
+                height: 84px;
+                border-radius: Shape.key;
+                background: root.applied == i ? Palette.key-on : Palette.card;
+                border-width: root.applied == i ? 2px : 1px;
+                border-color: root.applied == i ? root.accent : Palette.rule;
+                clicked => { root.applied = i; root.edit("pattern", i); }
+                Text { x: 14px; y: 12px; width: parent.width - 28px; text: pt.name; font-size: 19px; font-weight: 700; color: Palette.text; overflow: elide; }
+                Text { x: 14px; y: 40px; width: parent.width - 28px; text: pt.style; font-size: 14px; color: Palette.text2; wrap: word-wrap; }
+            }
+        }
+        // From a MIDI file: the files on USB, SD and in the midi folder; then the track with the
+        // figure, and the bar it starts on (the lane takes up to 32 steps from there).
+        if root.lib == 2 && root.midi-files.length == 0: Text {
+            x: 0;
+            y: 80px;
+            width: parent.width;
+            wrap: word-wrap;
+            text: "No MIDI files found. Put the song's .mid file on a USB stick or SD card, or in the midi folder of Live OS, then tap FROM MIDI FILE again.";
+            font-size: Type.body;
+            color: Palette.text2;
+        }
+        if root.lib == 2 && root.midi-files.length > 0: SectionLabel { x: 0; y: 70px; width: 392px; text: "FILE"; }
+        if root.lib == 2: Flickable {
+            x: 0;
+            y: 94px;
+            width: 392px;
+            height: parent.height - self.y;
+            content-height: max(self.height, root.midi-files.length * 64px);
+            for f[i] in root.midi-files: Pressable {
+                y: i * 64px;
+                width: parent.width;
+                height: 58px;
+                border-radius: Shape.key;
+                background: root.midi-file == i ? Palette.key-on : Palette.card;
+                border-width: root.midi-file == i ? 2px : 1px;
+                border-color: root.midi-file == i ? root.accent : Palette.rule;
+                clicked => { root.edit("midi_file", i); }
+                Text { x: 14px; width: parent.width - 28px; height: parent.height; vertical-alignment: center; text: f; font-size: 17px; font-weight: 600; color: Palette.text; overflow: elide; }
+            }
+        }
+        if root.lib == 2 && root.midi-file >= 0: SectionLabel { x: 412px; y: 70px; width: 400px; text: "TRACK  ·  A TAP MAKES THE LANE"; }
+        if root.lib == 2 && root.midi-file >= 0: Flickable {
+            x: 412px;
+            y: 94px;
+            width: 400px;
+            height: parent.height - self.y - 80px;
+            content-height: max(self.height, root.midi-tracks.length * 64px);
+            for tr[i] in root.midi-tracks: Pressable {
+                y: i * 64px;
+                width: parent.width;
+                height: 58px;
+                border-radius: Shape.key;
+                background: Palette.card;
+                border-width: 1px;
+                border-color: Palette.rule;
+                clicked => { root.edit("midi_track", tr.track); }
+                Text { x: 14px; width: parent.width - 140px; height: parent.height; vertical-alignment: center; text: tr.name; font-size: 17px; font-weight: 600; color: Palette.text; overflow: elide; }
+                Text { x: parent.width - 124px; width: 110px; height: parent.height; vertical-alignment: center; horizontal-alignment: right; text: tr.notes; font-size: 14px; color: Palette.text2; }
+            }
+        }
+        if root.lib == 2 && root.midi-file >= 0: Rectangle {
+            x: 412px;
+            y: parent.height - 64px;
+            width: 400px;
+            height: 64px;
+            Label { x: 0; y: 0; height: parent.height; vertical-alignment: center; text: "FROM BAR"; }
+            Text { x: 100px; width: 80px; height: parent.height; vertical-alignment: center; horizontal-alignment: center; text: root.midi-bar; font-size: 26px; font-weight: 700; color: Palette.text; }
+            for d[j] in [-1, 1]: Key {
+                x: 200px + j * 100px;
+                y: 4px;
+                width: 94px;
+                height: Shape.floor;
+                clicked => { root.edit("midi_bar", d); }
+                Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: d > 0 ? "+" : "−"; font-size: Type.body; color: Palette.text; }
+            }
+        }
+    }
+}
+
+// While ARP is held: what each Q-Link over the screen turns, and where it is now.
+export component ArpHoldStrip inherits Rectangle {
+    in property <string> rate;
+    in property <string> gate;
+    in property <string> octaves;
+    in property <string> fill;
+    in property <string> swing;
+    in property <bool> shift;
+    in property <bool> has;
+    background: Palette.bar;
+    border-width: 2px;
+    border-color: Palette.now;
+    Rectangle { x: 0; y: 0; width: 6px; height: parent.height; background: Palette.now; }
+    Label { x: 22px; y: 10px; text: "ARP HELD"; color: Palette.amber-ink; }
+    Text {
+        x: 22px;
+        y: 32px;
+        width: 200px;
+        text: root.has ? "Turn the Q-Links. Let go to keep it." : "No arp on this step: let go to give the sound one.";
+        wrap: word-wrap;
+        font-size: 15px;
+        color: Palette.text2;
+    }
+    for q[i] in [
+        { name: "RATE", value: root.rate },
+        { name: "GATE", value: root.gate },
+        { name: "OCTAVES", value: root.octaves },
+        { name: root.shift ? "SWING" : "FILL", value: root.shift ? root.swing : root.fill },
+    ]: Rectangle {
+        x: 240px + i * 254px;
+        y: 8px;
+        width: 246px;
+        height: parent.height - 16px;
+        border-radius: Shape.key;
+        background: Palette.card;
+        border-width: 1px;
+        border-color: Palette.rule;
+        QBadge { x: 12px; y: 12px; number: i + 1; on: root.has; }
+        Label { x: 54px; y: 14px; text: q.name + (i == 3 && !root.shift ? "  ·  SHIFT: SWING" : ""); }
+        Text {
+            x: 12px;
+            y: 40px;
+            width: parent.width - 24px;
+            height: parent.height - 48px;
+            vertical-alignment: center;
+            text: root.has ? q.value : "–";
+            font-family: Type.face;
+            font-size: 32px;
+            font-weight: 700;
+            color: root.has ? Palette.amber-ink : Palette.muted;
+        }
+    }
+}

@@ -1,0 +1,22 @@
+# The example from src/file.rs, kept here so the docs and the parser agree.
+title: Wedding 20 Dec
+date: 2026-12-20
+medley: off
+
+== SET 1
+Opening Song | key=C#m | bpm=128 | meter=4/4 | count-in=2 | end=stop
+    Intro
+    Verse | pc=5
+    Chorus | pc=12 | ch=2 | msb=0 | lsb=1 | label=A:13
+    Verse
+Ballad | bpm=72 | pc=3
+! Break | 15
+> Speech by the bride
+- Tune the guitar
+<< 90s Medley
+Medley Song One
+Medley Song Two | medley=off
+Medley Song Three
+>>
+==
+Encore | end=advance   # last one

@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = ["crates/common", "crates/vst2", "crates/plughost", "crates/testplug", "crates/hostlink", "crates/vsthost", "crates/engine", "crates/setlist", "crates/ui", "crates/supervisor", "crates/livetile", "crates/rig", "crates/live", "crates/livemcp", "crates/samples", "crates/setup", "plugins/basic-keys"]
+
+# Unwind, so lived can catch a panic in its brain thread and keep playing; every binary that
+# matters installs common::panic::abort_unless_caught, so other panics still abort.
+[profile.release]
+panic = "unwind"
+
+# Slint's linuxkms backend with the mouse cursor drawing switched off (touch only). See vendor/README.md.
+[patch.crates-io]
+i-slint-backend-linuxkms = { path = "vendor/i-slint-backend-linuxkms" }

@@ -1,0 +1,16 @@
+{
+  "name": "Voxcoder Keys",
+  "manufacturer": "Live OS",
+  "version": "0.1.0",
+  "format": "vst2",
+  "kind": "instrument",
+  "uid": "LvVk",
+  "numInputs": 2,
+  "numOutputs": 2,
+  "category": "Synth",
+  "file64": "VST/voxcoder-keys-arm64.so",
+  "description": "Voxcoder's 16-band vocoder as a Live OS instrument: the line in (a mic) is the voice, the keys play the carrier in chords. Play = Voice gives the stock Voxcoder robot voice that follows your pitch.",
+  "author": "bokontep (engine), Live OS (keys shell)",
+  "url": "https://github.com/tkleisas/voxcoder-vst",
+  "license": "GPL-3.0-or-later"
+}

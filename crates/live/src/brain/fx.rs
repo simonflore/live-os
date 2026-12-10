@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Gigmeister
+//! The FX: the step's reverb and delay, the racks, a sound's own chain, and their units.
+
+use super::*;
+
+impl Brain {
+    /// Starts the FX racks (`Global::racks`) with their units, when the table has a rack plugin
+    /// and it is installed.
+    pub(super) fn start_racks(&mut self, h: &mut dyn Hosts, o: &mut dyn Out) {
+        let Some(rack) = self.devtab.rack_name().map(str::to_string) else { return };
+        if !self.devtab.installed(&self.paths.plugins, &rack) {
+            return;
+        }
+        for r in 0..self.racks_cfg.len() {
+            let state = fxunits::clean_state();
+            let Some(s) = self.free_slot() else {
+                self.message = "No free slot for the FX racks".into();
+                break;
+            };
+            self.used[s] = true;
+            self.assign(h, s, &rack, &state);
+            h.remember(s, &state);
+            o.render(ToRender::Input { slot: s as u8, bus: Some((FX_UNITS + r) as u8) });
+            self.rack_slot.push(s);
+            self.rack_given.push(state);
+        }
+        self.rack_names = vec![String::new(); self.rack_slot.len()];
+    }
+
+    /// Slot `s` runs an FX rack.
+    pub(super) fn is_rack(&self, s: usize) -> bool {
+        self.rack_slot.contains(&s)
+    }
+
+    /// What each rack's units are, read from their Type parameters.
+    pub(super) fn read_rack_names(&mut self, h: &mut dyn Hosts) {
+        for (r, &s) in self.rack_slot.iter().enumerate() {
+            if h.status(s) != SlotStatus::Ok {
+                continue;
+            }
+            let Some(Resp::Params { params }) = h.call(s, Req::Params { first: 0, count: (sounds::RACK_UNITS * sounds::RACK_PER_UNIT) as i32 }) else { continue };
+            let on: Vec<String> = params.iter().step_by(sounds::RACK_PER_UNIT).map(|p| fxunits::by_name(&p.display).map_or(p.display.clone(), |i| fxunits::TYPES[i].label.to_string())).filter(|d| !d.is_empty() && d != "Off").collect();
+            self.rack_names[r] = on.join(" · ");
+        }
+    }
+
+    /// Writes the racks' units into the global settings.
+    pub(super) fn save_racks(&mut self, h: &mut dyn Hosts) {
+        for (r, &s) in self.rack_slot.clone().iter().enumerate() {
+            if let Some(Resp::State { state }) = h.call(s, Req::GetState) {
+                h.remember(s, &state);
+                self.racks_cfg[r] = state;
+            }
+        }
+        self.rack_dirty = false;
+        self.save_global();
+    }
+
+    /// Starts the sound on slot `s` its own chain with `state`'s units, or gives the chain it
+    /// has those units if it holds others.
+    pub(super) fn give_insert(&mut self, s: usize, state: &PluginState, h: &mut dyn Hosts, o: &mut dyn Out) {
+        if let Some(&(r, _)) = self.inserts.get(&s) {
+            if self.insert_given.get(&r) != Some(state) {
+                h.remember(r, state); // first: a host restarted mid-call comes back with this sound
+                h.call(r, Req::SetState { state: state.clone() });
+                self.insert_given.insert(r, state.clone());
+                self.read_insert_name(r, h);
+            }
+            return;
+        }
+        let taken: Vec<usize> = self.inserts.values().map(|&(_, b)| b).collect();
+        let (Some(r), Some(bus)) = (self.free_slot(), INSERT_BUSES.clone().find(|b| !taken.contains(b))) else {
+            self.message = "No room for another sound's own effects".into();
+            return;
+        };
+        let Some(rack) = self.devtab.rack_name().map(str::to_string) else {
+            self.message = "No FX rack plugin (devices.json)".into();
+            return;
+        };
+        self.used[r] = true;
+        self.assign(h, r, &rack, state);
+        h.remember(r, state);
+        o.render(ToRender::Input { slot: r as u8, bus: Some(bus as u8) });
+        self.inserts.insert(s, (r, bus));
+        self.insert_given.insert(r, state.clone());
+        self.insert_names.insert(r, String::new());
+    }
+
+    /// What a chain's units are, read from their Type parameters.
+    pub(super) fn read_insert_name(&mut self, r: usize, h: &mut dyn Hosts) {
+        if let Some(Resp::Params { params }) = h.call(r, Req::Params { first: 0, count: (sounds::RACK_UNITS * sounds::RACK_PER_UNIT) as i32 }) {
+            let on: Vec<String> = params.iter().step_by(sounds::RACK_PER_UNIT).map(|p| fxunits::by_name(&p.display).map_or(p.display.clone(), |i| fxunits::TYPES[i].label.to_string())).filter(|d| !d.is_empty() && d != "Off").collect();
+            self.insert_names.insert(r, on.join(" · "));
+        }
+    }
+
+    /// Slot `s` runs a sound's own chain.
+    pub(super) fn is_insert(&self, s: usize) -> bool {
+        self.inserts.values().any(|&(r, _)| r == s)
+    }
+
+    /// A layer's sends as the engine takes them: after its level, the racks' after the units'.
+    pub(super) fn sends_of(l: &Layer) -> [f32; SENDS] {
+        let g = l.gain();
+        std::array::from_fn(|i| if i < FX_UNITS { l.sends[i] } else if i < FX_UNITS + sounds::MAX_RACKS { l.rack_sends.get(i - FX_UNITS).copied().unwrap_or(0.0) } else { 0.0 } * g)
+    }
+
+    /// The FX units as they are set, the delay timed to this song's tempo.
+    pub(super) fn render_fx(&self, o: &mut dyn Out) {
+        let sf = self.step_fx();
+        let f = &sf.units;
+        let tempo = self.tapped_bpm().or(self.song().and_then(|s| s.tempo));
+        o.render(ToRender::Fx {
+            reverb_gain: if sf.reverb { db_to_gain(f.reverb_db) } else { 0.0 },
+            reverb_decay: f.reverb_decay,
+            delay_gain: if sf.delay { db_to_gain(f.delay_db) } else { 0.0 },
+            delay_ms: f.delay_note.ms(tempo),
+            delay_feedback: f.delay_feedback,
+        });
+    }
+
+    /// The current step's shared FX (the step whose sounds play here); clean when it has none.
+    pub(super) fn step_fx(&self) -> sounds::StepFx {
+        self.cur_step().map(|(st, _)| st.fx.clone()).unwrap_or_default()
+    }
+
+    /// Changes the current step's shared FX (those of the step whose sounds play here).
+    pub(super) fn edit_step_fx(&mut self, f: impl FnOnce(&mut sounds::StepFx)) {
+        let Some(st) = self.own_step_mut() else { return };
+        f(&mut st.fx);
+        self.mark = Mark::Step;
+        self.edited();
+    }
+
+    /// The racks get the current step's units, where they hold others.
+    pub(super) fn give_racks(&mut self, h: &mut dyn Hosts) {
+        let fx = self.step_fx();
+        let mut changed = false;
+        for (r, &s) in self.rack_slot.clone().iter().enumerate() {
+            let want = fx.racks.get(r).filter(|st| !st.params.is_empty() || st.chunk.is_some()).cloned().unwrap_or_else(fxunits::clean_state);
+            if self.rack_given.get(r) != Some(&want) {
+                h.remember(s, &want); // first: a host restarted mid-call comes back with this sound
+                h.call(s, Req::SetState { state: want.clone() });
+                if let Some(g) = self.rack_given.get_mut(r) {
+                    *g = want;
+                }
+                changed = true;
+                if self.editing_rack == Some(r) {
+                    self.sections_for = None;
+                }
+            }
+        }
+        if changed {
+            self.read_rack_names(h);
+        }
+    }
+
+    pub(super) fn set_fx(&mut self, unit: u8, param: &str, delta: f32, o: &mut dyn Out) {
+        let known = matches!((unit, param), (0 | 1, "on") | (0 | 1, "level") | (0, "decay") | (1, "time") | (1, "feedback"));
+        if !known {
+            return;
+        }
+        self.edit_step_fx(|sf| {
+            let f = &mut sf.units;
+            match (unit, param) {
+                (0, "on") => sf.reverb = !sf.reverb,
+                (1, "on") => sf.delay = !sf.delay,
+                (0, "level") => f.reverb_db = (f.reverb_db + delta).clamp(-40.0, 6.0),
+                (1, "level") => f.delay_db = (f.delay_db + delta).clamp(-40.0, 6.0),
+                (0, "decay") => f.reverb_decay = ((f.reverb_decay + delta * 0.1) * 10.0).round().clamp(0.0, 10.0) / 10.0,
+                (1, "time") => f.delay_note = f.delay_note.step(delta.signum() as i32),
+                (1, "feedback") => f.delay_feedback = ((f.delay_feedback + delta * 0.1) * 20.0).round().clamp(0.0, 18.0) / 20.0,
+                _ => {}
+            }
+            // Turning a unit's level or settings means using it.
+            if param != "on" {
+                if unit == 0 {
+                    sf.reverb = true;
+                } else {
+                    sf.delay = true;
+                }
+            }
+        });
+        self.render_fx(o);
+    }
+
+    /// Every step of the current song gets this step's shared FX.
+    pub(super) fn fx_to_song(&mut self, o: &mut dyn Out) {
+        let fx = self.step_fx();
+        let Some(g) = self.song().map(|s| s.song_id.clone()) else { return };
+        if let Some(l) = self.loaded.get_mut(&g) {
+            for st in l.sounds.steps.values_mut() {
+                st.fx = fx.clone();
+            }
+        }
+        self.edited();
+        self.message = "FX on every step of this song".into();
+        self.render_fx(o);
+    }
+
+    /// The chain's units for the view.
+    pub(super) fn unit_views(&self) -> Vec<rig::proto::UnitView> {
+        if self.chain_types.is_empty() {
+            return Vec::new();
+        }
+        let kept = self.kept();
+        self.chain_types.iter().zip(kept).map(|(&t, k)| rig::proto::UnitView { kind: if t == 0 { k } else { t as u16 }, on: t != 0 }).collect()
+    }
+
+    /// Section `i`'s colour: a chain's unit in its family's, anything else by its name.
+    pub(super) fn section_rgb(&self, i: usize) -> [u8; 3] {
+        match self.unit_views().get(i) {
+            Some(u) => {
+                let c = fxunits::FAMILIES[fxunits::TYPES[(u.kind as usize).min(fxunits::TYPES.len() - 1)].family as usize].rgb;
+                if u.on { c } else { [c[0] / 3, c[1] / 3, c[2] / 3] }
+            }
+            None => self.sections.get(i).map_or([0, 0, 0], |s| section_colour(&s.name)),
+        }
+    }
+
+    /// After a chain's unit types changed: its sections again (the knobs its units use), with
+    /// unit `unit` on the Q-Links.
+    pub(super) fn after_unit_change(&mut self, s: usize, unit: usize, h: &mut dyn Hosts, o: &mut dyn Out) {
+        self.after_edit(s, h);
+        self.sections_for = None;
+        self.refresh(h);
+        self.section = unit.min(self.sections.len().saturating_sub(1));
+        self.page = 0;
+        self.refresh(h);
+        self.pad_lights(o);
+        self.changed = true;
+    }
+
+    /// Unit `unit` of the chain the Sound page edits becomes type `kind` (0: Off, and no longer
+    /// bypassed either).
+    pub(super) fn fx_type(&mut self, unit: usize, kind: usize, h: &mut dyn Hosts, o: &mut dyn Out) {
+        if unit >= fxunits::UNITS || kind >= fxunits::TYPES.len() || !(self.editing_rack.is_some() || self.editing_insert) {
+            return;
+        }
+        let Some(s) = self.edit_slot(h, o) else { return };
+        h.call(s, Req::SetParam { index: (unit * fxunits::PER_UNIT) as i32, value: fxunits::type_value(kind) });
+        let mut kept = self.kept();
+        kept[unit] = 0;
+        self.set_kept(kept);
+        self.message = if kind == 0 { format!("Unit {} removed", unit + 1) } else { fxunits::TYPES[kind].label.to_string() };
+        self.after_unit_change(s, unit, h, o);
+    }
+
+    /// Unit `unit` bypassed (Off in the chain, its type kept), or on again.
+    pub(super) fn fx_bypass(&mut self, unit: usize, h: &mut dyn Hosts, o: &mut dyn Out) {
+        let Some(&t) = self.chain_types.get(unit) else { return };
+        let mut kept = self.kept();
+        let to = match (t, kept[unit]) {
+            (0, 0) => return, // nothing there
+            (0, k) => {
+                kept[unit] = 0;
+                k as usize
+            }
+            (t, _) => {
+                kept[unit] = t as u16;
+                0
+            }
+        };
+        let Some(s) = self.edit_slot(h, o) else { return };
+        h.call(s, Req::SetParam { index: (unit * fxunits::PER_UNIT) as i32, value: fxunits::type_value(to) });
+        self.set_kept(kept);
+        self.message = format!("{} {}", fxunits::TYPES[if to == 0 { t } else { to }].label, if to == 0 { "bypassed" } else { "on" });
+        self.after_unit_change(s, unit, h, o);
+    }
+
+    /// Unit `unit` swaps with the next or previous unit in use (its type, knobs and bypass).
+    pub(super) fn fx_move(&mut self, unit: usize, delta: i32, h: &mut dyn Hosts, o: &mut dyn Out) {
+        let views = self.unit_views();
+        let used: Vec<usize> = (0..views.len()).filter(|&u| views[u].kind != 0).collect();
+        let Some(at) = used.iter().position(|&u| u == unit) else { return };
+        let Some(&other) = used.get((at as i32 + delta.signum()) as usize).filter(|_| at as i32 + delta.signum() >= 0) else { return };
+        let Some(s) = self.edit_slot(h, o) else { return };
+        let n = fxunits::PER_UNIT;
+        let read = |h: &mut dyn Hosts, u: usize| match h.call(s, Req::Params { first: (u * n) as i32, count: n as i32 }) {
+            Some(Resp::Params { params }) => params.into_iter().map(|p| p.value).collect::<Vec<f32>>(),
+            _ => Vec::new(),
+        };
+        let (a, b) = (read(h, unit), read(h, other));
+        if a.len() != n || b.len() != n {
+            return;
+        }
+        // The Type first, so the knobs land on the type they belong to.
+        for (u, vals) in [(unit, &b), (other, &a)] {
+            for (i, v) in vals.iter().enumerate() {
+                h.call(s, Req::SetParam { index: (u * n + i) as i32, value: *v });
+            }
+        }
+        let mut kept = self.kept();
+        kept.swap(unit, other);
+        self.set_kept(kept);
+        self.after_unit_change(s, other, h, o);
+    }
+}

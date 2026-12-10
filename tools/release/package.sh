@@ -1,0 +1,45 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Gigmeister
+# Builds the tester package: dist/live-os-<version>-aarch64.tar.gz with the binaries, the start and stop
+# scripts, live.conf.example, Basic Keys, install.sh, uninstall.sh, INSTALL.md, LICENSE, THIRD-PARTY.md,
+# THIRD-PARTY-LICENSES.txt, SOURCE.md (where the matching source is) and SHA256SUMS. Nothing personal
+# goes in: no extensions, no device table, no private plugins. Builds only; it publishes nothing.
+# usage: tools/release/package.sh [VERSION]      (default: the date and the commit)
+#        SKIP_BUILD=1 packages what target/ holds already (CI builds first).
+set -eu
+cd "$(dirname "$0")/../.."
+COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo local)"
+VER="${1:-$(date -u +%Y%m%d)-$COMMIT}"
+REL=target/aarch64-unknown-linux-gnu/release
+NAME="live-os-$VER-aarch64"
+OUT="dist/$NAME"
+
+[ "${SKIP_BUILD:-}" = 1 ] || LIVEOS_COMMIT="$COMMIT" tools/release/build.sh
+rm -rf "$OUT" "dist/$NAME.tar.gz"
+mkdir -p "$OUT/bin" "$OUT/live" "$OUT/plugins/Basic Keys/VST"
+for b in engined lived livectl mpc-ui vsthost superd; do cp "$REL/$b" "$OUT/bin/"; done
+cp tools/boot/live-start.sh tools/boot/live-stop.sh tools/boot/live.conf.example "$OUT/live/"
+cp plugins/basic-keys/plugin.json "$OUT/plugins/Basic Keys/"
+cp "$REL/libbasic_keys.so" "$OUT/plugins/Basic Keys/VST/basic-keys-arm64.so"
+cp tools/release/install.sh tools/release/uninstall.sh docs/INSTALL.md LICENSE THIRD-PARTY.md "$OUT/"
+tools/release/third-party.sh "$OUT/THIRD-PARTY-LICENSES.txt"
+echo "$VER" > "$OUT/VERSION"
+cat > "$OUT/SOURCE.md" <<SRC
+# Source code
+
+Live OS is free software under the GNU GPL, version 3 or later (LICENSE). This package was built from
+commit $COMMIT. ${LIVEOS_SOURCE_URL:+The matching source: $LIVEOS_SOURCE_URL}
+${LIVEOS_SOURCE_URL:-The matching source is available on request from whoever gave you this package, for at least three years.}
+SRC
+# Where crash reports and feedback go (docs/reporting.md): a Sentry DSN, from the environment or
+# ~/.config/mpc-live-os/report.dsn. Not in the repository. Without one the package sends nothing.
+DSN="${LIVEOS_REPORT_DSN:-$(cat "$HOME/.config/mpc-live-os/report.dsn" 2>/dev/null || true)}"
+if [ -n "$DSN" ]; then echo "$DSN" > "$OUT/live/report.dsn"; else echo "package.sh: no report DSN, crash reports and feedback are off in this package" >&2; fi
+# Leak check, where the private pattern file is (the third-party licences are other people's texts).
+if [ -f tools/release/leak-patterns ] || [ -n "${LIVEOS_LEAK_PATTERNS:-}" ]; then
+    tools/release/leak-check.sh "$OUT" THIRD-PARTY-LICENSES.txt
+fi
+(cd "$OUT" && find . -type f ! -name SHA256SUMS -exec sha256sum {} + | sort -k2 > SHA256SUMS)
+tar czf "dist/$NAME.tar.gz" -C dist "$NAME"
+echo "built: dist/$NAME.tar.gz"

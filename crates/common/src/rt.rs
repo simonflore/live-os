@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Gigmeister
+//! Real-time setup for the audio thread. Every step is best effort: a failure prints one
+//! warning line on stderr and the run goes on, marked as not real-time.
+use serde::Serialize;
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct RtStatus {
+    pub fifo: bool,
+    pub affinity: bool,
+    pub mlocked: bool,
+}
+
+impl RtStatus {
+    pub fn all(&self) -> bool {
+        self.fifo && self.affinity && self.mlocked
+    }
+}
+
+fn warn(who: &str, step: &str) {
+    eprintln!("{who}: warning: {step} failed ({}); timings are not real-time", std::io::Error::last_os_error());
+}
+
+/// SCHED_FIFO at `prio` for the calling thread, pinned to `cpu` (when given), memory locked
+/// for the whole process. `who` prefixes the warnings.
+pub fn setup(who: &str, cpu: Option<usize>, prio: i32) -> RtStatus {
+    let fifo = unsafe {
+        let mut p: libc::sched_param = std::mem::zeroed();
+        p.sched_priority = prio;
+        libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &p) == 0
+    };
+    if !fifo {
+        warn(who, "SCHED_FIFO");
+    }
+    let affinity = match cpu {
+        None => true,
+        Some(c) => {
+            let ok = pin(c);
+            if !ok {
+                warn(who, &format!("pinning to CPU {c}"));
+            }
+            ok
+        }
+    };
+    let mlocked = lock_memory();
+    if !mlocked {
+        warn(who, "mlockall");
+    }
+    RtStatus { fifo, affinity, mlocked }
+}
+
+#[cfg(target_os = "linux")]
+fn pin(cpu: usize) -> bool {
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_SET(cpu, &mut set);
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) == 0
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pin(_cpu: usize) -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn lock_memory() -> bool {
+    unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) == 0 }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn lock_memory() -> bool {
+    false
+}
+
+/// Denormals flush to zero on this thread (aarch64: FPCR bit 24).
+pub fn flush_to_zero() {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let mut fpcr: u64;
+        std::arch::asm!("mrs {0}, fpcr", out(reg) fpcr);
+        fpcr |= 1 << 24;
+        std::arch::asm!("msr fpcr, {0}", in(reg) fpcr);
+    }
+}
+
+/// Sleep until `deadline_ns` on the monotonic clock.
+#[cfg(target_os = "linux")]
+pub fn sleep_until(deadline_ns: u64) {
+    let ts = libc::timespec { tv_sec: (deadline_ns / 1_000_000_000) as _, tv_nsec: (deadline_ns % 1_000_000_000) as _ };
+    unsafe {
+        while libc::clock_nanosleep(libc::CLOCK_MONOTONIC, libc::TIMER_ABSTIME, &ts, std::ptr::null_mut()) == libc::EINTR {}
+    }
+}
+
+/// macOS has no clock_nanosleep: a relative sleep on the same clock (Mac runs are tests only).
+#[cfg(not(target_os = "linux"))]
+pub fn sleep_until(deadline_ns: u64) {
+    let now = now_ns();
+    if deadline_ns > now {
+        std::thread::sleep(std::time::Duration::from_nanos(deadline_ns - now));
+    }
+}
+
+pub fn now_ns() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}

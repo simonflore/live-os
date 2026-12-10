@@ -1,0 +1,743 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Gigmeister
+// The sample screens (docs/samples.md): IMPORT a WAV or MP3 from a USB stick, the SD card, the web drop
+// page or the library; CHOP it into slices; CLEAN the whole sample or one slice; SEND it to pads. A
+// sheet over any page, like the Mixer. Values are worked out in Rust (src/samples.rs); this file only
+// places them.
+//
+// Ours (2026-12-09): icons over words, big tiles for fingers, and the hardware does the fine work: the
+// pads play slices while chopping (Tap mode drops a marker where a pad is hit), Q1 to Q4 move the
+// start, the end, the mode's setting and the zoom, the wheel nudges and its push snaps to zero.
+// Lists come in pages with arrows, never a long flick (Slint flicks have no damping).
+
+import { Pointer, Palette, Label, Mono, Pressable, Key, Type, Shape } from "theme.slint";
+import { Icon } from "icons.slint";
+
+export struct SampleSource {
+    source: string,
+    label: string,
+    detail: string,
+    present: bool,
+}
+
+export struct SampleEntry {
+    name: string,
+    folder: bool,
+    ticked: bool,
+    // A library sample's id; "" for a file on a drive.
+    id: string,
+    detail: string,
+}
+
+// A slice as a share of the waveform's window (0..1; may run past either side when zoomed).
+export struct SliceItem {
+    x0: float,
+    x1: float,
+    label: string,
+    selected: bool,
+}
+
+// The sample open in Chop, Clean and Send.
+export struct SampleEdit {
+    has: bool,
+    id: string,
+    name: string,
+    // "7.1 s · stereo · 92 BPM"
+    info: string,
+    // 0 tap, 1 transient, 2 grid, 3 even
+    mode: int,
+    setting: string,
+    // Slices (at least 1: the whole sample plays as one).
+    count: int,
+    selected: int,
+    // The selected slice's start and end, "1.500 s".
+    start: string,
+    end: string,
+    whole: bool,
+    gain: string,
+    fade-in: string,
+    fade-out: string,
+    normalize: bool,
+    reverse: bool,
+    mono: bool,
+    trimmed: bool,
+    can-undo: bool,
+    can-redo: bool,
+    // The used range as a share of the window; outside it is dimmed.
+    range-a: float,
+    range-b: float,
+}
+
+// A big square button: an icon with its tiny printed label under it.
+// A key with an icon and a printed label; active, its lamp lights in `accent`.
+component Tile inherits Key {
+    in property <string> icon;
+    in property <string> label;
+    in property <bool> active;
+    in property <color> accent: Palette.edit;
+    in property <length> icon-size: 26px;
+    height: 72px;
+    on: root.active;
+    tone: root.accent;
+    opacity: root.enabled ? 1.0 : 0.4;
+    Icon {
+        x: (parent.width - self.width) / 2;
+        y: root.label == "" ? (parent.height - self.height) / 2 : (parent.height - self.height - 16px) / 2;
+        width: root.icon-size;
+        height: root.icon-size;
+        name: root.icon;
+        tint: Palette.ink;
+    }
+    if root.label != "": Text {
+        y: parent.height - 20px;
+        width: parent.width;
+        horizontal-alignment: center;
+        text: root.label;
+        font-family: Type.face;
+        font-size: 11px;
+        letter-spacing: 1.2px;
+        color: root.active ? Palette.ink : Palette.muted;
+    }
+}
+
+// A value with a step down and a step up: the touch twin of a Q-Link.
+component Stepper inherits Rectangle {
+    in property <string> knob;
+    in property <string> label;
+    in property <string> value;
+    in property <string> down-icon: "minus";
+    in property <string> up-icon: "plus";
+    in property <bool> enabled: true;
+    callback down();
+    callback up();
+    height: 110px;
+    border-radius: Shape.key;
+    background: Palette.card;
+    border-width: 1px;
+    border-color: Palette.border;
+    opacity: root.enabled ? 1.0 : 0.4;
+    if root.knob != "": Rectangle {
+        x: 12px;
+        y: 10px;
+        width: 30px;
+        height: 20px;
+        border-radius: 4px;
+        background: Palette.edit-soft;
+        Text {
+            width: parent.width;
+            height: parent.height;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            text: root.knob;
+            font-family: Type.face;
+            font-weight: 700;
+            font-size: 11px;
+            color: Palette.edit;
+        }
+    }
+    Label {
+        x: root.knob != "" ? 50px : 12px;
+        y: 10px;
+        height: 20px;
+        vertical-alignment: center;
+        text: root.label;
+        font-size: 11px;
+    }
+    Mono {
+        x: 72px;
+        y: 40px;
+        width: parent.width - 144px;
+        height: 56px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        text: root.value;
+        font-size: 24px;
+        overflow: elide;
+    }
+    Pressable {
+        x: 8px;
+        y: 40px;
+        width: 60px;
+        height: 60px;
+        border-radius: Shape.key;
+        background: Palette.button;
+        border-width: 1px;
+        border-color: Palette.button-border;
+        enabled: root.enabled;
+        clicked => { root.down(); }
+        Icon { x: 18px; y: 18px; name: root.down-icon; }
+    }
+    Pressable {
+        x: parent.width - 68px;
+        y: 40px;
+        width: 60px;
+        height: 60px;
+        border-radius: Shape.key;
+        background: Palette.button;
+        border-width: 1px;
+        border-color: Palette.button-border;
+        enabled: root.enabled;
+        clicked => { root.up(); }
+        Icon { x: 18px; y: 18px; name: root.up-icon; }
+    }
+}
+
+// The waveform with its slices: tap a slice to pick it. Each slice starts at an amber marker.
+component WaveView inherits Rectangle {
+    in property <string> wave;
+    // The path's box height (src/samples.rs: CHOP_H, CLEAN_H); its width is 616.
+    in property <float> box-h: 136;
+    in property <[SliceItem]> slices;
+    in property <float> playhead: -1;
+    in property <float> range-a: 0;
+    in property <float> range-b: 1;
+    callback select(int);
+    background: Palette.well;
+    border-radius: Shape.key;
+    clip: true;
+    for s[i] in root.slices: Rectangle {
+        x: max(0, s.x0) * parent.width;
+        width: max(2px, (min(1, s.x1) - max(0, s.x0)) * parent.width);
+        height: parent.height;
+        background: s.selected ? Palette.edit-soft : (Math.mod(i, 2) == 1 ? Palette.faint : transparent);
+        TouchArea {
+            mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none;
+            clicked => { root.select(i); }
+        }
+    }
+    Rectangle {
+        y: parent.height / 2;
+        height: 1px;
+        background: Palette.hairline;
+    }
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 616;
+        viewbox-height: root.box-h;
+        commands: root.wave;
+        fill: Palette.text2;
+        stroke: Palette.text2;
+        stroke-width: 1px;
+    }
+    // Outside the used range.
+    if root.range-a > 0: Rectangle {
+        x: 0;
+        width: root.range-a * parent.width;
+        height: parent.height;
+        background: Palette.scrim;
+    }
+    if root.range-b < 1: Rectangle {
+        x: root.range-b * parent.width;
+        width: (1 - root.range-b) * parent.width;
+        height: parent.height;
+        background: Palette.scrim;
+    }
+    for s[i] in root.slices: Rectangle {
+        x: s.x0 * parent.width;
+        width: 0;
+        height: parent.height;
+        visible: s.x0 >= 0 && s.x0 < 1;
+        Rectangle {
+            x: 0;
+            width: 2px;
+            height: parent.height;
+            background: s.selected ? Palette.edit : Palette.amber;
+        }
+        Rectangle {
+            x: 0;
+            y: 0;
+            width: 28px;
+            height: 22px;
+            background: s.selected ? Palette.edit : Palette.amber;
+            Text {
+                width: parent.width;
+                height: parent.height;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                text: s.label;
+                font-family: Type.face;
+                font-weight: 700;
+                font-size: 12px;
+                color: Palette.on-lit;
+            }
+        }
+    }
+    if root.playhead >= 0 && root.playhead <= 1: Rectangle {
+        x: root.playhead * parent.width - 1px;
+        width: 3px;
+        height: parent.height;
+        background: Palette.green;
+    }
+}
+
+export component SamplesSheet inherits Rectangle {
+    // 0 import, 1 chop, 2 clean, 3 send
+    in-out property <int> tab;
+    in property <[SampleSource]> sources;
+    in property <string> source;
+    in property <string> path;
+    in property <[SampleEntry]> entries;
+    in property <int> selected;
+    in property <SampleEdit> edit;
+    in property <[SliceItem]> slices;
+    in property <string> wave;
+    in property <string> wave-small;
+    in property <float> playhead: -1;
+    in property <string> drop-url;
+    in property <string> message;
+    callback send(string);
+
+    // Send: the first pad (0..63), the bank shown, song or step, and where to.
+    in-out property <int> send-pad: 0;
+    in-out property <int> send-bank: 0;
+    in-out property <bool> send-song: true;
+    // 0 pads (slices from the pad on), 1 one pad, 2 loop
+    in-out property <int> send-dest: 0;
+    in-out property <int> page: 0;
+    property <int> rows: 7;
+    property <int> pages: max(1, ceil(root.entries.length / root.rows));
+    property <bool> library: root.source == "library";
+
+    function op(json: string) { root.send("{\"cmd\":\"samples\",\"op\":" + json + "}"); }
+    function pad-name(p: int) -> string { (p < 16 ? "A" : (p < 32 ? "B" : (p < 48 ? "C" : "D"))) + (Math.mod(p, 16) + 1) }
+    property <int> fills: root.send-dest == 0 ? min(root.edit.count, 64 - root.send-pad) : 1;
+
+    background: Palette.bar;
+    TouchArea { mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none; }
+
+    // ---------------------------------------------------------------- tabs, the sample, undo and redo
+    Tile { x: 16px; y: 0; width: 112px; height: 64px; icon: "folder"; label: "IMPORT"; active: root.tab == 0; clicked => { root.tab = 0; } }
+    Tile { x: 136px; y: 0; width: 112px; height: 64px; icon: "tap"; label: "CHOP"; active: root.tab == 1; enabled: root.edit.has; clicked => { root.tab = 1; } }
+    Tile { x: 256px; y: 0; width: 112px; height: 64px; icon: "normalize"; label: "CLEAN"; active: root.tab == 2; enabled: root.edit.has; clicked => { root.tab = 2; } }
+    Tile { x: 376px; y: 0; width: 112px; height: 64px; icon: "pads"; label: "SEND"; active: root.tab == 3; enabled: root.edit.has; clicked => { root.tab = 3; } }
+    if root.edit.has: Rectangle {
+        x: 512px;
+        y: 0;
+        width: 560px;
+        height: 64px;
+        Icon { x: 0; y: 8px; name: "wave"; tint: Palette.amber; }
+        Mono { x: 34px; y: 2px; width: parent.width - 34px; height: 30px; vertical-alignment: center; text: root.edit.name; font-size: 20px; overflow: elide; }
+        Label { x: 34px; y: 34px; width: parent.width - 34px; height: 22px; vertical-alignment: center; text: root.edit.info; font-size: 12px; overflow: elide; }
+    }
+    if root.edit.has: Tile { x: 1104px; y: 0; width: 64px; height: 64px; icon: "undo"; enabled: root.edit.can-undo; clicked => { root.op("{\"op\":\"undo\"}"); } }
+    if root.edit.has: Tile { x: 1176px; y: 0; width: 64px; height: 64px; icon: "redo"; enabled: root.edit.can-redo; clicked => { root.op("{\"op\":\"redo\"}"); } }
+
+    // ---------------------------------------------------------------- IMPORT
+    if root.tab == 0: Rectangle {
+        x: 0;
+        y: 80px;
+        width: parent.width;
+        height: parent.height - 80px;
+        for s[i] in root.sources: Pressable {
+            x: 16px;
+            y: i * 84px;
+            width: 220px;
+            height: 76px;
+            border-radius: Shape.key;
+            background: root.source == s.source ? Palette.edit-soft : Palette.card;
+            border-width: 1px;
+            border-color: root.source == s.source ? Palette.edit : Palette.border;
+            opacity: s.present || s.source == "library" || s.source == "web" ? 1.0 : 0.45;
+            clicked => { root.page = 0; root.op("{\"op\":\"source\",\"source\":\"" + s.source + "\"}"); }
+            Icon {
+                x: 14px;
+                y: (parent.height - self.height) / 2;
+                width: 30px;
+                height: 30px;
+                name: s.source == "usb" ? "usb" : (s.source == "sd" ? "sd" : (s.source == "web" ? "wifi" : "library"));
+                tint: root.source == s.source ? Palette.edit : Palette.text;
+            }
+            Mono { x: 58px; y: 12px; width: parent.width - 66px; height: 26px; vertical-alignment: center; text: s.label; font-size: 17px; overflow: elide; }
+            Label { x: 58px; y: 40px; width: parent.width - 66px; height: 22px; vertical-alignment: center; text: s.detail; font-size: 12px; overflow: elide; }
+        }
+
+        // The list: where we are, then a page of entries.
+        Rectangle {
+            x: 252px;
+            y: 0;
+            width: 700px;
+            height: parent.height;
+            Tile { x: 0; y: 0; width: 56px; height: 48px; icon: "up"; icon-size: 22px; enabled: root.path != "" && !root.library; clicked => { root.page = 0; root.op("{\"op\":\"up\"}"); } }
+            Mono { x: 68px; y: 0; width: parent.width - 68px; height: 48px; vertical-alignment: center; text: root.path; font-size: 16px; color: Palette.text2; overflow: elide; }
+            if root.entries.length == 0: Label {
+                x: 0;
+                y: 64px;
+                width: parent.width;
+                height: 300px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                text: root.library ? "NO SAMPLES YET" : (root.source == "web" ? "NOTHING DROPPED YET" : "NO AUDIO HERE");
+            }
+            for e[i] in root.entries: Rectangle {
+                visible: i >= root.page * root.rows && i < (root.page + 1) * root.rows;
+                x: 0;
+                y: 60px + (i - root.page * root.rows) * 64px;
+                width: parent.width;
+                height: 58px;
+                if !e.folder && !root.library: Pressable {
+                    x: 0;
+                    width: 58px;
+                    height: 58px;
+                    border-radius: Shape.key;
+                    background: e.ticked ? Palette.amber-soft : Palette.button;
+                    border-width: 1px;
+                    border-color: e.ticked ? Palette.amber : Palette.button-border;
+                    clicked => { root.op("{\"op\":\"tick\",\"index\":" + i + "}"); }
+                    if e.ticked: Icon { x: 17px; y: 17px; name: "check"; tint: Palette.amber; }
+                }
+                Pressable {
+                    x: e.folder || root.library ? 0 : 66px;
+                    width: parent.width - self.x;
+                    height: 58px;
+                    border-radius: Shape.key;
+                    background: i == root.selected && !e.folder ? Palette.edit-soft : Palette.card;
+                    border-width: 1px;
+                    border-color: i == root.selected && !e.folder ? Palette.edit : Palette.border;
+                    clicked => { if (e.folder) { root.page = 0; } root.op("{\"op\":\"open\",\"index\":" + i + "}"); }
+                    double-clicked => { if (root.library && e.id != "") { root.op("{\"op\":\"edit\",\"id\":\"" + e.id + "\"}"); root.tab = 1; } }
+                    Icon { x: 14px; y: 17px; name: e.folder ? "folder" : "wave"; tint: e.folder ? Palette.text2 : Palette.amber; }
+                    Text { x: 50px; width: parent.width - 170px; height: parent.height; vertical-alignment: center; text: e.name; font-size: 17px; color: Palette.text; overflow: elide; }
+                    Mono { x: parent.width - 116px; width: 104px; height: parent.height; vertical-alignment: center; horizontal-alignment: right; text: e.folder ? "" : e.detail; font-size: 14px; color: Palette.muted; }
+                }
+            }
+            if root.pages > 1: Rectangle {
+                x: 0;
+                width: parent.width;
+                y: 60px + root.rows * 64px + 4px;
+                height: 56px;
+                Tile { x: 0; y: 0; width: 80px; height: 52px; icon: "up"; enabled: root.page > 0; clicked => { root.page = max(0, root.page - 1); } }
+                Mono { x: 88px; width: parent.width - 176px; height: 52px; horizontal-alignment: center; vertical-alignment: center; text: (root.page + 1) + " / " + root.pages; font-size: 16px; color: Palette.muted; }
+                Tile { x: parent.width - 80px; y: 0; width: 80px; height: 52px; icon: "down"; enabled: root.page < root.pages - 1; clicked => { root.page = min(root.pages - 1, root.page + 1); } }
+            }
+        }
+
+        // What to do with it.
+        Rectangle {
+            x: 968px;
+            y: 0;
+            width: 272px;
+            height: parent.height;
+            if !root.library: Tile {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: 120px;
+                icon: "import";
+                icon-size: 36px;
+                label: "IMPORT";
+                accent: Palette.amber;
+                active: true;
+                enabled: root.entries.length > 0;
+                clicked => { root.op("{\"op\":\"import\"}"); root.tab = 1; }
+            }
+            if !root.library: Tile {
+                x: 0;
+                y: 132px;
+                width: parent.width;
+                height: 64px;
+                icon: "check";
+                label: "ALL";
+                enabled: root.entries.length > 0;
+                clicked => { root.op("{\"op\":\"tick_all\"}"); }
+            }
+            if root.library: Tile {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: 120px;
+                icon: "tap";
+                icon-size: 36px;
+                label: "CHOP";
+                accent: Palette.amber;
+                active: true;
+                enabled: root.selected < root.entries.length;
+                clicked => { root.op("{\"op\":\"edit\",\"id\":\"" + root.entries[root.selected].id + "\"}"); root.tab = 1; }
+            }
+            if root.library: Tile {
+                x: 0;
+                y: 132px;
+                width: parent.width;
+                height: 64px;
+                icon: "trash";
+                label: "TRASH";
+                enabled: root.selected < root.entries.length;
+                clicked => { root.op("{\"op\":\"delete\",\"id\":\"" + root.entries[root.selected].id + "\"}"); }
+            }
+            Tile {
+                x: 0;
+                y: 208px;
+                width: parent.width;
+                height: 64px;
+                icon: "stop";
+                label: "STOP";
+                clicked => { root.op("{\"op\":\"stop\"}"); }
+            }
+            // The web drop page: open it on a phone or the Mac, drop files, they land in WEB.
+            if root.drop-url != "": Rectangle {
+                x: 0;
+                y: 300px;
+                width: parent.width;
+                height: 120px;
+                border-radius: Shape.key;
+                background: Palette.card;
+                border-width: 1px;
+                border-color: Palette.border;
+                Icon { x: 12px; y: 12px; name: "wifi"; tint: Palette.edit; }
+                Label { x: 44px; y: 12px; height: 24px; vertical-alignment: center; text: "DROP FILES"; font-size: 12px; }
+                Text {
+                    x: 12px;
+                    y: 46px;
+                    width: parent.width - 24px;
+                    height: 64px;
+                    text: root.drop-url;
+                    font-family: Type.face;
+                    font-size: 15px;
+                    color: Palette.edit;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- CHOP
+    if root.tab == 1 && root.edit.has: Rectangle {
+        x: 0;
+        y: 80px;
+        width: parent.width;
+        height: parent.height - 80px;
+        WaveView {
+            x: 16px;
+            y: 0;
+            width: parent.width - 32px;
+            height: 270px;
+            wave: root.wave;
+            slices: root.slices;
+            playhead: root.playhead;
+            range-a: root.edit.range-a;
+            range-b: root.edit.range-b;
+            select(i) => { root.op("{\"op\":\"select\",\"slice\":" + i + "}"); }
+        }
+        Tile { x: 16px; y: 286px; width: 120px; icon: "tap"; label: "TAP"; active: root.edit.mode == 0; clicked => { root.op("{\"op\":\"mode\",\"mode\":\"tap\"}"); } }
+        Tile { x: 144px; y: 286px; width: 120px; icon: "transient"; label: "TRANSIENT"; active: root.edit.mode == 1; clicked => { root.op("{\"op\":\"mode\",\"mode\":\"transient\"}"); } }
+        Tile { x: 272px; y: 286px; width: 120px; icon: "grid"; label: "GRID"; active: root.edit.mode == 2; clicked => { root.op("{\"op\":\"mode\",\"mode\":\"grid\"}"); } }
+        Tile { x: 400px; y: 286px; width: 120px; icon: "even"; label: "EVEN"; active: root.edit.mode == 3; clicked => { root.op("{\"op\":\"mode\",\"mode\":\"even\"}"); } }
+        Rectangle {
+            x: 536px;
+            y: 286px;
+            width: 260px;
+            height: 72px;
+            border-radius: Shape.key;
+            background: Palette.card;
+            border-width: 1px;
+            border-color: Palette.border;
+            Mono { x: 14px; width: 120px; height: parent.height; vertical-alignment: center; text: root.edit.count; font-size: 34px; color: Palette.amber; }
+            Label { x: 96px; y: 14px; height: 20px; vertical-alignment: center; text: "SLICES"; font-size: 11px; }
+            Mono { x: 96px; y: 36px; width: parent.width - 108px; height: 24px; vertical-alignment: center; text: root.edit.count > 1 ? "▸ " + (root.edit.selected + 1) : "WHOLE"; font-size: 16px; color: Palette.edit; }
+        }
+        Tile { x: 812px; y: 286px; width: 80px; icon: "perform"; label: "PLAY"; accent: Palette.green; active: root.playhead >= 0; clicked => { root.op("{\"op\":\"play\",\"slice\":" + root.edit.selected + "}"); } }
+        Tile { x: 900px; y: 286px; width: 80px; icon: "stop"; label: "STOP"; clicked => { root.op("{\"op\":\"stop\"}"); } }
+        Tile { x: 988px; y: 286px; width: 80px; icon: "plus"; label: "MARK"; accent: Palette.amber; clicked => { root.op("{\"op\":\"tap\"}"); } }
+        Tile { x: 1076px; y: 286px; width: 80px; icon: "trash"; label: "REMOVE"; enabled: root.edit.count > 1; clicked => { root.op("{\"op\":\"remove\"}"); } }
+        Tile { x: 1164px; y: 286px; width: 76px; icon: "snap"; label: "SNAP"; clicked => { root.op("{\"op\":\"snap\"}"); } }
+        // The Q-Links: the same four, by touch.
+        Stepper { x: 16px; y: 374px; width: 296px; knob: "Q1"; label: "START"; value: root.edit.start; down-icon: "prev"; up-icon: "next";
+            down => { root.op("{\"op\":\"nudge\",\"end\":false,\"frames\":-441}"); }
+            up => { root.op("{\"op\":\"nudge\",\"end\":false,\"frames\":441}"); } }
+        Stepper { x: 320px; y: 374px; width: 296px; knob: "Q2"; label: "END"; value: root.edit.end; down-icon: "prev"; up-icon: "next";
+            down => { root.op("{\"op\":\"nudge\",\"end\":true,\"frames\":-441}"); }
+            up => { root.op("{\"op\":\"nudge\",\"end\":true,\"frames\":441}"); } }
+        Stepper { x: 624px; y: 374px; width: 296px; knob: "Q3"; label: root.edit.mode == 1 ? "SENSITIVITY" : (root.edit.mode == 2 ? "BEATS" : (root.edit.mode == 3 ? "PARTS" : "PADS MARK")); value: root.edit.mode == 0 ? "PADS" : root.edit.setting; enabled: root.edit.mode != 0;
+            down => { root.op("{\"op\":\"setting\",\"delta\":-1}"); }
+            up => { root.op("{\"op\":\"setting\",\"delta\":1}"); } }
+        Stepper { x: 928px; y: 374px; width: 312px; knob: "Q4"; label: "ZOOM"; value: ""; down-icon: "minus"; up-icon: "zoom";
+            down => { root.op("{\"op\":\"zoom\",\"delta\":-1}"); }
+            up => { root.op("{\"op\":\"zoom\",\"delta\":1}"); } }
+        Label {
+            x: 16px;
+            y: 500px;
+            width: parent.width - 32px;
+            height: 24px;
+            vertical-alignment: center;
+            text: root.edit.mode == 0 ? "PLAY, THEN HIT PADS TO MARK  ·  WHEEL NUDGES  ·  PUSH SNAPS" : "PADS PLAY SLICES  ·  WHEEL NUDGES  ·  PUSH SNAPS";
+            font-size: 12px;
+        }
+    }
+
+    // ---------------------------------------------------------------- CLEAN
+    if root.tab == 2 && root.edit.has: Rectangle {
+        x: 0;
+        y: 80px;
+        width: parent.width;
+        height: parent.height - 80px;
+        WaveView {
+            x: 16px;
+            y: 0;
+            width: parent.width - 32px;
+            height: 210px;
+            wave: root.wave-small;
+            box-h: 106;
+            slices: root.slices;
+            playhead: root.playhead;
+            range-a: root.edit.range-a;
+            range-b: root.edit.range-b;
+            select(i) => { root.op("{\"op\":\"select\",\"slice\":" + i + "}"); }
+        }
+        // What the tools act on.
+        Tile { x: 16px; y: 226px; width: 160px; height: 64px; icon: "wave"; label: "WHOLE"; active: root.edit.whole || root.edit.count < 2; clicked => { root.op("{\"op\":\"whole\",\"whole\":true}"); } }
+        Tile { x: 184px; y: 226px; width: 160px; height: 64px; icon: "tap"; label: "SLICE " + (root.edit.selected + 1); active: !root.edit.whole && root.edit.count > 1; enabled: root.edit.count > 1; clicked => { root.op("{\"op\":\"whole\",\"whole\":false}"); } }
+        Tile { x: 1076px; y: 226px; width: 80px; height: 64px; icon: "perform"; label: "PLAY"; accent: Palette.green; active: root.playhead >= 0; clicked => { root.op("{\"op\":\"play\",\"slice\":" + root.edit.selected + "}"); } }
+        Tile { x: 1164px; y: 226px; width: 76px; height: 64px; icon: "stop"; label: "STOP"; clicked => { root.op("{\"op\":\"stop\"}"); } }
+
+        Tile { x: 16px; y: 306px; width: 192px; height: 96px; icon: "trim"; label: "TRIM"; active: root.edit.trimmed; enabled: root.edit.count > 1; clicked => { root.op("{\"op\":\"tool\",\"tool\":\"trim\"}"); } }
+        Tile { x: 220px; y: 306px; width: 192px; height: 96px; icon: "silence"; label: "SILENCE"; clicked => { root.op("{\"op\":\"tool\",\"tool\":\"silence\"}"); } }
+        Tile { x: 424px; y: 306px; width: 192px; height: 96px; icon: "normalize"; label: "NORMALIZE"; active: root.edit.normalize; clicked => { root.op("{\"op\":\"tool\",\"tool\":\"normalize\"}"); } }
+        Tile { x: 628px; y: 306px; width: 192px; height: 96px; icon: "reverse"; label: "REVERSE"; active: root.edit.reverse; clicked => { root.op("{\"op\":\"tool\",\"tool\":\"reverse\"}"); } }
+        Tile { x: 832px; y: 306px; width: 192px; height: 96px; icon: "mono"; label: "MONO"; active: root.edit.mono; clicked => { root.op("{\"op\":\"tool\",\"tool\":\"mono\"}"); } }
+        Tile { x: 1036px; y: 306px; width: 204px; height: 96px; icon: "reset"; label: "RESET"; accent: Palette.red; clicked => { root.op("{\"op\":\"tool\",\"tool\":\"reset\"}"); } }
+
+        Stepper { x: 16px; y: 418px; width: 400px; knob: "Q1"; label: "GAIN"; value: root.edit.gain;
+            down => { root.op("{\"op\":\"tool\",\"tool\":\"gain\",\"delta\":-1}"); }
+            up => { root.op("{\"op\":\"tool\",\"tool\":\"gain\",\"delta\":1}"); } }
+        Stepper { x: 428px; y: 418px; width: 400px; knob: "Q2"; label: "FADE IN"; value: root.edit.fade-in;
+            down => { root.op("{\"op\":\"tool\",\"tool\":\"fade_in\",\"delta\":-1}"); }
+            up => { root.op("{\"op\":\"tool\",\"tool\":\"fade_in\",\"delta\":1}"); } }
+        Stepper { x: 840px; y: 418px; width: 400px; knob: "Q3"; label: "FADE OUT"; value: root.edit.fade-out;
+            down => { root.op("{\"op\":\"tool\",\"tool\":\"fade_out\",\"delta\":-1}"); }
+            up => { root.op("{\"op\":\"tool\",\"tool\":\"fade_out\",\"delta\":1}"); } }
+    }
+
+    // ---------------------------------------------------------------- SEND
+    if root.tab == 3 && root.edit.has: Rectangle {
+        x: 0;
+        y: 80px;
+        width: parent.width;
+        height: parent.height - 80px;
+        Tile { x: 16px; y: 0; width: 220px; height: 92px; icon: "pads"; icon-size: 32px; label: root.edit.count > 1 ? root.edit.count + " SLICES" : "PADS"; active: root.send-dest == 0; clicked => { root.send-dest = 0; } }
+        Tile { x: 16px; y: 100px; width: 220px; height: 92px; icon: "one"; icon-size: 32px; label: "ONE PAD"; active: root.send-dest == 1; clicked => { root.send-dest = 1; } }
+        Tile { x: 16px; y: 200px; width: 220px; height: 92px; icon: "loop"; icon-size: 32px; label: "LOOP"; active: root.send-dest == 2; clicked => { root.send-dest = 2; } }
+        Tile { x: 16px; y: 324px; width: 106px; height: 92px; icon: "setlist"; label: "SONG"; accent: Palette.amber; active: root.send-song; clicked => { root.send-song = true; } }
+        Tile { x: 130px; y: 324px; width: 106px; height: 92px; icon: "scene"; label: "STEP"; accent: Palette.amber; active: !root.send-song; clicked => { root.send-song = false; } }
+
+        // The pads, as on the MPC: pad 1 bottom left. Tap the first one.
+        Rectangle {
+            x: 260px;
+            y: 0;
+            width: 480px;
+            height: parent.height;
+            for b in 4: Tile {
+                x: b * 120px;
+                y: 0;
+                width: 112px;
+                height: 52px;
+                icon: "";
+                label: "";
+                active: root.send-bank == b;
+                clicked => { root.send-bank = b; }
+                Mono {
+                    width: parent.width;
+                    height: parent.height;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    text: b == 0 ? "A" : (b == 1 ? "B" : (b == 2 ? "C" : "D"));
+                    font-size: 20px;
+                    color: root.send-bank == b ? Palette.edit : Palette.text;
+                }
+            }
+            for k in 16: pad := Pressable {
+                property <int> p: root.send-bank * 16 + (3 - floor(k / 4)) * 4 + Math.mod(k, 4);
+                property <bool> lit: self.p >= root.send-pad && self.p < root.send-pad + root.fills;
+                x: Math.mod(k, 4) * 120px;
+                y: 64px + floor(k / 4) * 100px;
+                width: 112px;
+                height: 92px;
+                border-radius: Shape.key;
+                background: self.lit ? Palette.amber-soft : Palette.card;
+                border-width: self.p == root.send-pad ? 3px : 1px;
+                border-color: self.lit ? Palette.amber : Palette.border;
+                clicked => { root.send-pad = self.p; }
+                Mono { x: 10px; y: 8px; text: root.pad-name(pad.p); font-size: 14px; color: pad.lit ? Palette.amber : Palette.muted; }
+                if pad.lit && root.send-dest == 0 && root.edit.count > 1: Mono {
+                    width: parent.width;
+                    height: parent.height;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    text: pad.p - root.send-pad + 1;
+                    font-size: 26px;
+                    color: Palette.amber;
+                }
+                if pad.lit && root.send-dest == 2: Icon { x: 44px; y: 34px; name: "loop"; tint: Palette.amber; }
+            }
+        }
+
+        Rectangle {
+            x: 768px;
+            y: 0;
+            width: 472px;
+            height: parent.height;
+            Rectangle {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: 200px;
+                border-radius: Shape.key;
+                background: Palette.card;
+                border-width: 1px;
+                border-color: Palette.border;
+                Label { x: 16px; y: 14px; height: 20px; vertical-alignment: center; text: root.send-song ? "WHOLE SONG" : "THIS STEP"; font-size: 12px; color: Palette.amber; }
+                Mono {
+                    x: 16px;
+                    y: 44px;
+                    width: parent.width - 32px;
+                    height: 80px;
+                    vertical-alignment: center;
+                    text: root.pad-name(root.send-pad) + (root.fills > 1 ? " – " + root.pad-name(root.send-pad + root.fills - 1) : "");
+                    font-size: 44px;
+                }
+                Label {
+                    x: 16px;
+                    y: 134px;
+                    width: parent.width - 32px;
+                    height: 48px;
+                    vertical-alignment: center;
+                    text: root.send-dest == 0 ? (root.fills + (root.fills == 1 ? " PAD" : " PADS") + "  ·  ONE SLICE EACH") : (root.send-dest == 1 ? "THE WHOLE SAMPLE, ONE SHOT" : "THE WHOLE SAMPLE, LOOPING");
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+            Tile {
+                x: 0;
+                y: 216px;
+                width: parent.width;
+                height: 140px;
+                icon: "send";
+                icon-size: 40px;
+                label: "SEND";
+                accent: Palette.amber;
+                active: true;
+                clicked => {
+                    root.op("{\"op\":\"send\",\"dest\":\"" + (root.send-dest == 0 ? "pads" : (root.send-dest == 1 ? "one" : "loop")) + "\",\"pad\":" + root.send-pad + ",\"song\":" + (root.send-song ? "true" : "false") + "}");
+                }
+            }
+        }
+    }
+
+    if root.message != "": Rectangle {
+        x: 16px;
+        y: parent.height - 44px;
+        width: parent.width - 32px;
+        height: 36px;
+        Text {
+            width: parent.width;
+            height: parent.height;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+            text: root.message;
+            font-size: 15px;
+            color: Palette.orange;
+            overflow: elide;
+        }
+    }
+}

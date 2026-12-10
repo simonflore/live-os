@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Gigmeister
+use std::path::PathBuf;
+use vst2::abi::opcodes::*;
+use vst2::resolve::library_path;
+use vst2::testing::{host_answers, opcode_log, testplug_path};
+use vst2::{Plugin, PluginError};
+
+fn temp_dir(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("vst2-life-{}-{}", name, std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+#[test]
+fn follows_the_mpc_order() {
+    let mut p = Plugin::load(&testplug_path()).unwrap();
+    p.open_like_mpc(44100.0, 128, None).unwrap();
+    let ops = opcode_log(&p);
+    let open_at: Vec<_> = ops.iter().enumerate().filter(|(_, o)| **o == EFF_OPEN).map(|(i, _)| i).collect();
+    assert_eq!(open_at.len(), 2, "{ops:?}");
+    assert!(ops[..open_at[0]].starts_with(&[EFF_SET_SAMPLE_RATE, EFF_SET_BLOCK_SIZE]), "{ops:?}");
+    assert!(ops.contains(&EFF_CAN_BE_AUTOMATED));
+    assert!(ops.contains(&EFF_SET_PROGRAM) && ops.contains(&EFF_GET_PROGRAM_NAME_INDEXED));
+    let tail = &ops[ops.len() - 2..];
+    assert_eq!(tail, &[EFF_MAINS_CHANGED, EFF_START_PROCESS], "{ops:?}");
+}
+
+#[test]
+fn param0_nudge_restores_value() {
+    let mut p = Plugin::load(&testplug_path()).unwrap();
+    let before = p.get_parameter(0);
+    p.open_like_mpc(44100.0, 128, None).unwrap();
+    assert_eq!(p.get_parameter(0), before);
+}
+
+#[test]
+fn folder_resolves_to_its_library() {
+    let one = temp_dir("one");
+    std::fs::write(one.join("x.so"), "").unwrap();
+    std::fs::write(one.join("._x.so"), "").unwrap(); // exFAT AppleDouble file: ignored
+    std::fs::write(one.join("skin.json"), "").unwrap();
+    assert_eq!(library_path(&one).unwrap(), one.join("x.so"));
+
+    let none = temp_dir("none");
+    assert!(matches!(library_path(&none), Err(PluginError::NoLibraryInFolder)));
+
+    let two = temp_dir("two");
+    std::fs::write(two.join("a.so"), "").unwrap();
+    std::fs::write(two.join("b.dylib"), "").unwrap();
+    assert!(matches!(library_path(&two), Err(PluginError::AmbiguousFolder(v)) if v.len() == 2));
+
+    let nested = temp_dir("nested");
+    std::fs::create_dir_all(nested.join("bin")).unwrap();
+    std::fs::write(nested.join("bin/x.so"), "").unwrap();
+    assert_eq!(library_path(&nested).unwrap(), nested.join("bin/x.so"));
+
+    let file = one.join("x.so");
+    assert_eq!(library_path(&file).unwrap(), file);
+    assert!(matches!(library_path(&one.join("missing.so")), Err(PluginError::NotFound)));
+}
+
+#[test]
+fn host_answers_like_the_mpc() {
+    let p = Plugin::load(&testplug_path()).unwrap();
+    let a = host_answers(&p);
+    assert_eq!(a.version, 2400);
+    assert_eq!(a.product, "MPC 3");
+    assert_eq!(a.vendor, "Akai");
+    assert_eq!(a.can_receive_events, 1);
+}
+
+#[test]
+fn name_comes_from_the_effect() {
+    let mut p = Plugin::load(&testplug_path()).unwrap();
+    p.open_like_mpc(44100.0, 128, None).unwrap();
+    assert_eq!(p.name(), "TestPlug");
+    p.close();
+}
+
+#[test]
+fn no_inputs_means_an_empty_input_arrangement() {
+    let mut p = Plugin::load(&testplug_path()).unwrap();
+    p.open_like_mpc(44100.0, 128, None).unwrap();
+    let f: unsafe extern "C" fn(*mut vst2::abi::AEffect, *mut i32) = unsafe {
+        let lib = libloading::Library::new(p.path()).unwrap();
+        let f = *lib.get(b"testplug_speaker_arrangement\0").unwrap();
+        std::mem::forget(lib);
+        f
+    };
+    let mut got = [0i32; 4]; // in type, in channels, out type, out channels
+    unsafe { f(p.effect_ptr(), got.as_mut_ptr()) };
+    assert_eq!(got, [vst2::abi::SPEAKER_ARR_EMPTY, 0, vst2::abi::SPEAKER_ARR_STEREO, 2]);
+}

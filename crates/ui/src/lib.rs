@@ -1,0 +1,1605 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Gigmeister
+//! Build step 6: the stage screens, Perform and Setlist, in Slint with the software renderer.
+//!
+//! `Stage` holds the set and the position and moves it (Next, a step tap, a song pick). `view` and `chords`
+//! work out what the screens show; `apply` copies that into the Slint `App`. On the Mac (and in `mpc-ui --dry`
+//! on the unit) the screens render into an offscreen buffer; on the unit `mpc-ui` runs them on Slint's
+//! linuxkms backend.
+
+pub mod chords;
+pub mod control;
+pub mod demo;
+pub mod engine;
+pub mod library;
+pub mod setups;
+pub mod panel;
+pub mod s4;
+pub mod s4draw;
+pub mod presets;
+pub mod reporting;
+pub mod pulls;
+pub mod mixer;
+pub mod samples;
+pub mod sound;
+pub mod store;
+pub mod thumbs;
+pub mod touch;
+pub mod view;
+pub mod web;
+pub mod wifi;
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use setlist::{Position, Set};
+use slint::platform::software_renderer::{MinimalSoftwareWindow, RenderingRotation, RepaintBufferType};
+use slint::platform::{Platform, WindowAdapter};
+use slint::{ComponentHandle, Model, ModelRc, PhysicalSize, PlatformError, Rgb8Pixel, SharedString, VecModel};
+
+slint::include_modules!();
+
+/// Logical (landscape) size the player sees.
+pub const LANDSCAPE_W: u32 = 1280;
+pub const LANDSCAPE_H: u32 = 800;
+/// Physical panel size (portrait). Seen 2026-12-06: DSI-1, one mode 800x1280.
+pub const PANEL_W: u32 = 800;
+pub const PANEL_H: u32 = 1280;
+/// Value for `SLINT_KMS_ROTATION`: Slint's "rotate 90° to the left", which puts the landscape top edge
+/// on the panel's left edge, as the MPC app does. The rotation test checks this mapping.
+pub const KMS_ROTATION: &str = "270";
+/// The current step's colour, `Palette.amber` in ui/app.slint (tests count it).
+pub const AMBER_RGB: [u8; 3] = [0xff, 0x6a, 0x13];
+/// The chord chart area on the Perform screen, as placed in ui/app.slint.
+pub const CHORD_X: u32 = 24;
+
+/// Whether a chord chart's section is the step playing now: the same name, or the step is a
+/// numbered repeat of it ("Chorus" for "Chorus 2").
+pub fn section_is_current(section: &str, step: &str) -> bool {
+    let (a, b) = (section.trim().to_lowercase(), step.trim().to_lowercase());
+    !a.is_empty() && (a == b || b.strip_prefix(&a).is_some_and(|r| r.trim().chars().all(|c| c.is_ascii_digit()) && !r.trim().is_empty()))
+}
+pub const CHORD_Y: u32 = 72 + 246;
+pub const CHORD_W: f32 = 900.0;
+pub const CHORD_H: f32 = 400.0;
+/// The chart's height when the Perform Q-Links take the bottom of the area.
+pub const CHORD_H_WITH_KNOBS: f32 = 284.0;
+
+/// Something is pinned to a Perform Q-Link on this step: the page shows them under the chords.
+pub fn has_perform_knobs(stage: &Stage) -> bool {
+    stage.sound.as_ref().is_some_and(|v| v.perform.iter().any(|k| !k.name.is_empty()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Page {
+    #[default]
+    Perform,
+    Setlist,
+    Sound,
+    Mixer,
+}
+
+/// Where the set on screen came from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Source {
+    /// No cached set yet: the built-in demo.
+    Demo,
+    /// The cached copy on the device.
+    Cached,
+    /// Fetched from its source just now.
+    Fresh,
+}
+
+/// The set, the position in it and what the status lights say.
+pub struct Stage {
+    pub set: Set,
+    pub pos: Position,
+    pub source: Source,
+    /// The last sync failed (the set on screen is the offline copy).
+    pub sync_error: Option<String>,
+    pub syncing: bool,
+    /// The live engine's last view; None while no engine is connected.
+    pub sound: Option<rig::proto::View>,
+}
+
+impl Stage {
+    pub fn new(set: Set, source: Source, pos: Position) -> Stage {
+        let pos = set.clamp_position(pos);
+        Stage { set, pos, source, sync_error: None, syncing: false, sound: None }
+    }
+
+    /// Next (footswitch or the Next key). False when nothing happens: past the end of the set.
+    pub fn next(&mut self) -> bool {
+        self.go(self.set.next_position(self.pos))
+    }
+
+    /// One step back inside the song.
+    pub fn prev(&mut self) -> bool {
+        self.go(self.set.prev_position(self.pos))
+    }
+
+    /// A tap on the step strip.
+    pub fn step(&mut self, index: usize) -> bool {
+        self.go(self.set.step_position(self.pos.song, index))
+    }
+
+    /// A pick from the setlist.
+    pub fn pick(&mut self, song: usize) -> bool {
+        self.go(self.set.song_position(song))
+    }
+
+    fn go(&mut self, p: Option<Position>) -> bool {
+        match p {
+            Some(p) if p != self.pos => {
+                self.pos = p;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A new copy of the set (after a sync). The position follows the same placed song when it is still
+    /// there, at the same step if that still exists.
+    pub fn replace_set(&mut self, set: Set, source: Source) {
+        let entry = self.set.song(self.pos.song).map(|s| s.entry_id.clone());
+        let same = entry.and_then(|e| set.songs().position(|s| s.entry_id == e));
+        let pos = match same {
+            Some(song) => Position { song, step: self.pos.step },
+            None if self.set.setlist_id == set.setlist_id => self.pos,
+            None => Position::start(),
+        };
+        self.pos = set.clamp_position(pos);
+        self.set = set;
+        self.source = source;
+    }
+
+    /// The set light: green with the copy's date, orange when there is no real set.
+    pub fn set_status(&self) -> (String, bool) {
+        let synced = self.set.synced_at.as_deref().map(|s| s.replacen('T', " ", 1).trim_end_matches('Z').get(..16).unwrap_or(s).to_string());
+        match (&self.source, &self.sync_error, synced) {
+            (Source::Demo, _, _) => ("Set: none cached, demo shown".into(), false),
+            (_, Some(_), Some(t)) => (format!("Set: offline copy, {t} UTC"), true),
+            (Source::Fresh, None, _) => ("Set: synced just now".into(), true),
+            (_, _, Some(t)) => (format!("Set: cached {t} UTC"), true),
+            (_, _, None) => ("Set: cached".into(), true),
+        }
+    }
+
+    /// The set tile's value in the top bar.
+    pub fn set_short(&self) -> &'static str {
+        match (&self.source, &self.sync_error) {
+            (Source::Demo, _) => "DEMO",
+            (_, Some(_)) => "OFFLINE",
+            (Source::Fresh, None) => "SYNCED",
+            _ => "CACHED",
+        }
+    }
+
+    /// The setlist page's line under the set's name.
+    pub fn set_detail(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(d) = &self.set.date {
+            parts.push(d.clone());
+        }
+        let n = self.set.songs().count();
+        parts.push(format!("{n} song{}", if n == 1 { "" } else { "s" }));
+        if let Some(e) = &self.sync_error {
+            parts.push(format!("last sync failed: {e}"));
+        }
+        parts.join("  ·  ")
+    }
+}
+
+fn s(x: &str) -> SharedString {
+    x.into()
+}
+
+fn row(r: &view::Row) -> Row {
+    Row {
+        kind: match r.kind {
+            view::RowKind::Song => 0,
+            view::RowKind::Break => 1,
+            view::RowKind::Cue => 2,
+            view::RowKind::Line => 3,
+        },
+        number: s(&r.number),
+        title: s(&r.title),
+        detail: s(&r.detail),
+        medley: s(&r.medley),
+        song: r.song.map_or(-1, |i| i as i32),
+        current: r.current,
+        done: r.done,
+        kinds: slint::ModelRc::new(slint::VecModel::from(r.kinds.clone())),
+    }
+}
+
+/// `keep` for setlist rows: a row whose step kinds are unchanged keeps its old `kinds` model,
+/// since Slint compares models by pointer and a new one would make every row count as changed
+/// (and be redrawn) on each view.
+fn keep_rows<'a>(current: ModelRc<Row>, rows: impl Iterator<Item = &'a view::Row>) -> ModelRc<Row> {
+    let new: Vec<Row> = rows
+        .enumerate()
+        .map(|(i, r)| {
+            let mut row = row(r);
+            if let Some(old) = current.row_data(i) {
+                if old.kinds.iter().eq(r.kinds.iter().copied()) {
+                    row.kinds = old.kinds;
+                }
+            }
+            row
+        })
+        .collect();
+    keep(current, new)
+}
+
+/// Copies the stage into the screens. The page shown is left as it is.
+pub fn apply(app: &App, stage: &Stage) {
+    let v = view::perform(&stage.set, stage.pos);
+    app.set_set_line(s(&v.set_line));
+    app.set_song(s(&v.song));
+    app.set_medley(s(&v.medley));
+    app.set_key(s(&v.key));
+    app.set_tempo(s(&v.tempo));
+    app.set_meter(s(&v.meter));
+    app.set_prev_name(s(&v.prev_name));
+    app.set_prev_is_song(v.prev_is_song);
+    app.set_at_start(v.at_start);
+    app.set_cur_name(s(&v.cur_name));
+    app.set_cur_program(s(&v.cur_program));
+    app.set_step_no(v.step_no as i32);
+    app.set_step_count(v.step_count as i32);
+    app.set_next_name(s(&v.next_name));
+    app.set_cur_kind(rig::kind::StepKind::of(&v.cur_name).index());
+    app.set_next_kind(if v.next_is_song { 0 } else { rig::kind::StepKind::of(&v.next_name).index() });
+    app.set_next_hint(s(&v.next_hint));
+    app.set_next_is_song(v.next_is_song);
+    app.set_at_end(v.at_end);
+    app.set_next_song(s(&v.next_song));
+    let steps: Vec<StepCell> = v
+        .steps
+        .iter()
+        .map(|c| StepCell {
+            label: s(&c.label),
+            kind: c.kind,
+            state: match c.state {
+                view::StepState::Past => 0,
+                view::StepState::Current => 1,
+                view::StepState::Upcoming => 2,
+            },
+        })
+        .collect();
+    app.set_steps(keep(app.get_steps(), steps));
+
+    let knobs = has_perform_knobs(stage);
+    app.set_show_perform_knobs(knobs);
+    let lay = chords::layout(&v.chords, CHORD_W, if knobs { CHORD_H_WITH_KNOBS } else { CHORD_H });
+    let items: Vec<ChordItem> = lay
+        .items
+        .iter()
+        .map(|p| ChordItem {
+            kind: match p.kind {
+                chords::Kind::Chords => 0,
+                chords::Kind::Section => 1,
+                chords::Kind::Comment => 2,
+                _ => 3,
+            },
+            text: s(&p.text),
+            tone: if p.kind == chords::Kind::Section { rig::kind::StepKind::of(&p.text).index() } else { 0 },
+            current: p.kind == chords::Kind::Section && section_is_current(&p.text, &v.cur_name),
+            in_group: p.in_group,
+            x: p.x,
+            y: p.y,
+            w: p.width,
+            size: p.size,
+        })
+        .collect();
+    app.set_chords(keep(app.get_chords(), items));
+    app.set_chords_cut(lay.cut);
+    app.set_coming(keep_rows(app.get_coming(), v.coming.iter()));
+
+    let rows = view::setlist_rows(&stage.set, stage.pos);
+    app.set_current_row(rows.iter().position(|r| r.current).unwrap_or(0) as i32);
+    app.set_rows(keep_rows(app.get_rows(), rows.iter()));
+    let songs: Vec<&view::Row> = rows.iter().filter(|r| r.kind == view::RowKind::Song).collect();
+    app.set_current_song(songs.iter().position(|r| r.current).unwrap_or(0) as i32);
+    app.set_songs(keep_rows(app.get_songs(), songs.into_iter()));
+
+    app.set_set_name(s(&stage.set.name));
+    app.set_set_detail(s(&stage.set_detail()));
+    let (text, ok) = stage.set_status();
+    app.set_set_status(s(&text));
+    app.set_set_ok(ok);
+    app.set_set_short(s(stage.set_short()));
+    // Ours: the MPC as band host and clock is the next slice of step 6; until then the light says so.
+    app.set_band_status(s("Band: not connected"));
+    app.set_band_ok(false);
+    app.set_syncing(stage.syncing);
+    apply_sound(app, stage.sound.as_ref());
+}
+
+/// The chain the Sound page edits, as a pedalboard: the units in use, the unit a new one goes
+/// in, the latency the units that are on add, and every unit's type for the picker.
+fn apply_chain(app: &App, v: &rig::proto::View) {
+    use rig::fxunits::{FAMILIES, TYPES, UNIT_MS};
+    let editing = v.editing_rack.is_some() || v.editing_insert;
+    app.set_chain_shown(editing && v.units.len() == rig::fxunits::UNITS);
+    let pedals: Vec<FxPedal> = v
+        .units
+        .iter()
+        .enumerate()
+        .filter(|(_, u)| u.kind != 0)
+        .map(|(i, u)| {
+            let t = TYPES[(u.kind as usize).min(TYPES.len() - 1)];
+            let f = FAMILIES[t.family as usize];
+            FxPedal { unit: i as i32, name: s(t.label), family: s(f.name), icon: s(f.icon), color: rgb(sound::pad_to_screen(f.rgb)), on: u.on, selected: i == v.section }
+        })
+        .collect();
+    let on = v.units.iter().filter(|u| u.on).count();
+    app.set_chain_ms(s(&if on == 0 { String::new() } else { format!("+{:.0} MS", on as f32 * UNIT_MS) }));
+    app.set_chain_full(pedals.len() >= rig::fxunits::UNITS);
+    app.set_fx_pedals(keep(app.get_fx_pedals(), pedals));
+    let kinds: Vec<i32> = v.units.iter().map(|u| u.kind as i32).collect();
+    app.set_fx_unit_kinds(keep(app.get_fx_unit_kinds(), kinds));
+    let sel = v.units.get(v.section).filter(|u| u.kind != 0);
+    app.set_fx_unit_name(s(&sel.map(|u| TYPES[u.kind as usize].label.to_string()).unwrap_or_default()));
+    let types: Vec<usize> = v.units.iter().map(|u| u.kind as usize).collect();
+    app.set_fx_free(rig::fxunits::free_unit(&types, &[]).map_or(-1, |u| u as i32));
+    app.set_fx_unit(if sel.is_some() { v.section as i32 } else { -1 });
+    if app.get_fx_types().row_count() == 0 {
+        let mut pos = [0i32; FAMILIES.len()];
+        let types: Vec<FxType> = TYPES
+            .iter()
+            .map(|t| {
+                let p = pos[t.family as usize];
+                pos[t.family as usize] += 1;
+                FxType { family: t.family as i32, pos: p, name: s(t.label) }
+            })
+            .collect();
+        app.set_fx_types(Rc::new(VecModel::from(types)).into());
+        let fams: Vec<FxFamily> = FAMILIES.iter().map(|f| FxFamily { name: s(f.name), icon: s(f.icon), color: rgb(sound::pad_to_screen(f.rgb)) }).collect();
+        app.set_fx_families(Rc::new(VecModel::from(fams)).into());
+    }
+}
+
+fn rgb(c: [u8; 3]) -> slint::Color {
+    slint::Color::from_rgb_u8(c[0], c[1], c[2])
+}
+
+/// The engine's view into the Sound page and the sounds-now panel. Without an engine: empty.
+pub fn apply_sound(app: &App, v: Option<&rig::proto::View>) {
+    app.set_engine_ok(v.is_some());
+    let (health, warn) = v.map_or((String::new(), false), sound::health);
+    app.set_engine_health(health.into());
+    app.set_engine_warn(warn);
+    app.set_engine_short(s(&v.map(sound::engine_short).unwrap_or_default()));
+    let empty = rig::proto::View::default();
+    let v = v.unwrap_or(&empty);
+    app.set_tempo_tapped(v.tempo_tapped.map(|t| format!("{t:.0}")).unwrap_or_default().into());
+    let keys = sound::key_view(&v.layers, v.keybed_octave);
+    app.set_key_count((keys.1 - keys.0) as i32 + 1);
+    let k = v.keybed_octave as i32 * 12;
+    let (bed_lo, bed_hi) = ((sound::KEYBED_LO as i32 + k) as u8, (sound::KEYBED_HI as i32 + k) as u8);
+    app.set_keybed_from(sound::on_keys(bed_lo, keys));
+    app.set_keybed_to(sound::on_keys(bed_hi, keys));
+    app.set_keybed_text(s(&if v.keybed_octave == 0 { String::new() } else { format!("KEYS {} – {}", sound::note_name(bed_lo), sound::note_name(bed_hi)) }));
+    let layers: Vec<LayerItem> = v
+        .layers
+        .iter()
+        .enumerate()
+        .map(|(i, l)| LayerItem {
+            name: s(&layer_title(l)),
+            preset: s(&l.preset),
+            zone: s(&sound::zone_text(l)),
+            zone_from: sound::on_keys(l.lo, keys),
+            zone_to: sound::on_keys(l.hi, keys),
+            transpose: s(&sound::transpose_text(l.transpose)),
+            level: s(&sound::level_text(l.level_db)),
+            mute: l.mute,
+            loading: l.status == "loading",
+            failed: l.status == "stopped",
+            meter: sound::meter(l.peak),
+            color: rgb(sound::layer_rgb(i)),
+            selected: i == v.selected && v.editing_rack.is_none(),
+            morphs: s(&sound::morph_badge(&l.morphs)),
+        })
+        .collect();
+    let sel = v.layers.get(v.selected);
+    app.set_layers(keep(app.get_layers(), layers));
+    app.set_selected(v.selected.min(v.layers.len().saturating_sub(1)) as i32);
+    let sound_name = sel.map(layer_title).unwrap_or_default();
+    match v.editing_rack {
+        _ if v.editing_insert => app.set_plugin_name(s(&format!("{sound_name} FX"))),
+        Some(r) => app.set_plugin_name(s(&format!("FX Rack {}", r + 1))),
+        None => app.set_plugin_name(s(&sound_name)),
+    }
+    app.set_has_insert(sel.is_some_and(|l| l.insert.is_some()));
+    app.set_insert_text(s(sel.and_then(|l| l.insert.as_deref()).unwrap_or("")));
+    app.set_editing_insert(v.editing_insert);
+    app.set_preset_name(s(&sel.map(|l| l.preset.clone()).unwrap_or_default()));
+    app.set_zone_text(s(&sel.map(sound::zone_text).unwrap_or_default()));
+    app.set_mem_text(s(&v.mem_free_mb.map(|mb| format!("{:.1} GB FREE", mb as f32 / 1024.0)).unwrap_or_default()));
+    app.set_mem_low(v.mem_free_mb.is_some_and(|mb| mb < 700));
+    app.set_touch_text(s(&sel.map(sound::touch_text).unwrap_or_default()));
+    app.set_vel_lo(sel.map_or(1, |l| l.vel_lo.max(1) as i32));
+    app.set_vel_hi(sel.map_or(127, |l| if l.vel_hi == 0 { 127 } else { l.vel_hi as i32 }));
+    app.set_curve(s(sel.map_or("normal", |l| l.curve.as_str())));
+    app.set_expr_on(sel.is_some_and(|l| l.expression.is_some()));
+    app.set_expr_heel(sel.and_then(|l| l.expression).map_or(-30, |h| h.round() as i32));
+    app.set_sustain_on(sel.is_none_or(|l| l.sustain));
+    app.set_fade(sel.map_or(0, |l| l.fade as i32));
+    app.set_midi_channel(sel.map_or(0, |l| l.channel as i32));
+    app.set_played_by(s(&sel.map(|l| if l.played_by.is_empty() { "MPC keys".to_string() } else { l.played_by.clone() }).unwrap_or_default()));
+    app.set_layer_input(s(&sel.map(|l| if l.input.is_empty() { "Any input".to_string() } else { l.input.clone() }).unwrap_or_default()));
+    app.set_layer_aux(sel.is_some_and(|l| l.aux));
+    app.set_layer_aux_keys(sel.is_some_and(|l| l.aux_keys));
+    app.set_layer_takes_audio(sel.is_some_and(|l| l.takes_audio));
+    app.set_layer_audio_in(s(sel.map_or("", |l| l.audio_in.as_str())));
+    apply_arp(app, v, sel);
+    apply_parts(app, v);
+    let mo = sel.and_then(|l| l.midi_out.as_ref());
+    app.set_sel_midi(mo.is_some());
+    app.set_midi_device(s(mo.map_or("", |m| m.device.as_str())));
+    app.set_midi_present(mo.is_some_and(|m| m.present));
+    app.set_midi_out_channel(mo.map_or(1, |m| m.channel as i32));
+    let opt = |v: Option<u16>| v.map_or("–".to_string(), |v| v.to_string());
+    app.set_midi_program(s(&opt(mo.and_then(|m| m.program))));
+    app.set_midi_msb(s(&opt(mo.and_then(|m| m.msb).map(u16::from))));
+    app.set_midi_lsb(s(&opt(mo.and_then(|m| m.lsb).map(u16::from))));
+    app.set_midi_volume(mo.is_some_and(|m| m.volume));
+    app.set_midi_send(mo.map_or(0, |m| m.send as i32));
+    let pass: Vec<bool> = mo.map(|m| m.pass.clone()).unwrap_or_default();
+    app.set_midi_pass(keep(app.get_midi_pass(), pass));
+    app.set_song_transpose(v.song_transpose as i32);
+    app.set_expression_cc(v.expression_cc as i32);
+    app.set_expression_pos(v.expression);
+    app.set_expression_learning(v.expression_learning);
+    let sends: Vec<SendItem> = (0..2 + v.racks.len())
+        .map(|i| SendItem { name: s(&sound::send_name(i)), val: sel.and_then(|l| l.sends.get(i).copied()).unwrap_or(0.0) })
+        .collect();
+    app.set_sends(keep(app.get_sends(), sends));
+    // One unit per line on the FX page: wrapped as one string it broke inside a unit's name
+    // ("Twin Amp" / "1 · Chorus", 2026-12-09 review).
+    app.set_racks(keep(app.get_racks(), v.racks.iter().map(|r| s(&r.replace(" · ", "\n"))).collect::<Vec<_>>()));
+    app.set_editing_rack(v.editing_rack.map_or(-1, |r| r as i32));
+    apply_chain(app, v);
+    app.set_transpose_text(s(&sel.map(|l| sound::transpose_text(l.transpose)).unwrap_or_default()));
+    app.set_level_text(s(&sel.map(|l| sound::level_text(l.level_db)).unwrap_or_default()));
+    app.set_layer_mute(sel.is_some_and(|l| l.mute));
+    app.set_shared_from(s(v.shared_from.as_deref().unwrap_or("")));
+    app.set_same_as(v.same_as);
+    let before = SoundStep { index: -1, name: "The step before".into() };
+    let steps: Vec<SoundStep> = std::iter::once(before).chain(v.sound_steps.iter().filter(|(i, _)| *i != v.step).map(|(i, n)| SoundStep { index: *i as i32, name: s(n) })).collect();
+    app.set_sound_steps(keep(app.get_sound_steps(), steps));
+    app.set_dirty(v.dirty);
+    let link = |l: &Option<rig::proto::PresetLink>| l.clone().unwrap_or_default();
+    let (sp, tp) = (link(&v.sound_preset), link(&v.step_preset));
+    app.set_sound_preset(s(&sp.name));
+    app.set_sound_preset_changed(sp.changed);
+    app.set_sound_preset_gone(sp.gone);
+    app.set_step_preset(s(&tp.name));
+    app.set_step_preset_changed(tp.changed);
+    app.set_step_preset_gone(tp.gone);
+    app.set_save_name_sound(s(v.save_names.first().map_or("", |n| n.as_str())));
+    app.set_save_name_step(s(v.save_names.get(1).map_or("", |n| n.as_str())));
+    app.set_learning(v.learning);
+    let chips: Vec<SectionChip> = sound::bank_chips(v)
+        .into_iter()
+        .map(|c| match c {
+            Some(i) => SectionChip {
+                name: s(&v.sections[i]),
+                color: rgb(sound::pad_to_screen(v.section_rgb.get(i).copied().unwrap_or([100, 100, 100]))),
+                current: i == v.section,
+                index: i as i32,
+            },
+            None => SectionChip { name: s(""), color: rgb([0, 0, 0]), current: false, index: -1 },
+        })
+        .collect();
+    app.set_sections(keep(app.get_sections(), chips));
+    app.set_bank((v.section / 8) as i32);
+    app.set_banks(sound::banks(v) as i32);
+    app.set_section_name(s(v.sections.get(v.section).map(String::as_str).unwrap_or("")));
+    app.set_section_color(rgb(sound::pad_to_screen(v.section_rgb.get(v.section).copied().unwrap_or([0, 100, 127]))));
+    app.set_sound_page(v.page as i32);
+    app.set_sound_pages(v.pages as i32);
+    let mut knobs: Vec<KnobItem> = v
+        .knobs
+        .iter()
+        .enumerate()
+        .map(|(i, k)| KnobItem {
+            name: s(&k.name),
+            display: s(&k.display),
+            value: k.value,
+            touched: v.touched as usize == i + 1,
+            pinned: v.pinned.get(i).copied().unwrap_or(false),
+            source: s(""),
+            quick: v.quick.get(i).copied().unwrap_or(false),
+        })
+        .collect();
+    while knobs.len() < 4 {
+        knobs.push(KnobItem { name: s(""), display: s(""), value: 0.0, touched: false, pinned: false, source: s(""), quick: false });
+    }
+    app.set_knobs(keep(app.get_knobs(), knobs));
+    let morphs: Vec<MorphItem> = v
+        .morphs
+        .iter()
+        .map(|m| MorphItem { index: m.index as i32, source: s(&sound::source_tag(&m.source)), name: s(&m.name), range: s(&format!("{:.0} → {:.0}", m.from * 100.0, m.to * 100.0)) })
+        .collect();
+    app.set_morphs(keep(app.get_morphs(), morphs));
+    // A MIDI controller being learned, or learned, lights MIDI.
+    app.set_morph_learn(s(if v.morph_learn.starts_with("cc") { "midi" } else { &v.morph_learn }));
+    let perform: Vec<KnobItem> = (0..4)
+        .map(|i| {
+            let k = v.perform.get(i).cloned().unwrap_or_default();
+            KnobItem { name: s(&k.name), display: s(&k.display), value: k.value, touched: v.touched as usize == i + 1, pinned: k.keep, source: s(&k.source), quick: false }
+        })
+        .collect();
+    app.set_perform_knobs(keep(app.get_perform_knobs(), perform));
+    app.set_keys_as_aux(v.keys_as_aux);
+    let devs: Vec<MidiDevItem> = v
+        .midi_devices
+        .iter()
+        .map(|d| {
+            let has = |r: &str| d.roles.iter().any(|x| x == r);
+            MidiDevItem {
+                name: s(&d.name),
+                present: d.present,
+                input: d.input,
+                output: d.output,
+                rx: d.rx,
+                tx: d.tx,
+                last: s(&d.last),
+                keys: has("keys"),
+                aux: has("aux"),
+                pedals: has("pedals"),
+                ctrl: has("controller"),
+                sound: has("sound"),
+                clock: has("clock"),
+            }
+        })
+        .collect();
+    app.set_midi_devs(keep(app.get_midi_devs(), devs));
+    app.set_midi_missing(s(&v.midi_missing.join(", ")));
+    app.set_follow_pc(v.follow_pc);
+    let patches: Vec<PatchItem> = v.patches.iter().map(|p| PatchItem { label: s(&p.label), target: s(&p.target), here: p.here, learning: p.learning }).collect();
+    app.set_patches(keep(app.get_patches(), patches));
+    app.set_has_aux(v.has_aux);
+    app.set_aux_device(s(if v.aux_device.is_empty() { "Any input" } else if v.aux_device == rig::midi::DIN { "MIDI IN" } else { v.aux_device.as_str() }));
+    app.set_aux_channel(v.aux_channel as i32);
+    app.set_aux_present(v.aux_present);
+    app.set_scene(v.scene as i32);
+    app.set_scenes(v.scenes);
+    app.set_clock_out(v.clock_out);
+    app.set_save_mode(s(v.save_mode.as_str()));
+    app.set_unsaved_count(v.unsaved.len() as i32);
+    app.set_unsaved_names(s(&v.unsaved.join(", ")));
+    app.set_power(v.power as i32);
+    app.set_power_left(v.power_left as i32);
+    app.set_line_text(s(&sound::level_text(v.line_db)));
+    app.set_line_meter(sound::meter(v.line_peak));
+    app.set_voice_in(s(if v.voice_in.is_empty() { "auto" } else { v.voice_in.as_str() }));
+    app.set_usb_audio(s(v.usb_audio.as_deref().unwrap_or("")));
+    app.set_usb_meter(sound::meter(v.usb_peak));
+    app.set_out_meter(sound::meter(v.out_peak));
+    app.set_limiter_on(v.limiter);
+    app.global::<Palette>().set_light(v.light);
+    app.set_learning_cc(v.learning_cc);
+    app.set_pedals(keep(app.get_pedals(), v.pedals.iter().map(|p| s(p)).collect::<Vec<_>>()));
+    app.set_reverb_on(v.reverb_on);
+    app.set_delay_on(v.delay_on);
+    app.set_reverb_db(v.reverb_db);
+    app.set_reverb_decay(v.reverb_decay);
+    app.set_delay_db(v.delay_db);
+    app.set_delay_note(s(&v.delay_note));
+    app.set_delay_ms(v.delay_ms);
+    app.set_delay_feedback(v.delay_feedback);
+    let mut eq = v.eq.clone();
+    eq.resize(3, 0.0);
+    app.set_eq(keep(app.get_eq(), eq));
+    app.set_pedal_learning(s(v.pedal_learning.as_deref().unwrap_or("")));
+    app.set_limit_text(s(&sound::limit_text(v.limiter, v.limit_db)));
+    app.set_message(s(&v.message));
+    let plugins: Vec<PluginItem> = v
+        .plugins
+        .iter()
+        .map(|p| {
+            let (name, maker) = sound::plugin_names(p);
+            PluginItem { name: s(&name), maker: s(&maker) }
+        })
+        .collect();
+    app.set_plugins(keep(app.get_plugins(), plugins));
+    apply_presets(app, v.library.as_deref().unwrap_or(&[]));
+    app.set_presets(keep(app.get_presets(), v.presets.iter().map(|p| s(p)).collect::<Vec<_>>()));
+    app.set_program(v.program);
+    apply_panel(app, v);
+    apply_s4(app, v);
+    apply_mixer(app, v);
+    apply_samples(app, v);
+}
+
+/// The sample screens (ui/samples.slint): the view, the waveform and the playhead.
+fn apply_samples(app: &App, v: &rig::proto::View) {
+    let s = |t: &str| SharedString::from(t);
+    let Some(sv) = v.samples.as_ref() else { return };
+    let sources: Vec<SampleSource> =
+        sv.sources.iter().map(|x| SampleSource { source: s(&x.source), label: s(&x.label), detail: s(&x.detail), present: x.present }).collect();
+    app.set_samples_sources(keep(app.get_samples_sources(), sources));
+    app.set_samples_source(s(&sv.source));
+    app.set_samples_path(s(&sv.path));
+    let entries: Vec<SampleEntry> = sv
+        .entries
+        .iter()
+        .map(|e| SampleEntry { name: s(&e.name), folder: e.folder, ticked: e.ticked, id: s(&e.id), detail: s(&e.detail) })
+        .collect();
+    app.set_samples_entries(keep(app.get_samples_entries(), entries));
+    app.set_samples_selected(sv.selected as i32);
+    app.set_samples_drop(s(&sv.drop_url));
+    app.set_samples_message(s(&sv.message));
+    let edit = match &sv.edit {
+        Some(e) => {
+            let count = e.slices.len().max(1);
+            SampleEdit {
+                has: true,
+                id: s(&e.id),
+                name: s(&e.name),
+                info: s(&samples::info(e)),
+                mode: samples::mode_index(e.mode),
+                setting: s(&e.setting),
+                count: count as i32,
+                selected: e.selected.min(count - 1) as i32,
+                start: s(&samples::slice_time(e, false)),
+                end: s(&samples::slice_time(e, true)),
+                whole: e.whole,
+                gain: s(&samples::gain_text(e.clean.gain_db)),
+                fade_in: s(&samples::ms_text(e.clean.fade_in_ms)),
+                fade_out: s(&samples::ms_text(e.clean.fade_out_ms)),
+                normalize: e.clean.normalize,
+                reverse: e.clean.reverse,
+                mono: e.clean.mono,
+                trimmed: e.clean.trimmed,
+                can_undo: e.can_undo,
+                can_redo: e.can_redo,
+                range_a: samples::share(e.range.0, e.window).clamp(0.0, 1.0),
+                range_b: samples::share(e.range.1, e.window).clamp(0.0, 1.0),
+            }
+        }
+        None => SampleEdit::default(),
+    };
+    if app.get_samples_edit() != edit {
+        app.set_samples_edit(edit);
+    }
+    let slices: Vec<SliceItem> = sv
+        .edit
+        .as_ref()
+        .map(|e| samples::slices(e).into_iter().map(|(x0, x1, label, selected)| SliceItem { x0, x1, label: s(&label), selected }).collect())
+        .unwrap_or_default();
+    app.set_samples_slices(keep(app.get_samples_slices(), slices));
+    // The waveform only when it is of the open sample and its window; the playhead over it.
+    let window = sv.edit.as_ref().map(|e| (e.id.as_str(), e.window));
+    match (&v.wave, window) {
+        (Some(w), Some((id, win))) if w.id == id && w.window == win => {
+            WAVE_LAST.with(|last| {
+                let mut last = last.borrow_mut();
+                let fresh = !matches!(&*last, Some((lw, lp)) if lw == w && app.get_samples_wave().as_str() == lp);
+                if fresh {
+                    let path = samples::wave_path(w, samples::CHOP_H);
+                    app.set_samples_wave(s(&path));
+                    app.set_samples_wave_small(s(&samples::wave_path(w, samples::CLEAN_H)));
+                    *last = Some((w.clone(), path));
+                }
+            });
+        }
+        _ => {}
+    }
+    let head = match (v.playhead, window) {
+        (Some(f), Some((_, win))) => samples::share(f, win),
+        _ => -1.0,
+    };
+    app.set_samples_playhead(head);
+}
+
+thread_local! {
+    // The waveform last drawn. UI thread.
+    static WAVE_LAST: RefCell<Option<(rig::samples::Wave, String)>> = const { RefCell::new(None) };
+}
+
+thread_local! {
+    // Skins read so far (per plugin folder), their images, and the panel last drawn. UI thread.
+    static SKINS: RefCell<std::collections::HashMap<String, Option<Rc<rig::skin::Skin>>>> = RefCell::new(Default::default());
+    static IMAGES: RefCell<std::collections::HashMap<std::path::PathBuf, Option<slint::Image>>> = RefCell::new(Default::default());
+    static PANEL_LAST: RefCell<Option<rig::proto::PanelView>> = const { RefCell::new(None) };
+    static S4_LAST: RefCell<Option<rig::proto::S4View>> = const { RefCell::new(None) };
+    // The drawbar notches sent last (pulls::Pulls).
+    static S4_PULLS: RefCell<pulls::Pulls> = RefCell::new(pulls::Pulls::default());
+    // What the Q-Links turned when the panel was last drawn (their names).
+    static S4_KNOBS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+fn argb(c: u32) -> slint::Color {
+    slint::Color::from_argb_u8((c >> 24) as u8, (c >> 16) as u8, (c >> 8) as u8, c as u8)
+}
+
+fn skin_image(path: &std::path::Path) -> Option<slint::Image> {
+    IMAGES.with(|m| m.borrow_mut().entry(path.to_path_buf()).or_insert_with(|| load_png(path)).clone())
+}
+
+/// A PNG of a skin as a Slint image (Slint's own loader is not built in: no image crate on the unit).
+pub fn load_png(path: &std::path::Path) -> Option<slint::Image> {
+    let mut dec = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).ok()?));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut r = dec.read_info().ok()?;
+    let mut buf = vec![0; r.output_buffer_size()?];
+    let info = r.next_frame(&mut buf).ok()?;
+    let (w, h) = (info.width, info.height);
+    let px = &buf[..info.buffer_size()];
+    let rgba: Vec<u8> = match info.color_type {
+        png::ColorType::Rgba => px.to_vec(),
+        png::ColorType::Rgb => px.chunks_exact(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect(),
+        png::ColorType::GrayscaleAlpha => px.chunks_exact(2).flat_map(|c| [c[0], c[0], c[0], c[1]]).collect(),
+        png::ColorType::Grayscale => px.iter().flat_map(|&g| [g, g, g, 255]).collect(),
+        png::ColorType::Indexed => return None, // EXPAND turns these into RGB(A)
+    };
+    let pb = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&rgba, w, h);
+    Some(slint::Image::from_rgba8(pb))
+}
+
+/// A device's own panel (src/s4.rs): its models, set again only when the view changed.
+fn apply_s4(app: &App, v: &rig::proto::View) {
+    let Some(p) = &v.s4 else {
+        app.set_s4_open(false);
+        S4_LAST.with(|l| *l.borrow_mut() = None);
+        return;
+    };
+    app.set_s4_open(true);
+    app.set_s4_page(v.page as i32);
+    app.set_s4_pages(v.pages as i32);
+    // (A fresh window, as in the screenshots, has empty models even when the view is the same.)
+    let knobs: Vec<String> = v.knobs.iter().map(|k| k.name.clone()).collect();
+    if S4_LAST.with(|l| l.borrow().as_ref() == Some(p))
+        && S4_KNOBS.with(|k| *k.borrow() == knobs)
+        && !app.get_s4_title().is_empty()
+    {
+        return;
+    }
+    // Another device or layer opens on its own first page.
+    let same = S4_LAST.with(|l| {
+        l.borrow()
+            .as_ref()
+            .is_some_and(|o| o.kind == p.kind && o.layer == p.layer)
+    });
+    if !same {
+        app.set_s4_tab(0);
+    }
+    S4_LAST.with(|l| *l.borrow_mut() = Some(p.clone()));
+    let mut l = s4::layout(p);
+    // Badge what the Q-Links turn now (their names are the parameters' fields).
+    let qs: Vec<i32> = knobs
+        .iter()
+        .map(|n| {
+            p.params
+                .iter()
+                .find(|q| !n.is_empty() && &q.field == n)
+                .map_or(-1, |q| q.index)
+        })
+        .collect();
+    s4::mark_qlinks(&mut l, &qs);
+    S4_KNOBS.with(|k| *k.borrow_mut() = knobs);
+    let opt = |o: &s4::Opt| S4Opt {
+        label: s(&o.label),
+        param: o.param,
+        value: o.value,
+        param2: o.param2,
+        value2: o.value2,
+        on: o.on,
+        path: s(&o.path),
+    };
+    let opts = |v: &[s4::Opt]| {
+        slint::ModelRc::new(slint::VecModel::from(v.iter().map(opt).collect::<Vec<_>>()))
+    };
+    app.set_s4_kind(s(&l.look));
+    app.set_s4_title(s(&l.title));
+    app.set_s4_playing(s(&p.playing));
+    app.set_s4_status(s(&p.status));
+    let cats: Vec<S4Row> = p
+        .cats
+        .iter()
+        .enumerate()
+        .map(|(i, c)| S4Row {
+            name: s(&c.name),
+            detail: s(&c.items.to_string()),
+            index: i as i32,
+            id: s(""),
+            on: i == p.cat,
+            installed: c.installed > 0,
+        })
+        .collect();
+    app.set_s4_cats(keep(app.get_s4_cats(), cats));
+    let items: Vec<S4Row> = p
+        .items
+        .iter()
+        .map(|it| S4Row {
+            name: s(&it.name),
+            detail: s(&it.label),
+            index: 0,
+            id: s(&it.id),
+            on: it.current,
+            installed: it.installed,
+        })
+        .collect();
+    app.set_s4_items(keep(app.get_s4_items(), items));
+    let groups: Vec<S4Group> = l
+        .groups
+        .iter()
+        .map(|g| S4Group {
+            title: s(&g.title),
+            cols: g.cols,
+            options: opts(&g.options),
+            q: g.q,
+        })
+        .collect();
+    app.set_s4_groups(slint::ModelRc::new(slint::VecModel::from(groups)));
+    let bars: Vec<S4Bar> = l
+        .bars
+        .iter()
+        .map(|b| S4Bar {
+            label: s(&b.label),
+            param: b.param,
+            plain: b.plain,
+            tone: b.tone,
+            q: b.q,
+        })
+        .collect();
+    app.set_s4_bars(keep(app.get_s4_bars(), bars));
+    app.set_s4_chips(keep(
+        app.get_s4_chips(),
+        l.chips.iter().map(opt).collect::<Vec<_>>(),
+    ));
+    app.set_s4_osc_cats(keep(
+        app.get_s4_osc_cats(),
+        l.osc_cats.iter().map(opt).collect::<Vec<_>>(),
+    ));
+    app.set_s4_waves(keep(
+        app.get_s4_waves(),
+        l.waves.iter().map(opt).collect::<Vec<_>>(),
+    ));
+    let sliders: Vec<S4Slider> = l
+        .sliders
+        .iter()
+        .map(|x| S4Slider {
+            title: s(&x.title),
+            param: x.param,
+            value: x.value,
+            display: s(&x.display),
+            q: x.q,
+            ..Default::default()
+        })
+        .collect();
+    app.set_s4_sliders(keep(app.get_s4_sliders(), sliders));
+    if app.get_s4_tab() as usize >= l.tabs.len() {
+        app.set_s4_tab(0);
+    }
+    app.set_s4_tabs(keep(
+        app.get_s4_tabs(),
+        l.tabs.iter().map(|t| s(t)).collect::<Vec<_>>(),
+    ));
+    let (cells, heights) = s4_cells(&l);
+    app.set_s4_cells(keep(app.get_s4_cells(), cells));
+    app.set_s4_page_heights(keep(app.get_s4_page_heights(), heights));
+    // A signal-flow panel: the map, the sections and the Q-Links row.
+    let slider = |x: &s4::Slider| S4Slider {
+        title: s(&x.title),
+        param: x.param,
+        value: x.value,
+        display: s(&x.display),
+        q: x.q,
+        steps: slint::ModelRc::new(slint::VecModel::from(x.steps.iter().map(|t| s(t)).collect::<Vec<_>>())),
+        step: x.step,
+        switch: x.switch,
+    };
+    let tiles: Vec<S4Tile> = l
+        .tiles
+        .iter()
+        .map(|t| S4Tile { tab: t.tab, name: s(&t.name), value: s(&t.value), lane: t.lane, col: t.col, line: s(&t.line), fill: s(&t.fill), dim: t.dim })
+        .collect();
+    app.set_s4_tiles(keep(app.get_s4_tiles(), tiles));
+    app.set_s4_wires(s(&l.wires));
+    let sects: Vec<S4Sect> = l
+        .sections
+        .iter()
+        .map(|x| S4Sect {
+            tab: x.tab,
+            kind: s(&x.kind),
+            title: s(&x.title),
+            line: s(&x.line),
+            fill: s(&x.fill),
+            ghost: s(&x.ghost),
+            marker: s(&x.marker),
+            marks: slint::ModelRc::new(slint::VecModel::from(x.marks.iter().map(|m| S4Mark { x: m.x, y: m.y, text: s(&m.text) }).collect::<Vec<_>>())),
+            ops: slint::ModelRc::new(slint::VecModel::from(x.ops.iter().map(|o| S4Op { x: o.x, y: o.y, size: o.size, label: s(&o.label), carrier: o.carrier }).collect::<Vec<_>>())),
+            wires: s(&x.wires),
+            note: s(&x.note),
+            dim: x.dim,
+            groups: slint::ModelRc::new(slint::VecModel::from(
+                x.groups.iter().map(|g| S4Group { title: s(&g.title), cols: g.cols, options: opts(&g.options), q: g.q }).collect::<Vec<_>>(),
+            )),
+        })
+        .collect();
+    app.set_s4_sects(slint::ModelRc::new(slint::VecModel::from(sects)));
+    let tab = l.tabs.get(app.get_s4_tab() as usize).cloned().unwrap_or_default();
+    let row: Vec<S4Slider> = if l.look == "flow" { s4::knob_row(p, &tab, &S4_KNOBS.with(|k| k.borrow().clone())).iter().map(slider).collect() } else { Vec::new() };
+    app.set_s4_knobs(keep(app.get_s4_knobs(), row));
+}
+
+/// The tab pages' cells for Slint, each placed under the one before it in its column, and each
+/// tab's height (index = tab).
+fn s4_cells(l: &s4::Layout) -> (Vec<S4Cell>, Vec<f32>) {
+    let mut heights = vec![0.0f32; l.tabs.len().max(1)];
+    let mut tops = std::collections::HashMap::<(i32, i32), f32>::new();
+    let cells = l
+        .cells
+        .iter()
+        .map(|c| {
+            let top = tops.entry((c.tab, c.col)).or_insert(0.0);
+            let y = *top;
+            *top += c.height() + 14.0;
+            if let Some(h) = heights.get_mut(c.tab as usize) {
+                *h = h.max(*top);
+            }
+            let group = c.group.as_ref().map_or_else(Default::default, |g| S4Group {
+                title: s(&g.title),
+                cols: g.cols,
+                options: slint::ModelRc::new(slint::VecModel::from(
+                    g.options
+                        .iter()
+                        .map(|o| S4Opt {
+                            label: s(&o.label),
+                            param: o.param,
+                            value: o.value,
+                            param2: o.param2,
+                            value2: o.value2,
+                            on: o.on,
+                            path: s(&o.path),
+                        })
+                        .collect::<Vec<_>>(),
+                )),
+                q: g.q,
+            });
+            let slider = c
+                .slider
+                .as_ref()
+                .map_or_else(Default::default, |x| S4Slider {
+                    title: s(&x.title),
+                    param: x.param,
+                    value: x.value,
+                    display: s(&x.display),
+                    q: x.q,
+                    ..Default::default()
+                });
+            S4Cell {
+                tab: c.tab,
+                col: c.col,
+                y,
+                is_group: c.group.is_some(),
+                group,
+                slider,
+            }
+        })
+        .collect();
+    (cells, heights)
+}
+
+/// The drawbar of the open organ panel under (x, y), and the value a finger there pulls it to.
+pub fn s4_drawbar_at(x: f32, y: f32) -> Option<(i32, f32)> {
+    S4_LAST.with(|l| {
+        let l = l.borrow();
+        let v = l.as_ref().filter(|v| v.panel.has_drawbars())?;
+        s4::drawbar_at(&s4::layout(v), x, y)
+    })
+}
+
+/// The drawbar a finger at (x, y) pulls, only when the pull moves it to another notch
+/// (`pulls`): (parameter, 0..1). UI thread.
+pub fn s4_drawbar_pull(x: f32, y: f32) -> Option<(i32, f32)> {
+    let (param, value, shown) = S4_LAST.with(|l| {
+        let l = l.borrow();
+        let v = l.as_ref().filter(|v| v.panel.has_drawbars())?;
+        let layout = s4::layout(v);
+        let (param, value) = s4::drawbar_at(&layout, x, y)?;
+        let shown = layout.bars.iter().find(|b| b.param == param).map(|b| b.plain);
+        Some((param, value, shown))
+    })?;
+    S4_PULLS.with(|p| p.borrow_mut().wanted(param, value, shown, std::time::Instant::now())).then_some((param, value))
+}
+
+/// The selected sound's panel: drawn again only when its page or values changed.
+fn apply_panel(app: &App, v: &rig::proto::View) {
+    let sel = v.layers.get(v.selected);
+    app.set_panel_available(v.editing_rack.is_none() && !v.editing_insert && sel.is_some_and(|l| l.panel));
+    let Some(p) = &v.panel else {
+        app.set_panel_open(false);
+        PANEL_LAST.with(|l| *l.borrow_mut() = None);
+        return;
+    };
+    app.set_panel_open(true);
+    if PANEL_LAST.with(|l| l.borrow().as_ref() == Some(p)) {
+        return;
+    }
+    PANEL_LAST.with(|l| *l.borrow_mut() = Some(p.clone()));
+    let skin = SKINS.with(|m| m.borrow_mut().entry(p.folder.clone()).or_insert_with(|| rig::skin::load(std::path::Path::new(&p.folder)).map(Rc::new)).clone());
+    let Some(skin) = skin else { return };
+    let Some(tab) = skin.tabs.get(p.tab) else { return };
+    app.set_panel_tabs(keep(app.get_panel_tabs(), skin.tabs.iter().map(|t| s(&t.name)).collect::<Vec<_>>()));
+    app.set_panel_tab(p.tab as i32);
+    app.set_panel_bg(argb(if tab.bg >> 24 == 0 { 0xff000000 } else { tab.bg }));
+    let size = |f: &str| skin_image(&skin.dir.join(f)).map(|i| (i.size().width, i.size().height));
+    let blank = slint::Image::default();
+    let draws: Vec<PanelDraw> = panel::draws(tab, &p.params, size)
+        .into_iter()
+        .map(|d| {
+            let mut out = PanelDraw { kind: 1, x: d.x, y: d.y, w: d.w, h: d.h, img: blank.clone(), clip_x: 0, clip_y: 0, clip_w: 0, clip_h: 0, color: argb(0), border: argb(0), text: s(""), size: 0.0, align: 0, bold: false };
+            match d.shape {
+                panel::Shape::Image { file, clip } => {
+                    out.kind = 0;
+                    out.img = skin_image(&skin.dir.join(&file)).unwrap_or_default();
+                    (out.clip_x, out.clip_y, out.clip_w, out.clip_h) = (clip[0] as i32, clip[1] as i32, clip[2] as i32, clip[3] as i32);
+                }
+                panel::Shape::Fill { colour, border } => {
+                    out.color = argb(colour);
+                    out.border = argb(border);
+                }
+                panel::Shape::Dial { colour, border } => {
+                    out.kind = 2;
+                    out.color = argb(colour);
+                    out.border = argb(border);
+                }
+                panel::Shape::Text { text, size, colour, align, bold } => {
+                    out.kind = 3;
+                    out.text = s(&text);
+                    out.size = size;
+                    out.color = argb(colour);
+                    out.align = align as i32;
+                    out.bold = bold;
+                }
+            }
+            out
+        })
+        .collect();
+    app.set_panel_items(keep(app.get_panel_items(), draws));
+    let zones: Vec<PanelZone> = panel::zones(tab, &p.params).into_iter().map(|z| PanelZone { x: z.x, y: z.y, w: z.w, h: z.h, param: z.param, mode: z.mode, value: z.value, target: z.target }).collect();
+    app.set_panel_zones(keep(app.get_panel_zones(), zones));
+    match tab.frames.get(p.bank) {
+        Some(f) if tab.banks.len() > 1 || !tab.banks.is_empty() => {
+            app.set_panel_frame_on(true);
+            app.set_panel_frame_x(f[0]);
+            app.set_panel_frame_y(f[1]);
+            app.set_panel_frame_w(f[2]);
+            app.set_panel_frame_h(f[3]);
+        }
+        _ => app.set_panel_frame_on(false),
+    }
+}
+
+/// Shows the store's page of the catalog.
+fn store_item(c: &store::Card, thumbs: &std::collections::HashMap<String, slint::Image>) -> StoreItem {
+    let thumb = thumbs.get(&c.id);
+    StoreItem {
+        id: s(&c.id),
+        name: s(&c.name),
+        maker: s(&c.maker),
+        detail: s(&c.detail),
+        state: match c.state {
+            store::State::Get => 0,
+            store::State::Installed => 1,
+            store::State::Installing => 2,
+            store::State::Failed => 3,
+            store::State::Update => 4,
+            store::State::Removing => 5,
+        },
+        tested: c.tested,
+        cpu: s(c.cpu),
+        beta: c.beta,
+        has_thumb: thumb.is_some(),
+        thumb: thumb.cloned().unwrap_or_default(),
+    }
+}
+
+/// Get plugins on the screen: the page of cards, the tabs and the open details. `thumbs`: the
+/// screenshots decoded so far, by plugin id.
+pub fn apply_store(app: &App, st: &store::Store, thumbs: &std::collections::HashMap<String, slint::Image>) {
+    let items: Vec<StoreItem> = st.cards().iter().map(|c| store_item(c, thumbs)).collect();
+    app.set_store_items(keep(app.get_store_items(), items));
+    app.set_store_page(st.page as i32);
+    app.set_store_pages(st.pages() as i32);
+    app.set_store_filter(match st.filter {
+        store::Filter::All => 0,
+        store::Filter::Instruments => 1,
+        store::Filter::Effects => 2,
+    });
+    app.set_store_tab(match st.tab {
+        store::Tab::Discover => 0,
+        store::Tab::Installed => 1,
+        store::Tab::Updates => 2,
+    });
+    app.set_store_updates(st.updates() as i32);
+    app.set_store_installed(st.installed.len() as i32);
+    let status = if st.loading {
+        "Fetching the catalog…".to_string()
+    } else if !st.status.is_empty() {
+        st.status.clone()
+    } else {
+        format!("{} plugins for this MPC", st.shown().len())
+    };
+    app.set_store_status(s(&status));
+    match st.details() {
+        Some(d) => {
+            app.set_store_detail(store_item(&d.card, thumbs));
+            app.set_store_facts(s(&d.facts));
+            app.set_store_summary(s(&d.summary));
+            app.set_store_notes(s(&d.notes));
+            app.set_store_detail_installed(d.installed);
+            app.set_store_confirm(d.confirm_remove);
+            app.set_store_detail_open(true);
+        }
+        None => app.set_store_detail_open(false),
+    }
+}
+
+thread_local! {
+    static BALLISTICS: RefCell<mixer::Ballistics> = RefCell::new(mixer::Ballistics::default());
+}
+
+/// The engine's view into the Mixer page, with meter ballistics kept between views.
+fn apply_mixer(app: &App, v: &rig::proto::View) {
+    let now = std::time::Instant::now();
+    BALLISTICS.with(|b| {
+        let mut b = b.borrow_mut();
+        let strips: Vec<StripItem> = mixer::strips(v, &mut b, now)
+            .into_iter()
+            .map(|st| StripItem {
+                kind: match st.kind {
+                    mixer::StripKind::Sound => 0,
+                    mixer::StripKind::Line => 1,
+                    mixer::StripKind::Fx => 2,
+                },
+                index: st.index as i32,
+                name: s(&st.name),
+                detail: s(&st.detail),
+                color: rgb(st.color),
+                level_db: st.level_db,
+                lo_db: st.lo_db,
+                hi_db: st.hi_db,
+                fader: mixer::fader_pos(st.level_db, st.lo_db, st.hi_db),
+                level_text: s(&mixer::level_text(st.level_db)),
+                mute: st.mute,
+                loading: st.status == "loading",
+                failed: st.status == "stopped",
+                meter: st.level.meter,
+                hold: st.level.hold,
+                clip: st.level.clip,
+                send_r: st.sends[0],
+                send_d: st.sends[1],
+                in_ii: st.in_ii,
+                in_i: st.in_i,
+                solo: st.solo,
+            })
+            .collect();
+        app.set_strip_sounds(v.layers.len() as i32);
+        app.set_strips(keep(app.get_strips(), strips));
+        let mix = b.update("mix", v.mix_peak, now);
+        let out = b.update("out", v.out_peak, now);
+        app.set_mix_meter(mix.meter);
+        app.set_mix_hold(mix.hold);
+        app.set_mix_clip(mix.clip);
+        app.set_out_hold(out.hold);
+        app.set_out_clip(out.clip);
+        app.set_peak_text(s(&mixer::dbfs_text(mix.held_peak)));
+    });
+    app.set_reduction(mixer::reduction_pos(v.limit_db));
+    app.set_reduction_text(s(&if v.limit_db <= -0.1 { format!("{:.1} dB", v.limit_db) } else { "0 dB".into() }));
+    app.set_spectrum(keep(app.get_spectrum(), mixer::spectrum(v)));
+    app.set_load_pct(v.load_pct as i32);
+    app.set_dropouts(v.dropouts as i32);
+    app.set_dropout_recent(v.dropout_recent);
+    app.set_late(v.late.min(i32::MAX as u64) as i32);
+    app.set_late_recent(v.late_recent);
+    app.set_mem_short(s(&v.mem_free_mb.map(|mb| format!("{:.1} GB", mb as f32 / 1024.0)).unwrap_or_default()));
+}
+
+/// Shows a page. The Mixer is a sheet over the page that was up; any other page closes it.
+pub fn set_page(app: &App, page: Page) {
+    // A page asked for (a hardware button, a rack from Global) comes to the front: every window
+    // over a page closes (2026-12-08: Rack 1 on Global seemed to do nothing; the panel,
+    // Wi-Fi and the library stayed on top).
+    app.invoke_close_all();
+    app.set_mixer_open(page == Page::Mixer);
+    match page {
+        Page::Perform => app.set_page(0),
+        Page::Setlist => app.set_page(1),
+        Page::Sound => app.set_page(2),
+        Page::Mixer => {}
+    }
+}
+
+/// An RGB image, row-major, no padding.
+pub struct Snapshot {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<[u8; 3]>,
+}
+
+/// HARDWARE.md, Seen 2026-12-06: landscape (lx, ly) is panel buffer pixel (x = ly, y = 1279 - lx).
+pub fn landscape_to_panel(lx: u32, ly: u32) -> (u32, u32) {
+    (ly, PANEL_H - 1 - lx)
+}
+
+thread_local! {
+    // Slint's platform and windows are per thread; tests run on several threads.
+    static WINDOW: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) };
+}
+
+struct Offscreen;
+
+impl Platform for Offscreen {
+    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+        let w = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        WINDOW.with(|cell| *cell.borrow_mut() = Some(w.clone()));
+        Ok(w)
+    }
+}
+
+/// Installs the offscreen platform on this thread (no-op if one is already set).
+pub fn use_offscreen_platform() {
+    let _ = slint::platform::set_platform(Box::new(Offscreen));
+}
+
+/// Renders a page landscape, as the player sees it.
+pub fn render(stage: &Stage, page: Page) -> Result<Snapshot, PlatformError> {
+    render_rotated(stage, page, RenderingRotation::NoRotation)
+}
+
+/// Renders a page as the panel buffer holds it: 800x1280, rotated the way `KMS_ROTATION` asks.
+pub fn render_panel(stage: &Stage, page: Page) -> Result<Snapshot, PlatformError> {
+    render_rotated(stage, page, RenderingRotation::Rotate270)
+}
+
+/// Renders a page landscape with a finger held down at (x, y), after the press animation has run.
+pub fn render_pressed(stage: &Stage, page: Page, x: f32, y: f32) -> Result<Snapshot, PlatformError> {
+    render_with(stage, page, RenderingRotation::NoRotation, Some((x, y)))
+}
+
+/// Renders a page landscape after a tap (press and release) at (x, y): an overlay it opens shows.
+pub fn render_tapped(stage: &Stage, page: Page, x: f32, y: f32) -> Result<Snapshot, PlatformError> {
+    TAP_RELEASE.with(|t| t.set(true));
+    let r = render_with(stage, page, RenderingRotation::NoRotation, Some((x, y)));
+    TAP_RELEASE.with(|t| t.set(false));
+    r
+}
+
+/// Renders a page after a tap at (x, y), with `extra` set on the app first.
+pub fn render_tapped_extra(stage: &Stage, page: Page, x: f32, y: f32, extra: impl Fn(&App) + 'static) -> Result<Snapshot, PlatformError> {
+    EXTRA.with(|e| *e.borrow_mut() = Some(Box::new(extra)));
+    let r = render_tapped(stage, page, x, y);
+    EXTRA.with(|e| *e.borrow_mut() = None);
+    r
+}
+
+/// Renders a page after a double tap at (x, y), with `extra` set on the app first.
+pub fn render_double_tapped(stage: &Stage, page: Page, x: f32, y: f32, extra: impl Fn(&App) + 'static) -> Result<Snapshot, PlatformError> {
+    EXTRA.with(|e| *e.borrow_mut() = Some(Box::new(extra)));
+    TAP_RELEASE.with(|t| t.set(true));
+    TAP_TWICE.with(|t| t.set(true));
+    let r = render_with(stage, page, RenderingRotation::NoRotation, Some((x, y)));
+    TAP_TWICE.with(|t| t.set(false));
+    TAP_RELEASE.with(|t| t.set(false));
+    EXTRA.with(|e| *e.borrow_mut() = None);
+    r
+}
+
+thread_local! {
+    static TAP_RELEASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TAP_TWICE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn render_rotated(stage: &Stage, page: Page, rotation: RenderingRotation) -> Result<Snapshot, PlatformError> {
+    render_with(stage, page, rotation, None)
+}
+
+/// Renders a page landscape after `extra` has set more on the app (a sheet open, say).
+pub fn render_extra(stage: &Stage, page: Page, extra: impl Fn(&App) + 'static) -> Result<Snapshot, PlatformError> {
+    EXTRA.with(|e| *e.borrow_mut() = Some(Box::new(extra)));
+    let r = render_with(stage, page, RenderingRotation::NoRotation, None);
+    EXTRA.with(|e| *e.borrow_mut() = None);
+    r
+}
+
+thread_local! {
+    static EXTRA: RefCell<Option<Box<dyn Fn(&App)>>> = RefCell::new(None);
+}
+
+fn render_with(
+    stage: &Stage,
+    page: Page,
+    rotation: RenderingRotation,
+    press: Option<(f32, f32)>,
+) -> Result<Snapshot, PlatformError> {
+    use_offscreen_platform();
+    let app = App::new()?;
+    app.set_sheet_anim(0); // headless: no time passes, so no animation
+    let window = WINDOW.with(|cell| cell.borrow().clone()).ok_or(PlatformError::NoPlatform)?;
+    window.set_size(PhysicalSize::new(LANDSCAPE_W, LANDSCAPE_H));
+    apply(&app, stage);
+    set_page(&app, page);
+    EXTRA.with(|e| {
+        if let Some(f) = e.borrow().as_ref() {
+            f(&app);
+        }
+    });
+    app.show()?;
+    if let Some((x, y)) = press {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        // Lay the window out once (a first frame) so the press finds its target.
+        window.draw_if_needed(|renderer| {
+            let mut scratch = vec![Rgb8Pixel::new(0, 0, 0); (LANDSCAPE_W * LANDSCAPE_H) as usize];
+            renderer.render(&mut scratch, LANDSCAPE_W as usize);
+        });
+        let position = slint::LogicalPosition::new(x, y);
+        window.dispatch_event(WindowEvent::PointerMoved { position });
+        for _ in 0..if TAP_TWICE.with(|t| t.get()) { 2 } else { 1 } {
+            window.dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
+            if TAP_RELEASE.with(|t| t.get()) {
+                window.dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
+            }
+        }
+        // The press animations run on the platform's clock, which is real time here.
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        slint::platform::update_timers_and_animations();
+    }
+    let (w, h) = match rotation {
+        RenderingRotation::NoRotation | RenderingRotation::Rotate180 => (LANDSCAPE_W, LANDSCAPE_H),
+        _ => (PANEL_W, PANEL_H),
+    };
+    let mut buf = vec![Rgb8Pixel::new(0, 0, 0); (w * h) as usize];
+    window.request_redraw();
+    window.draw_if_needed(|renderer| {
+        renderer.set_rendering_rotation(rotation);
+        renderer.render(&mut buf, w as usize);
+    });
+    app.hide()?;
+    Ok(Snapshot { width: w, height: h, pixels: buf.into_iter().map(|p| [p.r, p.g, p.b]).collect() })
+}
+
+/// Writes a binary PPM (P6).
+pub fn write_ppm(snap: &Snapshot, path: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+    write!(f, "P6\n{} {}\n255\n", snap.width, snap.height)?;
+    for p in &snap.pixels {
+        f.write_all(p)?;
+    }
+    f.flush()
+}
+
+/// Drags a finger along `points` on a page (press at the first, moves, release at the last), the way the
+/// touch reader feeds Slint, and returns every command the UI sent. `extra` sets more on the app first;
+/// `between` runs after every move, as a view from the engine arrives mid-gesture on the unit (every 80 ms).
+pub fn drag_sends(
+    stage: &Stage,
+    page: Page,
+    extra: impl Fn(&App),
+    between: impl Fn(&App),
+    points: &[(f32, f32)],
+) -> Result<Vec<String>, PlatformError> {
+    use slint::platform::{PointerEventButton, WindowEvent};
+    use_offscreen_platform();
+    let app = App::new()?;
+    app.set_sheet_anim(0); // headless: no time passes, so no animation
+    let window = WINDOW.with(|cell| cell.borrow().clone()).ok_or(PlatformError::NoPlatform)?;
+    window.set_size(PhysicalSize::new(LANDSCAPE_W, LANDSCAPE_H));
+    apply(&app, stage);
+    set_page(&app, page);
+    extra(&app);
+    let sent = std::rc::Rc::new(RefCell::new(Vec::new()));
+    let s = sent.clone();
+    app.on_send(move |c| s.borrow_mut().push(c.to_string()));
+    app.show()?;
+    let frame = || {
+        window.draw_if_needed(|renderer| {
+            let mut scratch = vec![Rgb8Pixel::new(0, 0, 0); (LANDSCAPE_W * LANDSCAPE_H) as usize];
+            renderer.render(&mut scratch, LANDSCAPE_W as usize);
+        });
+        slint::platform::update_timers_and_animations();
+    };
+    frame();
+    let (first, last) = (points[0], points[points.len() - 1]);
+    let at = |p: (f32, f32)| slint::LogicalPosition::new(p.0, p.1);
+    window.dispatch_event(WindowEvent::PointerMoved { position: at(first) });
+    window.dispatch_event(WindowEvent::PointerPressed { position: at(first), button: PointerEventButton::Left });
+    frame();
+    for p in &points[1..] {
+        window.dispatch_event(WindowEvent::PointerMoved { position: at(*p) });
+        frame();
+        between(&app);
+        frame();
+    }
+    window.dispatch_event(WindowEvent::PointerReleased { position: at(last), button: PointerEventButton::Left });
+    window.dispatch_event(WindowEvent::PointerExited);
+    frame();
+    app.hide()?;
+    let out = sent.borrow().clone();
+    Ok(out)
+}
+
+/// The rows for a list on screen, kept in the model that is already there: changed rows are replaced one by
+/// one, and the whole list only when its length changes. A fresh model makes Slint rebuild every row, which on
+/// the unit (a view every 80 ms) dropped a finger's press before its release: taps and drags were lost.
+/// The preset sheet: the counts, the letters of the tab, and the page shown (presets.rs).
+pub fn apply_presets(app: &App, lib: &[rig::proto::PresetView]) {
+    let s = |x: &str| SharedString::from(x);
+    let count = |kind: &str| lib.iter().filter(|p| p.kind == kind).count() as i32;
+    app.set_step_presets_n(count("step"));
+    app.set_sound_presets_n(count("sound"));
+    let letter = app.get_bank_letter().chars().next();
+    let sh = presets::sheet(lib, app.get_bank_tab(), letter, app.get_bank_page().max(0) as usize);
+    let letters: Vec<SharedString> = sh.letters.iter().map(|c| c.to_string().into()).collect();
+    app.set_bank_letters(keep(app.get_bank_letters(), letters));
+    if letter.is_some_and(|l| !sh.letters.contains(&l)) {
+        app.set_bank_letter("".into());
+    }
+    app.set_bank_pages(sh.pages as i32);
+    app.set_bank_page(sh.page as i32);
+    let items: Vec<PresetItem> = sh.shown.iter().map(|p| PresetItem { name: s(&p.name), sounds: s(&p.sounds.join("  ·  ")), from: s(&p.from) }).collect();
+    app.set_bank_shown(keep(app.get_bank_shown(), items));
+}
+
+pub fn keep<T: Clone + PartialEq + 'static>(current: ModelRc<T>, rows: Vec<T>) -> ModelRc<T> {
+    if let Some(m) = current.as_any().downcast_ref::<VecModel<T>>() {
+        if m.row_count() == rows.len() {
+            for (i, r) in rows.into_iter().enumerate() {
+                if m.row_data(i).as_ref() != Some(&r) {
+                    m.set_row_data(i, r);
+                }
+            }
+        } else {
+            m.set_vec(rows);
+        }
+        return current;
+    }
+    ModelRc::new(VecModel::from(rows))
+}
+
+/// The Wi-Fi networks into the Settings page and its Wi-Fi sheet.
+pub fn apply_wifi(app: &App, nets: &[wifi::Net]) {
+    let rows: Vec<WifiNet> = nets
+        .iter()
+        .map(|n| WifiNet { path: s(&n.path), name: s(&n.name), bars: wifi::bars(n.strength), secured: n.secured, saved: n.saved, connected: n.connected() })
+        .collect();
+    app.set_wifi_name(s(nets.iter().find(|n| n.connected()).map_or("", |n| n.name.as_str())));
+    app.set_wifi_nets(keep(app.get_wifi_nets(), rows));
+    app.set_wifi_can_join(wifi::JOIN_ALLOWED);
+}
+
+/// The Setups sheet's list and where Save goes (`setups`).
+pub fn apply_setups(app: &App, rows: &[setups::Row], target: Option<&str>) {
+    let r: Vec<SetupRow> = rows.iter().map(|r| SetupRow { name: s(&r.name), detail: s(&r.detail), place: s(&r.place), warn: s(&r.warn) }).collect();
+    app.set_setups_rows(keep(app.get_setups_rows(), r));
+    app.set_setups_target(s(target.unwrap_or("")));
+}
+
+#[cfg(test)]
+mod keep_tests {
+    use super::*;
+
+    #[test]
+    fn an_unchanged_set_leaves_every_row_as_it_was() {
+        use_offscreen_platform();
+        let app = App::new().unwrap();
+        let stage = Stage::new(demo::demo_set(), Source::Cached, Position::start());
+        apply(&app, &stage);
+        let rows: Vec<Row> = app.get_rows().iter().collect();
+        let songs: Vec<Row> = app.get_songs().iter().collect();
+        let coming: Vec<Row> = app.get_coming().iter().collect();
+        assert!(rows.iter().any(|r| r.kinds.row_count() > 0), "the demo has songs with steps");
+        apply(&app, &stage);
+        // Equal rows are not set again: a Row with a new `kinds` model compares unequal
+        // (models compare by pointer), and every row would be redrawn each view.
+        assert!(app.get_rows().iter().zip(&rows).all(|(a, b)| a == *b));
+        assert!(app.get_songs().iter().zip(&songs).all(|(a, b)| a == *b));
+        assert!(app.get_coming().iter().zip(&coming).all(|(a, b)| a == *b));
+    }
+}
+
+#[cfg(test)]
+mod chart_tests {
+    use super::section_is_current;
+
+    #[test]
+    fn the_chart_marks_the_section_of_the_step_playing_now() {
+        assert!(section_is_current("Verse", "Verse"));
+        assert!(section_is_current("CHORUS", "Chorus 2"));
+        assert!(!section_is_current("Verse", "Verse Two"));
+        assert!(!section_is_current("Intro", "Verse"));
+        assert!(!section_is_current("", "Verse"));
+    }
+}
+
+/// The sequencer: the Settings toggle and the Perform page's PARTS tab.
+fn apply_parts(app: &App, v: &rig::proto::View) {
+    app.set_sequencer(v.sequencer);
+    let p = v.parts.clone().unwrap_or_default();
+    app.set_parts_on(v.parts.is_some());
+    app.set_parts_playing(p.playing);
+    app.set_parts_grid(p.grid);
+    app.set_parts_count_in(p.count_in as i32);
+    app.set_parts_bar(p.bar);
+    app.set_parts_beat(p.beat as i32);
+    let lanes: Vec<PartLaneItem> = p
+        .lanes
+        .iter()
+        .map(|l| PartLaneItem { name: s(&l.name), target: s(&l.target), clip: s(&l.clip), state: s(&l.state), permille: l.permille as i32, clips: l.clips as i32 })
+        .collect();
+    app.set_part_lanes(keep(app.get_part_lanes(), lanes));
+    app.set_part_files(keep(app.get_part_files(), p.files.iter().map(|f| s(f)).collect()));
+}
+
+/// What a sound is called on screen: its plugin, or for a MIDI out layer its own name ("Keys out").
+/// The selected sound's arp (the ARP tab) and the step's first arp (the strip while ARP is held).
+fn apply_arp(app: &App, v: &rig::proto::View, sel: Option<&rig::proto::LayerView>) {
+    let a = sel.and_then(|l| l.arp.as_ref());
+    app.set_arp_has(a.is_some());
+    app.set_song_grid(v.song_grid);
+    app.set_arp_held(v.arp_held);
+    app.set_shift_held(v.shift);
+    let first = v.layers.iter().find_map(|l| l.arp.as_ref());
+    app.set_arp_step_has(first.is_some());
+    let hold: Vec<SharedString> = first.map(sound::arp_values).unwrap_or_default().iter().map(|x| s(x)).collect();
+    app.set_hold_arp(keep(app.get_hold_arp(), hold));
+    let patterns: Vec<ArpPatternItem> = rig::arp_lib::PATTERNS.iter().map(|p| ArpPatternItem { name: s(p.name), style: s(p.style) }).collect();
+    app.set_arp_patterns(keep(app.get_arp_patterns(), patterns));
+    let m = &v.arp_midi;
+    app.set_arp_midi_files(keep(app.get_arp_midi_files(), m.files.iter().map(|f| s(f)).collect()));
+    app.set_arp_midi_file(m.file.map_or(-1, |i| i as i32));
+    let tracks: Vec<ArpTrackItem> = m.tracks.iter().map(|t| ArpTrackItem { track: t.track as i32, name: s(&t.name), notes: s(&format!("{} notes", t.notes)) }).collect();
+    app.set_arp_midi_tracks(keep(app.get_arp_midi_tracks(), tracks));
+    app.set_arp_midi_bar(m.bar.max(1) as i32);
+    let Some(a) = a else {
+        app.set_arp_lane(keep(app.get_arp_lane(), Vec::new()));
+        return;
+    };
+    let [rate, gate, octaves, fill, swing] = sound::arp_values(a);
+    app.set_arp_on(a.on);
+    app.set_arp_mode(rig::arp::Mode::ALL.iter().position(|&m| m == a.mode).unwrap_or(0) as i32);
+    app.set_arp_rate(s(&rate));
+    app.set_arp_gate(s(&gate));
+    app.set_arp_octaves(s(&octaves));
+    app.set_arp_fill(s(&fill));
+    app.set_arp_swing(s(&swing));
+    app.set_arp_octave_dir(s(&a.octave_dir.label().to_uppercase()));
+    app.set_arp_velocity(s(&a.velocity.label().to_uppercase()));
+    app.set_arp_restart(s(&a.restart.label().to_uppercase()));
+    app.set_arp_latch(a.latch);
+    app.set_arp_pedal_latches(a.pedal_latches);
+    let lane: Vec<ArpStep> = a
+        .lane
+        .iter()
+        .map(|st| ArpStep {
+            kind: match st.kind {
+                rig::arp::Kind::Play => 0,
+                rig::arp::Kind::Rest => 1,
+                rig::arp::Kind::Tie => 2,
+            },
+            accent: st.accent as i32,
+            octave: st.octave as i32,
+            ratchet: st.ratchets() as i32,
+            long: st.long,
+            pick: s(&sound::pick_text(st.pick)),
+        })
+        .collect();
+    app.set_arp_lane(keep(app.get_arp_lane(), lane));
+}
+
+fn layer_title(l: &rig::proto::LayerView) -> String {
+    if l.midi_out.is_some() && !l.name.is_empty() {
+        l.name.clone()
+    } else {
+        sound::plugin_names(&l.plugin).0
+    }
+}

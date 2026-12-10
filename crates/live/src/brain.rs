@@ -1,0 +1,1543 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Gigmeister
+//! The live engine's non-real-time half: where in the set we are, which sounds play, the edits.
+//!
+//! It owns the set, the position and the songs' sounds, gives every layer of the songs held
+//! ready a plugin slot, and tells the render thread which slots the keys reach (`ToRender`). It
+//! never runs on the audio thread: a host's control line, a file write or a plugin load may take
+//! milliseconds here and nothing is late because of it.
+//!
+//! Ours (spec "On stage"): the song before, the current song and the next one are loaded, so Next is gapless
+//! inside a song and into the next song, tails ring out, and going back is instant. Edits are live; they are written two seconds after the
+//! last one, and before a song's sounds are let go.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use engine::controls::Button;
+use engine::leds::Led;
+use hostlink::ctl::{Req, Resp};
+use rig::proto::{Cmd, KnobView, LayerView, PanelParam, PanelView, View};
+use rig::skin::{self, Skin};
+use std::sync::Arc;
+use rig::sounds::{PerformKnob, PERFORM_KNOBS};
+use crate::zone::Zone;
+use rig::params::{self as rparams, Section};
+use rig::fxunits;
+use rig::pedals::Action;
+
+mod remote;
+mod pads;
+mod devpanel;
+mod midi;
+mod accel;
+mod audio_in;
+mod tempo;
+mod command;
+mod devices;
+mod fx;
+mod health;
+mod knobs;
+mod layers;
+mod lights;
+mod memory;
+mod morphs;
+mod panel;
+mod pedals;
+mod perform;
+mod saving;
+mod scenes;
+mod sharing;
+mod surface;
+mod view;
+mod arp;
+mod parts;
+pub use remote::Remote;
+
+/// The quick page's section name.
+const QUICK: &str = "Quick";
+use rig::devices::DeviceTable;
+use rig::sounds::{self, Layer, SaveMode, SongSounds, StepSounds, WHOLE_SONG};
+use setlist::{Position, Set, Song};
+use vst2::PluginState;
+
+/// Plugin slots the engine attaches at start.
+pub const SLOTS: usize = 32;
+/// The slot of a sound that could not start (no free slot, not enough memory). It never runs, so
+/// such a sound is silent, but every sound keeps its place: the layers and their slots are paired
+/// by position everywhere, and a sound left out would hand the next one's slot to it.
+pub const NO_SLOT: usize = SLOTS - 1;
+/// The built-in FX units, on buses 0 and 1; rack r takes bus `FX_UNITS + r`.
+pub const FX_UNITS: usize = 2;
+/// The sends a slot has: the built-in units', then one per rack.
+pub const SENDS: usize = 16;
+/// The buses the sounds' own chains (inserts) take, after the racks'.
+const INSERT_BUSES: std::ops::Range<usize> = FX_UNITS + sounds::MAX_RACKS..SENDS;
+/// Edits are written this long after the last one.
+const AUTOSAVE_AFTER: Duration = Duration::from_secs(2);
+/// What a save asked for while Locked answers.
+pub(crate) const LOCKED: &str = "Locked: nothing is saved (Settings › Saving)";
+/// A quick Q-Link tick moves a parameter this much (0..1); a careful one or SHIFT less
+/// (`accel`).
+const KNOB_STEP: f32 = 0.005;
+/// The name a Perform Q-Link shows when it turns morphs (`MorphSource::Knob`) instead of a
+/// pinned parameter.
+const MORPH_KNOB: &str = "Morph";
+
+/// `ToRender::UsbStrips`: the pair carries the reverb's return, the delay's, the line in (as heard
+/// in the mix), or nothing.
+pub const USB_REVERB: u8 = 254;
+pub const USB_DELAY: u8 = 253;
+pub const USB_NONE: u8 = 255;
+pub const USB_LINE: u8 = 252;
+
+/// What the render thread is told.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum ToRender {
+    /// The slots the keys reach now (a step change).
+    Current(u64),
+    /// What each stereo pair after the main mix carries over USB (`engine::usbout`), in the
+    /// mixer's order: a slot, or `USB_LINE`, `USB_REVERB`, `USB_DELAY`, `USB_NONE`.
+    UsbStrips([u8; engine::usbout::PAIRS]),
+    /// A slot's zone: keys, velocities, transpose and curve.
+    Zone { slot: u8, zone: crate::zone::Zone },
+    Gain { slot: u8, gain: f32 },
+    /// Note-offs and sound-off to one slot (its zone changed under held keys, or it was let go).
+    Silence { slot: u8 },
+    LineGain(f32),
+    /// The line in goes straight to the mix (false: only to the sounds that take it, a vocoder's
+    /// voice, on a step that has one).
+    LineDirect(bool),
+    /// The master limiter on or off.
+    Limiter(bool),
+    /// The master EQ, dB: low, mid, high.
+    Eq([f32; 3]),
+    /// The FX units: returns as gains, the reverb's decay, the delay's time and feedback.
+    Fx { reverb_gain: f32, reverb_decay: f32, delay_gain: f32, delay_ms: f32, delay_feedback: f32 },
+    /// A slot's sends to the buses, gains: reverb, delay, then the racks.
+    Sends { slot: u8, sends: [f32; SENDS] },
+    /// A gain on a slot's sound before its level and sends: the expression pedal.
+    Trim { slot: u8, gain: f32 },
+    /// A slot is an FX rack that takes this bus as its audio in (None: an instrument).
+    Input { slot: u8, bus: Option<u8> },
+    /// All notes and sound off everywhere, MIDI OUT too.
+    Panic,
+    /// Stop lived with this exit code (`power::EXIT_POWER_OFF`): the brain has saved what it
+    /// should, the render loop fades out and stops as on a SIGTERM.
+    Exit(u8),
+    /// A keybed message to the current sounds only (not MIDI OUT).
+    Keys([u8; 3]),
+    /// MIDI clock to MIDI OUT at this tempo; `start`: a song became current (Start, from beat one).
+    Clock { bpm: f64, start: bool },
+    /// MIDI clock to MIDI OUT stopped (Stop).
+    ClockStop,
+    /// A slot's arpeggiator (`live::arp`): None plays straight.
+    Arp { slot: u8, arp: Option<rig::arp::ArpSettings> },
+    /// The song transport (`live::transport`): its tempo, meter and swing, and whether arps lock
+    /// to its grid (a Grid song); `start`: bar 1 is now.
+    Transport { bpm: f64, beats: u8, unit: u8, swing: f32, grid: bool, start: bool },
+    /// The song transport stopped (no song).
+    TransportStop,
+    /// The keybed moved this many octaves (before any zone, MIDI OUT too).
+    KeybedOctave(i8),
+    /// A new sample kit (`crate::pads::kit_to_addr`); the one it replaces comes back as
+    /// `FromRender::Retire`.
+    Kit(usize),
+    /// What the pads do (`crate::pads::PadRole` as its code).
+    Pads(u8),
+    /// Play a kit pad (0..=64, 64 the preview) from the screen; velocity 0 stops it.
+    PadHit { pad: u8, velocity: u8 },
+    /// MIDI out layer slot `k` (slot `SLOTS + k` for the routers and zones) plays this device
+    /// and channel (`crate::midiout`).
+    Out { k: u8, target: Option<crate::midiout::OutTarget> },
+    /// What a device's MIDI is for (`rig::midi::Role`): its notes play the keys' sounds, it is a
+    /// pedal box (pedal actions only, no notes), its controllers go up for morphs and learning,
+    /// it gets the clock.
+    PortRoles { port: u8, keys: bool, pedals: bool, controller: bool, clock: bool },
+    /// The song's sequencer parts (`crate::parts::to_addr`, 0: none) and its transpose; the
+    /// parts they replace come back as `FromRender::RetireParts`.
+    Parts { addr: usize, transpose: i8 },
+    /// Each part's slot in this step (`crate::parts::NO_SLOT`: its layer isn't in the step).
+    PartSlots([u8; rig::parts::MAX_PARTS]),
+    /// A step's cues for the parts (`rig::parts::Cue::code`), each at its part's boundary.
+    PartsCue([i16; rig::parts::MAX_PARTS]),
+    /// The parts start with these clips (`Cue::code`) from bar 1, after `count_in` bars: the
+    /// transport starts over too, and the MIDI clock gives Start on the downbeat.
+    PartsPlay { clips: [i16; rig::parts::MAX_PARTS], count_in: u8 },
+    /// The parts stop at the next bar, or `now`.
+    PartsStop { now: bool },
+    /// A part muted or unmuted at its boundary.
+    PartMute { part: u8, mute: bool },
+}
+
+/// What the render thread hands up from the surface.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum FromRender {
+    /// A Next press that passed the lockout.
+    Next,
+    /// Back one step (a held footswitch).
+    Prev,
+    Button { button: Button, down: bool },
+    Knob { knob: u8, delta: i8 },
+    KnobTouch { knob: u8, down: bool },
+    Wheel(i8),
+    Pad { pad: u8, velocity: u8 },
+    /// A key pressed on the keybed (note number, before any zone), for zone learning.
+    Key(u8),
+    /// A message from MIDI IN (not a footswitch given on the command line): pedals, learning.
+    MidiIn([u8; 3]),
+    /// A message from a foot controller (Bluetooth or USB MIDI).
+    Pedal([u8; 3]),
+    /// The keybed's mod wheel or aftertouch, for morphs.
+    Control([u8; 3]),
+    /// A controller or channel aftertouch from a USB MIDI device (`crate::ports`), for morphs
+    /// and learning. Nothing uses it yet.
+    PortCc { port: u8, msg: [u8; 3] },
+    /// A program change, or a bank select (CC 0, 32), from any MIDI input (Follow PC).
+    PortProgram { port: u8, msg: [u8; 3] },
+    /// A kit the render loop no longer uses, to be freed off the audio thread.
+    Retire(usize),
+    /// A pad hit on the Chop screen, with where the preview was (its own frames).
+    Tap { pad: u8, velocity: u8, at: Option<u64> },
+    /// Where the preview plays now (None: stopped).
+    Playhead(Option<u64>),
+    /// MAIN VOLUME is away from the level that plays and waits to be turned to it (that knob
+    /// value, `live::volume`); None once it has taken over.
+    VolumeWaiting(Option<u8>),
+    /// Sequencer parts the render loop no longer uses, to be freed off the audio thread.
+    RetireParts(usize),
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SlotStatus {
+    Empty,
+    Loading,
+    Ok,
+    Stopped,
+}
+
+/// The plugin hosts, as the brain needs them. The engine's `HostManager` in the real thing, a
+/// fake in tests.
+pub trait Hosts {
+    fn assign(&mut self, slot: usize, plugin: &Path, state: &PluginState);
+    /// `assign`, with extra environment for the host (a device's kind).
+    fn assign_with(&mut self, slot: usize, plugin: &Path, state: &PluginState, _env: &[(String, String)]) {
+        self.assign(slot, plugin, state)
+    }
+    fn release(&mut self, slot: usize);
+    fn status(&self, slot: usize) -> SlotStatus;
+    /// One control request; None when the host cannot be reached.
+    fn call(&mut self, slot: usize, req: Req) -> Option<Resp>;
+    /// Memory the system can still give, in MB (MemAvailable). None when unknown: no limits then.
+    fn mem_free_mb(&self) -> Option<u64> {
+        None
+    }
+    /// The sound a restart of this slot's host should come back with (its latest saved state).
+    fn remember(&mut self, _slot: usize, _state: &PluginState) {}
+    /// The resident memory of the slot's host, MB. None when unknown: no tidying then.
+    fn rss_mb(&self, _slot: usize) -> Option<u64> {
+        None
+    }
+    /// Restarts the slot's host with the state it was last told to remember.
+    fn restart(&mut self, _slot: usize) {}
+}
+
+/// Seen 2026-12-08: browsing twelve presets of a large stage-keyboard plugin grew its host from about 570 MB to 1.2 GB
+/// (the sample cache of every preset tried), and a restart with the same preset came back at
+/// 570 MB. Ours: a host that has grown this much past its lean size...
+pub const TIDY_GROWTH_MB: u64 = 300;
+/// ...is restarted once it has not played the current step for this long (its tail is done)...
+pub const TIDY_QUIET: Duration = Duration::from_secs(15);
+/// ...looked at this often.
+const TIDY_EVERY: Duration = Duration::from_secs(5);
+
+/// Seen 2026-12-07: one such host takes about 480 MB with its first program and grows to
+/// about 1 GB as presets are browsed (its sample cache), and the unit has no swap. Since
+/// 2026-12-08 such plugins are devices (always running, cache capped), so these guard only the
+/// other plugins' instances. Seen: three devices leave about 0.7-0.9 GB. Ours: the song before is
+/// kept warm only with this much free...
+pub const WARM_NEEDS_MB: u64 = 800;
+/// ...and below this, checked every tick, the warm songs are let go (the song before first).
+pub const LOW_MB: u64 = 350;
+/// A new sound first lets go of the warm songs, and is refused, when what it takes would leave
+/// less than this free (9 Dec: a flat 500 MB refused a 50 MB MeowSynth on the song being played with 395 MB free)...
+pub const FLOOR_MB: u64 = 150;
+/// ...what it takes being what a running instance of its plugin holds, or else this.
+pub const NEW_SOUND_MB: u64 = 150;
+
+/// Where the brain's words go: the render thread, the DIN port, the surface lights.
+pub trait Out {
+    fn render(&mut self, c: ToRender);
+    fn din(&mut self, bytes: &[u8]);
+    fn led(&mut self, l: Led);
+    /// A message to MIDI device `port` (`crate::ports`), outside the keys: a program change, a
+    /// volume. DIN's go the way of `din`.
+    fn midi(&mut self, port: u8, bytes: &[u8]) {
+        if port == crate::zone::PORT_DIN {
+            self.din(bytes);
+        }
+    }
+}
+
+/// A song held ready: its sounds and, per step id, the slot of each layer.
+struct Loaded {
+    sounds: SongSounds,
+    slots: HashMap<String, Vec<usize>>,
+    /// Edited since its file was written.
+    edited: bool,
+}
+
+/// How long a dropout keeps the engine light amber.
+const DROPOUT_RECENT: Duration = Duration::from_secs(60);
+
+/// An open panel: the slot whose plugin's skin it shows, the page and its Q-Link bank, and the
+/// values of the parameters the page shows.
+struct Panel {
+    slot: usize,
+    folder: PathBuf,
+    skin: Arc<Skin>,
+    tab: usize,
+    params: Vec<PanelParam>,
+}
+
+pub struct Paths {
+    pub sounds: PathBuf,
+    pub plugins: PathBuf,
+    pub set: PathBuf,
+}
+
+/// The Mixer page's meters from the render loop (`View::mix_peak`, `fx_peaks`, `spectrum`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MixMeters {
+    pub mix_peak: f32,
+    pub fx_peaks: [f32; 2],
+    pub spectrum: Vec<f32>,
+}
+
+/// What the next `edited()` marks as changed since its preset (`sounds::PresetRef`). Ours
+/// (2026-12-09): most edits are the selected sound's; the few that are not say so first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Mark {
+    /// The selected sound and the step.
+    #[default]
+    Selected,
+    /// Only the step (a sound added, removed or muted, the step's FX).
+    Step,
+    /// Neither: not something a preset holds (song transpose, pads, Perform Q-Links).
+    Nothing,
+}
+
+pub struct Brain {
+    mark: Mark,
+    paths: Paths,
+    set: Set,
+    pos: Position,
+    loaded: HashMap<String, Loaded>,
+    used: [bool; SLOTS],
+    /// What a running slot holds, while that is known (assigned or saved since its last edit):
+    /// a layer with the same plugin and state shares the slot instead of starting another.
+    shapes: HashMap<usize, (String, PluginState)>,
+    selected: usize,
+    sections: Vec<Section>,
+    /// The slot whose parameters `sections` describes.
+    sections_for: Option<usize>,
+    section: usize,
+    /// The first section is the selected sound's quick page (`Layer::quick`).
+    quick_on: bool,
+    /// The selected sound's panel (its plugin's MPC skin), while it is open.
+    panel: Option<Panel>,
+    /// A device's own panel, while it is open (instead of `panel`).
+    s4: Option<devpanel::S4Panel>,
+    /// The next panel refresh reads the parameters only (a knob turned), not the list.
+    s4_params_only: bool,
+    /// Skins read so far, per plugin folder (None: it has none).
+    skins: HashMap<PathBuf, Option<Arc<Skin>>>,
+    /// Whether a plugin folder has a skin, looked at once (the view asks for every layer).
+    skin_seen: std::cell::RefCell<HashMap<PathBuf, bool>>,
+    page: usize,
+    pages: usize,
+    program: i32,
+    preset: String,
+    knobs: Vec<KnobView>,
+    touched: u8,
+    presets: Vec<String>,
+    shift: bool,
+    /// The keybed's octave move, -4..+3 (`Cmd::KeybedOctave`).
+    keybed_oct: i8,
+    learning: Option<Option<u8>>,
+    dirty_since: Option<Instant>,
+    /// Songs whose sounds file (and its backup) could not be read: never saved over, so the
+    /// file can still be rescued. Played as empty until then.
+    unreadable: HashSet<String>,
+    /// Why global.json could not be read, if it could not: then it is never saved over.
+    global_unreadable: Option<String>,
+    plugins: Vec<String>,
+    /// The installed plugins that take the line in as their audio in (`sounds::takes_line_in`).
+    line_in_plugins: Vec<String>,
+    line_db: f32,
+    limiter: bool,
+    light: bool,
+    /// Scenes in use (`sounds::Global::scenes`).
+    scenes: bool,
+    /// Sequencer in use (`sounds::Global::sequencer`).
+    sequencer: bool,
+    /// The soloed sounds, by slot: with any of the step's on, only those play. Not saved.
+    solo: std::collections::HashSet<usize>,
+    limit_db: f32,
+    mix: MixMeters,
+    eq: [f32; 3],
+    message: String,
+    /// The slot whose "… loading" `message` shows: the message goes once that slot's host is in.
+    loading_msg: Option<usize>,
+    /// The screen's page, and a page the hardware asked for.
+    screen: String,
+    /// A value tapped on the screen that the big wheel turns: the command with `%D`, and the step.
+    wheel: Option<(String, f32)>,
+    screen_ask: String,
+    screen_seq: u32,
+    /// Something in the view changed since the last `take_view`.
+    changed: bool,
+    mem_checked: Option<Instant>,
+    /// The Perform page's Q-Links as they read now.
+    perform: Vec<KnobView>,
+    /// SHIFT was down when this Q-Link was touched and it has not turned since: a pin on release.
+    pin_touch: Option<u8>,
+    /// When each Q-Link last ticked, for its acceleration.
+    accel: accel::Accel,
+    /// The share of a step each tick of the Q-Link turn being handled moves (`accel`); 1 for a
+    /// turn from the screen or a remote.
+    knob_gain: f32,
+    /// Each slot's preset name as last read, for the layers not selected.
+    names: HashMap<usize, String>,
+    mem_free: Option<u64>,
+    dropouts: u64,
+    dropout_at: Option<Instant>,
+    /// Blocks each slot's host has missed so far, as the render loop counts them.
+    late: [u64; SLOTS],
+    /// Of those, the ones since `late_at`'s minute began, and when a host was last late.
+    late_lately: [u64; SLOTS],
+    late_at: Option<Instant>,
+    late_who: String,
+    /// What the current step plays (the render thread's mask).
+    current_mask: u64,
+    /// When each slot last played the current step.
+    heard_at: HashMap<usize, Instant>,
+    /// Each running host's lean size, MB: measured after it starts, before it is browsed.
+    rss_base: HashMap<usize, u64>,
+    tidy_checked: Option<Instant>,
+    /// The devices running, by plugin ("Stage Piano"): those `Global::devices` starts with the
+    /// show, then any a step needed more of. Device d runs on slot `device_slot[d]`, all night.
+    devices: Vec<String>,
+    device_slot: Vec<usize>,
+    /// `Global::devices` as loaded (or the table's), written back unchanged.
+    devices_cfg: Vec<String>,
+    /// Which plugins are devices and which is the FX rack (`devices.json`).
+    devtab: DeviceTable,
+    /// Why `devices.json` could not be read, shown at start.
+    devtab_unreadable: Option<String>,
+    fx: rig::sounds::Fx,
+    /// The FX racks: the slot each runs on, its units as saved, what its units are ("Hall ·
+    /// Delay"), and which one the Sound page edits instead of the selected layer.
+    rack_slot: Vec<usize>,
+    racks_cfg: Vec<PluginState>,
+    rack_names: Vec<String>,
+    /// Each rack's bypassed units (`sounds::Global::rack_kept`); no longer used since racks are
+    /// per step (`StepFx::rack_kept`), kept so the global file keeps what it had.
+    rack_kept: Vec<Vec<u16>>,
+    /// The units each rack was last given (the current step's, or `fxunits::clean_state`).
+    rack_given: Vec<PluginState>,
+    /// The units of the chain the Sound page edits, by type, as last read; empty otherwise.
+    chain_types: Vec<usize>,
+    editing_rack: Option<usize>,
+    rack_dirty: bool,
+    /// The racks' names have been read since they started.
+    racks_read: bool,
+    /// The sounds' own chains: a sound's slot -> the rack slot it plays through and its bus;
+    /// the units each rack was last given; each rack's units as text.
+    inserts: HashMap<usize, (usize, usize)>,
+    insert_given: HashMap<usize, PluginState>,
+    insert_names: HashMap<usize, String>,
+    /// The Sound page edits the selected sound's own chain.
+    editing_insert: bool,
+    /// Whose sound each device holds now: (song, step).
+    device_owner: HashMap<usize, (String, String)>,
+    /// Devices edited since they took their owner's sound: read back before they move on.
+    device_dirty: std::collections::HashSet<usize>,
+    /// Devices whose host could not take their owner's sound yet (still loading): it is sent
+    /// once the host is in (`poll_hosts`).
+    device_pending: HashMap<usize, PluginState>,
+    load_pct: u32,
+    /// The song the Perform Q-Links were last read in (Keep value works within a song).
+    perform_song: Option<usize>,
+    /// REC: controllers from MIDI IN are kept in the selected MIDI out layer's `send`.
+    learning_cc: bool,
+    pedals: rig::pedals::Pedals,
+    /// The expression pedal: where it is (0 heel .. 1 toe, at the toe until it moves), its
+    /// controller, and whether the next controller moved is learned as it.
+    expression: f32,
+    expression_cc: u8,
+    expression_learning: bool,
+    /// The tempo each slot's plugin was last told, BPM.
+    tempo_told: HashMap<usize, f64>,
+    /// TAP TEMPO: the taps so far, and the tempo they gave for a song (its setlist id).
+    taps: Vec<Instant>,
+    tapped: Option<(String, f64)>,
+    /// The FX units need rendering again (a tapped tempo moved the delay).
+    fx_due: bool,
+    /// MIDI clock out on (`sounds::Global::clock_out`).
+    clock_out: bool,
+    /// How song edits are kept (`sounds::SaveMode`).
+    save_mode: SaveMode,
+    /// A panic was caught since the last save by hand (`fault`): autosave holds off, since what
+    /// it would write may be half changed, and each save overwrites the one backup.
+    faulted: bool,
+    /// Where a vocoder's voice comes from (`sounds::Global::voice_in`).
+    voice_in: rig::sounds::VoiceIn,
+    /// The USB audio input plugged in now (`crate::usbaudio`), and its peak as last told.
+    usb_audio: Option<String>,
+    usb_peak: f32,
+    /// Without autosave: the edits of songs let go before they were saved, kept until Save,
+    /// Revert or shutdown, and used when the song is loaded again.
+    unsaved: HashMap<String, SongSounds>,
+    /// The power button's "Power off?" prompt, and the countdown last shown.
+    power: crate::power::Prompt,
+    power_left: u8,
+    /// The preset library as the screen lists it (read at start and when it changes).
+    library: Vec<rig::proto::PresetView>,
+    /// The next view carries the library (it changed, or a screen said Hello).
+    library_send: bool,
+    /// The plugin and preset lists as the screen last got them (None: send them).
+    lists_sent: Option<(Vec<String>, Vec<String>)>,
+    /// The song and tempo the MIDI clock was last started or set for (None: stopped).
+    clock_told: Option<(String, f64)>,
+    /// ERASE was pressed once: a second press soon after removes the sound.
+    erase_at: Option<Instant>,
+    /// Where each morph source is (`MorphSource::index`), 0..1, and which moved since their
+    /// morphs were last applied.
+    morph_pos: HashMap<sounds::MorphSource, f32>,
+    morph_due: std::collections::HashSet<sounds::MorphSource>,
+    /// Morph learn waits for a controller on an external MIDI port to become its source.
+    morph_learn_cc: bool,
+    /// Morph learn: the Sound page's edits set the end of this source's morphs (`Cmd::MorphLearn`).
+    morph_learn: Option<sounds::MorphSource>,
+    /// The selected sound's morphs and its racks' as the Sound page lists them.
+    morph_views: Vec<rig::proto::MorphView>,
+    /// The rotary speakers were last switched to fast, and each device's speed parameter.
+    rotary_fast: bool,
+    /// ARP is held (its Q-Links shape the arp) and whether a Q-Link was turned meanwhile.
+    arp_held: bool,
+    arp_turned: bool,
+    /// Q-Link detents toward the next stepped arp value.
+    arp_acc: [i32; 4],
+    /// MIDI files the ARP tab can take a lane from, the one picked, its parsed contents, and the
+    /// bar the figure starts from.
+    arp_midi: Vec<(std::path::PathBuf, String)>,
+    arp_midi_pick: Option<(usize, rig::smf::Smf)>,
+    /// The sequencer (`brain::parts`).
+    seq: parts::Seq,
+    arp_midi_bar: u32,
+    /// The song and tempo the transport was last told.
+    transport_told: Option<(String, f64, bool, f32)>,
+    rotary_param: HashMap<usize, Option<i32>>,
+    /// The step is on scene II (when it has one). Ours: every step starts on scene I.
+    scene_ii: bool,
+    /// The sample screens' state (`crate::desk`).
+    desk: crate::desk::Desk,
+    /// What the pads do now, and the pads last sent as a kit (with whether it was the chop kit).
+    pad_role: crate::pads::PadRole,
+    kit_sent: Option<(Vec<rig::samples::PadAssign>, bool)>,
+    /// MIDI devices, the aux keyboard and the MIDI out layers (`midi`).
+    midi: midi::MidiState,
+}
+
+impl Brain {
+    pub fn new(paths: Paths, set: Set, pos: Position) -> Brain {
+        let (devtab, devtab_unreadable) = match DeviceTable::load(paths.sounds.parent().unwrap_or(Path::new("."))) {
+            Ok(t) => (t, None),
+            Err(e) => (DeviceTable::default(), Some(e)),
+        };
+        let plugins = offer(&devtab, list_plugins(&paths.plugins));
+        let line_in_plugins = line_in_plugins(&paths.plugins, &plugins);
+        let pos = set.clamp_position(pos);
+        rig::sounds::sweep_temp(&paths.sounds);
+        let (global, global_unreadable) = match rig::sounds::Global::load_checked(&paths.sounds) {
+            Ok(g) => (g, None),
+            Err(e) => (rig::sounds::Global::default(), Some(e)),
+        };
+        let sounds_dir = paths.sounds.clone();
+        Brain {
+            paths,
+            set,
+            pos,
+            loaded: HashMap::new(),
+            used: [false; SLOTS],
+            shapes: HashMap::new(),
+            selected: 0,
+            sections: Vec::new(),
+            sections_for: None,
+            section: 0,
+            quick_on: false,
+            panel: None,
+            s4: None,
+            s4_params_only: false,
+            skins: HashMap::new(),
+            skin_seen: Default::default(),
+            page: 0,
+            pages: 0,
+            program: 0,
+            preset: String::new(),
+            knobs: Vec::new(),
+            touched: 0,
+            mark: Mark::Selected,
+            presets: Vec::new(),
+            shift: false,
+            keybed_oct: 0,
+            learning: None,
+            dirty_since: None,
+            unreadable: HashSet::new(),
+            global_unreadable,
+            plugins,
+            line_in_plugins,
+            line_db: global.line_db,
+            limiter: global.limiter,
+            light: global.light,
+            scenes: global.scenes,
+            sequencer: global.sequencer,
+            solo: Default::default(),
+            limit_db: 0.0,
+            mix: MixMeters::default(),
+            eq: global.eq,
+            message: String::new(),
+            loading_msg: None,
+            screen: "perform".into(),
+            wheel: None,
+            screen_ask: String::new(),
+            screen_seq: 0,
+            changed: true,
+            mem_checked: None,
+            perform: vec![KnobView::default(); PERFORM_KNOBS],
+            pin_touch: None,
+            accel: accel::Accel::default(),
+            knob_gain: 1.0,
+            names: HashMap::new(),
+            mem_free: None,
+            dropouts: 0,
+            dropout_at: None,
+            late: [0; SLOTS],
+            late_lately: [0; SLOTS],
+            late_at: None,
+            late_who: String::new(),
+            current_mask: 0,
+            heard_at: HashMap::new(),
+            rss_base: HashMap::new(),
+            tidy_checked: None,
+            devices: Vec::new(),
+            device_slot: Vec::new(),
+            devices_cfg: global.devices.clone().unwrap_or_else(|| devtab.default_devices()),
+            devtab,
+            devtab_unreadable,
+            fx: global.fx,
+            rack_slot: Vec::new(),
+            racks_cfg: global.racks.iter().take(sounds::MAX_RACKS).cloned().collect(),
+            rack_names: Vec::new(),
+            rack_kept: global.rack_kept.clone(),
+            rack_given: Vec::new(),
+            chain_types: Vec::new(),
+            editing_rack: None,
+            rack_dirty: false,
+            racks_read: false,
+            inserts: HashMap::new(),
+            insert_given: HashMap::new(),
+            insert_names: HashMap::new(),
+            editing_insert: false,
+            device_owner: HashMap::new(),
+            device_dirty: std::collections::HashSet::new(),
+            device_pending: HashMap::new(),
+            load_pct: 0,
+            perform_song: None,
+            learning_cc: false,
+            pedals: rig::pedals::Pedals::new(global.pedals.clone()),
+            expression: 1.0,
+            expression_cc: global.expression_cc,
+            expression_learning: false,
+            tempo_told: HashMap::new(),
+            taps: Vec::new(),
+            tapped: None,
+            fx_due: false,
+            clock_out: global.clock_out,
+            save_mode: global.save_mode(),
+            faulted: false,
+            voice_in: global.voice_in,
+            usb_audio: None,
+            usb_peak: 0.0,
+            unsaved: HashMap::new(),
+            power: crate::power::Prompt::new(),
+            power_left: 0,
+            library: Vec::new(),
+            library_send: true,
+            lists_sent: None,
+            clock_told: None,
+            erase_at: None,
+            // Every source at rest until it moves, the pedal too: a step plays its sounds as set
+            // when no pedal is plugged in, as stage pianos do.
+            morph_pos: HashMap::new(),
+            morph_due: Default::default(),
+            morph_learn_cc: false,
+            morph_learn: None,
+            morph_views: Vec::new(),
+            rotary_fast: false,
+            arp_held: false,
+            arp_turned: false,
+            arp_acc: [0; 4],
+            arp_midi: Vec::new(),
+            arp_midi_pick: None,
+            seq: Default::default(),
+            arp_midi_bar: 1,
+            transport_told: None,
+            rotary_param: HashMap::new(),
+            scene_ii: false,
+            desk: crate::desk::Desk::new(samples::Library::beside(&sounds_dir), sounds_dir.with_file_name("inbox")),
+            pad_role: crate::pads::PadRole::Steps,
+            kit_sent: None,
+            midi: midi::MidiState::new(&global),
+        }
+    }
+
+    /// Shows `what` on the screen's message line.
+    pub fn say(&mut self, what: &str) {
+        self.message = what.to_string();
+        self.changed = true;
+    }
+
+    pub fn position(&self) -> Position {
+        self.pos
+    }
+
+    /// Start: load the songs around the position and apply its step.
+    pub fn start(&mut self, h: &mut dyn Hosts, o: &mut dyn Out) {
+        self.read_library();
+        o.render(ToRender::LineGain(db_to_gain(self.line_db)));
+        o.render(ToRender::Limiter(self.limiter));
+        o.render(ToRender::Eq(self.eq));
+        self.tell_port_roles(o);
+        self.start_devices(h);
+        self.start_racks(h, o);
+        self.go(self.pos, h, o);
+        if let Some(e) = &self.devtab_unreadable {
+            self.message = format!("No devices: {e}");
+            self.changed = true;
+        }
+    }
+
+    /// Some sound of the step is soloed.
+    fn soloing(&self) -> bool {
+        self.cur_layers().is_some_and(|(_, slots)| slots.iter().any(|s| self.solo.contains(s)))
+    }
+
+    /// The level and sends of the sound on slot `s`: straight to the mix, or, with its own
+    /// chain, all of it into the chain, whose output then has the level's sends.
+    fn route(&self, s: usize, layer: &Layer, o: &mut dyn Out) {
+        let mut layer = layer.on_scene(self.on_ii());
+        if self.soloing() && !self.solo.contains(&s) {
+            layer.mute = true;
+        }
+        let layer = &layer;
+        // A sound heard only through the racks (a layer whose effects a rack runs) plays dry
+        // when none of the racks it sends to runs, instead of going silent.
+        let racks_only = layer.racks_only && layer.rack_sends.iter().take(self.rack_slot.len()).any(|&g| g > 0.0);
+        o.render(ToRender::Trim { slot: s as u8, gain: layer.expression_gain(self.expression) });
+        o.render(ToRender::Input { slot: s as u8, bus: self.audio_bus(layer) });
+        match (layer.insert.is_some(), self.inserts.get(&s)) {
+            (true, Some(&(r, bus))) => {
+                let mut into = [0.0; SENDS];
+                into[bus] = layer.gain();
+                o.render(ToRender::Gain { slot: s as u8, gain: 0.0 });
+                o.render(ToRender::Sends { slot: s as u8, sends: into });
+                o.render(ToRender::Gain { slot: r as u8, gain: if racks_only { 0.0 } else { 1.0 } });
+                // The chain's input already has the sound's level.
+                let raw = Layer { mute: false, level_db: 0.0, ..layer.clone() };
+                o.render(ToRender::Sends { slot: r as u8, sends: Self::sends_of(&raw) });
+            }
+            _ => {
+                o.render(ToRender::Gain { slot: s as u8, gain: if racks_only { 0.0 } else { layer.gain() } });
+                o.render(ToRender::Sends { slot: s as u8, sends: Self::sends_of(layer) });
+            }
+        }
+    }
+
+    /// An edited device's sound, written into the layer of the step that owns it.
+    fn read_back(&mut self, s: usize, h: &mut dyn Hosts) {
+        if self.device_dirty.remove(&s) && !self.device_pending.contains_key(&s) {
+            if let Some((g, step)) = self.device_owner.get(&s).cloned() {
+                if let Some(Resp::State { state: was }) = h.call(s, Req::GetState) {
+                    if let Some(l) = self.loaded.get_mut(&g) {
+                        if let (Some(st), Some(slots)) = (l.sounds.steps.get_mut(&step), l.slots.get(&step)) {
+                            if let Some(i) = slots.iter().position(|&x| x == s) {
+                                st.layers[i].state = was;
+                                l.edited = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn song(&self) -> Option<&Song> {
+        self.set.song(self.pos.song)
+    }
+
+    /// The song's step ids in sequence order; a song without steps is one step, `WHOLE_SONG`.
+    fn sequence(song: &Song) -> Vec<String> {
+        if song.step_sequence.is_empty() {
+            vec![WHOLE_SONG.to_string()]
+        } else {
+            song.step_sequence.clone()
+        }
+    }
+
+    fn step_id(&self) -> Option<String> {
+        let song = self.song()?;
+        Self::sequence(song).get(self.pos.step).cloned()
+    }
+
+    /// The step whose sounds play now (this one or the one it shares).
+    fn source(&self) -> Option<String> {
+        let song = self.song()?;
+        let l = self.loaded.get(&song.song_id)?;
+        l.sounds.source_step(&Self::sequence(song), self.pos.step).map(|s| s.to_string())
+    }
+
+    /// Switches every rotary speaker between slow and fast: each device's Rotary Speed and the
+    /// Speed of every Rotary unit in the racks and the sounds' own chains.
+    fn rotary(&mut self, h: &mut dyn Hosts) {
+        self.rotary_fast = !self.rotary_fast;
+        let want = if self.rotary_fast { "Fast" } else { "Slow" };
+        let mut speeds: Vec<(usize, i32)> = Vec::new();
+        for &s in &self.device_slot.clone() {
+            if !self.rotary_param.contains_key(&s) {
+                let found = match h.call(s, Req::Params { first: 0, count: 4096 }) {
+                    Some(Resp::Params { params }) => params.iter().find(|p| p.name == "Rotary Speed").map(|p| p.index),
+                    _ => None,
+                };
+                self.rotary_param.insert(s, found);
+            }
+            if let Some(Some(i)) = self.rotary_param.get(&s) {
+                speeds.push((s, *i));
+            }
+        }
+        let chains: Vec<usize> = self.rack_slot.iter().copied().chain(self.inserts.values().map(|&(r, _)| r)).collect();
+        for r in chains {
+            if let Some(Resp::Params { params }) = h.call(r, Req::Params { first: 0, count: (sounds::RACK_UNITS * sounds::RACK_PER_UNIT) as i32 }) {
+                for p in params.iter().step_by(sounds::RACK_PER_UNIT).filter(|p| p.display == "Rotary") {
+                    speeds.push((r, p.index + 1));
+                }
+            }
+        }
+        for (s, i) in speeds {
+            for v in [0.0, 0.5, 1.0, 0.25, 0.75, 0.4, 0.6] {
+                if let Some(Resp::Param { param }) = h.call(s, Req::SetParam { index: i, value: v }) {
+                    if param.display == want {
+                        break;
+                    }
+                }
+            }
+        }
+        self.message = format!("Rotary {}", want.to_lowercase());
+    }
+
+    /// The sounds the current step plays, to change (the step they come from).
+    fn cur_step_mut(&mut self) -> Option<&mut StepSounds> {
+        let g = self.song()?.song_id.clone();
+        let src = self.source()?;
+        self.loaded.get_mut(&g)?.sounds.steps.get_mut(&src)
+    }
+
+    /// The current song's transpose, semitones.
+    fn song_transpose(&self) -> i8 {
+        self.song().and_then(|s| self.loaded.get(&s.song_id)).map_or(0, |l| l.sounds.transpose)
+    }
+
+    fn cur_layers(&self) -> Option<(&Vec<Layer>, &Vec<usize>)> {
+        let song = self.song()?;
+        let l = self.loaded.get(&song.song_id)?;
+        let src = self.source()?;
+        Some((&l.sounds.steps.get(&src)?.layers, l.slots.get(&src)?))
+    }
+
+    /// The slot the Sound page edits: the rack being edited, else the selected layer's.
+    fn sel_slot(&self) -> Option<usize> {
+        if self.editing_insert {
+            return self.layer_slot().and_then(|s| self.inserts.get(&s)).map(|&(r, _)| r);
+        }
+        match self.editing_rack {
+            Some(r) => self.rack_slot.get(r).copied(),
+            None => self.layer_slot(),
+        }
+    }
+
+    /// The selected layer's slot.
+    fn layer_slot(&self) -> Option<usize> {
+        self.cur_layers().and_then(|(_, s)| s.get(self.selected).copied())
+    }
+
+    /// Moves to `p`: songs loaded and let go around it, its step applied.
+    pub fn go(&mut self, p: Position, h: &mut dyn Hosts, o: &mut dyn Out) {
+        let p = self.set.clamp_position(p);
+        let song_changed = p.song != self.pos.song;
+        if p != self.pos {
+            self.scene_ii = false;
+            self.solo.clear();
+        }
+        self.pos = p;
+        // Warm: the song before (its tails ring out, going back is instant), this one and the next.
+        let keep: Vec<String> = [p.song.checked_sub(1), Some(p.song), Some(p.song + 1)]
+            .iter()
+            .flatten()
+            .filter_map(|&i| self.set.song(i))
+            .map(|s| s.song_id.clone())
+            .collect();
+        // The new step plays first. Writing the songs that leave (reading every sound back, an
+        // fsync) and loading the next one wait until it does, so they never hold up a change
+        // inside the warm songs. Only a jump to a song not held yet frees and loads first, so it
+        // gets the slots and the memory.
+        if song_changed {
+            self.drop_locked_edits(p, h, o);
+        }
+        let here_held = self.set.song(p.song).is_none_or(|s| self.loaded.contains_key(&s.song_id));
+        if !here_held {
+            self.hold_around(p, &keep, h, o);
+        }
+        if song_changed {
+            self.selected = 0;
+        }
+        self.apply(h, o);
+        if here_held {
+            self.hold_around(p, &keep, h, o);
+        }
+    }
+
+    fn load_song(&mut self, song: &Song, h: &mut dyn Hosts) {
+        let kept = self.unsaved.remove(&song.song_id);
+        let edited = kept.is_some();
+        let sounds = match kept.map(Ok).unwrap_or_else(|| sounds::load(&self.paths.sounds, &song.song_id, &song.title)) {
+            Ok(s) => {
+                self.unreadable.remove(&song.song_id);
+                s
+            }
+            Err(e) => {
+                self.message = e;
+                self.unreadable.insert(song.song_id.clone());
+                SongSounds::new(&song.song_id, &song.title)
+            }
+        };
+        let mut sounds = sounds;
+        let mut slots = HashMap::new();
+        for (step, st) in sounds.steps.iter_mut() {
+            // Each device layer gets a device of its kind the step does not use yet.
+            for i in 0..st.layers.len() {
+                let plugin = st.layers[i].plugin.clone();
+                if self.devtab.kind(&plugin).is_some() {
+                    let taken: Vec<Layer> = st.layers[..i].to_vec();
+                    let state = st.layers[i].state.clone();
+                    st.layers[i].device = match self.free_device(&plugin, &state, &taken, h) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            self.message = e;
+                            None
+                        }
+                    };
+                }
+            }
+            let mut v: Vec<usize> = Vec::with_capacity(st.layers.len());
+            for l in &st.layers {
+                let s = self.instantiate(l, &v, h).unwrap_or(NO_SLOT);
+                v.push(s);
+            }
+            slots.insert(step.clone(), v);
+        }
+        self.loaded.insert(song.song_id.clone(), Loaded { sounds, slots, edited });
+    }
+
+    /// Gives the layer a free slot and starts its plugin there.
+    /// `taken`: the slots the step's other sounds play on. A running sound is shared only with
+    /// other steps and songs, never twice on one step: each slot has one zone, level and sends,
+    /// so two Pianos split over the keys need two instances.
+    fn instantiate(&mut self, l: &Layer, taken: &[usize], h: &mut dyn Hosts) -> Option<usize> {
+        if l.is_midi_out() {
+            return Some(NO_SLOT); // no plugin: it plays through an out slot (`apply_midi`)
+        }
+        if let Some(d) = l.device.map(|d| d as usize).filter(|&d| d < self.devices.len() && self.devices[d] == l.plugin) {
+            return Some(self.device_slot[d]); // its sound is recalled on the device when its step plays
+        }
+        if let Some((&s, _)) = self.shapes.iter().find(|(s, (p, st))| *p == l.plugin && *st == l.state && !taken.contains(s)) {
+            return Some(s); // the same sound runs already: share it (Ours, for a large plugin's memory)
+        }
+        self.start_slot(l, h)
+    }
+
+    /// Starts the layer's plugin on a slot of its own.
+    fn start_slot(&mut self, l: &Layer, h: &mut dyn Hosts) -> Option<usize> {
+        let Some(s) = self.free_slot() else {
+            self.message = format!("No free slot for {}: too many sounds held ready", l.name);
+            return None;
+        };
+        if !self.free_memory(self.need_mb(&l.plugin, h) + FLOOR_MB, h) {
+            self.message = format!("Not enough memory for {}: {} MB free", l.name, h.mem_free_mb().unwrap_or(0));
+            return None;
+        }
+        self.used[s] = true;
+        self.assign(h, s, &l.plugin, &l.state);
+        self.rss_base.remove(&s);
+        self.names.remove(&s);
+        self.shapes.insert(s, (l.plugin.clone(), l.state.clone()));
+        Some(s)
+    }
+
+    /// The selected layer's slot, made its own before an edit to its sound: a slot other layers
+    /// share is copied first (the copy starts with the same sound). None when there is nothing
+    /// to edit yet: no layer, or its own copy is still loading.
+    fn edit_slot(&mut self, h: &mut dyn Hosts, o: &mut dyn Out) -> Option<usize> {
+        if self.editing_insert {
+            return self.sel_slot();
+        }
+        if let Some(r) = self.editing_rack {
+            return self.rack_slot.get(r).copied();
+        }
+        let s = self.layer_slot()?;
+        if self.is_device(s) {
+            self.device_dirty.insert(s);
+            return Some(s);
+        }
+        self.shapes.remove(&s); // about to change
+        if self.refs(s) <= 1 {
+            return Some(s);
+        }
+        let mut layer = self.cur_layers()?.0.get(self.selected)?.clone();
+        if let Some(Resp::State { state }) = h.call(s, Req::GetState) {
+            layer.state = state;
+        }
+        let shape = (layer.plugin.clone(), layer.state.clone());
+        self.shapes.insert(s, shape); // unchanged after all, for the others
+        let own = self.start_slot(&layer, h)?;
+        let (g, src, sel) = (self.song()?.song_id.clone(), self.source()?, self.selected);
+        if let Some(v) = self.loaded.get_mut(&g).and_then(|l| l.slots.get_mut(&src)) {
+            v[sel] = own;
+        }
+        self.shapes.remove(&own);
+        self.edited();
+        let page = (self.section, self.page);
+        self.apply(h, o); // plays the copy now
+        (self.section, self.page) = page;
+        if h.status(own) == SlotStatus::Ok {
+            Some(own)
+        } else {
+            self.message = format!("{}: this step gets its own copy, a moment", layer.name);
+            None
+        }
+    }
+
+    /// Tells the render thread what the current step plays.
+    fn apply(&mut self, h: &mut dyn Hosts, o: &mut dyn Out) {
+        let before: Vec<Option<f32>> = self.perform.iter().map(|k| (!k.name.is_empty()).then_some(k.value)).collect();
+        let before_song = self.perform_song;
+        let mut mask = 0u64;
+        let mut line_direct = true;
+        if let (Some(song), Some(src)) = (self.song().cloned(), self.source()) {
+            if let Some(l) = self.loaded.get(&song.song_id) {
+                if let (Some(st), Some(slots)) = (l.sounds.steps.get(&src), l.slots.get(&src)) {
+                    let hand: Vec<(usize, PluginState)> =
+                        st.layers.iter().zip(slots).filter(|(_, &s)| self.is_device(s)).map(|(l, &s)| (s, l.state.clone())).collect();
+                    for (s, state) in hand {
+                        self.hand_device(s, (song.song_id.clone(), src.clone()), &state, h);
+                    }
+                    let l = &self.loaded[&song.song_id];
+                    let (st, slots) = (&l.sounds.steps[&src], &l.slots[&src]);
+                    let playing: Vec<(Layer, usize)> = st.layers.iter().cloned().zip(slots.iter().copied()).collect();
+                    line_direct = !playing.iter().any(|(l, _)| self.audio_bus(l) == Some(engine::LINE_IN_BUS as u8));
+                    for (layer, s) in playing.iter().filter(|(l, s)| *s != NO_SLOT && !l.is_midi_out()) {
+                        if let Some(state) = &layer.insert {
+                            self.give_insert(*s, state, h, o);
+                        }
+                        self.route(*s, layer, o);
+                        mask |= 1 << s;
+                        o.render(ToRender::Zone { slot: *s as u8, zone: self.zone_of(layer) });
+                        o.render(ToRender::Arp { slot: *s as u8, arp: layer.arp.as_ref().map(|a| a.settings()) });
+                    }
+                }
+            }
+        }
+        let out_mask = self.apply_midi(o);
+        o.render(ToRender::Current(mask | out_mask));
+        o.render(ToRender::UsbStrips(self.usb_strips()));
+        self.give_racks(h);
+        // A step's sounds start from where the wheel, the pedal and its Q-Links are now.
+        self.apply_morphs_of(true, h);
+        self.render_fx(o);
+        self.tell_tempo(h);
+        self.tell_clock(o);
+        self.tell_parts(o);
+        let now = Instant::now();
+        for s in 0..SLOTS {
+            if (self.current_mask | mask) & (1 << s) != 0 {
+                let t = self.heard_at.entry(s).or_insert(now); // a slot leaving the step counts from now
+                *t = (*t).max(now);
+            }
+        }
+        self.current_mask = mask;
+        o.render(ToRender::LineDirect(line_direct));
+        let n = self.cur_layers().map_or(0, |(l, _)| l.len());
+        if self.selected >= n {
+            self.selected = n.saturating_sub(1);
+        }
+        self.presets.clear();
+        self.refresh(h);
+        self.refresh_perform(h);
+        if before_song == Some(self.pos.song) {
+            self.keep_values(&before, h);
+        }
+        self.pad_lights(o);
+        self.refresh_pads(false, o);
+        self.changed = true;
+    }
+
+    /// Q-Links with Keep value start where the step before left the same Q-Link.
+    fn keep_values(&mut self, before: &[Option<f32>], h: &mut dyn Hosts) {
+        let sets: Vec<(usize, i32, f32)> = match self.cur_step() {
+            Some((st, slots)) => (0..PERFORM_KNOBS)
+                .filter_map(|k| Some((st.perform_knob(k).filter(|p| p.keep)?, (*before.get(k)?)?)))
+                .flat_map(|(p, v)| p.targets().into_iter().filter_map(|t| slots.get(t.layer).map(|&s| (s, t.param, v))).collect::<Vec<_>>())
+                .collect(),
+            None => return,
+        };
+        if sets.is_empty() {
+            return;
+        }
+        for (s, param, v) in sets {
+            if h.status(s) == SlotStatus::Ok {
+                h.call(s, Req::SetParam { index: param, value: v });
+                self.shapes.remove(&s);
+            }
+        }
+        self.refresh_perform(h);
+    }
+
+    /// Reads the selected layer's program, its sections and its page of parameters from its host.
+    fn refresh(&mut self, h: &mut dyn Hosts) {
+        self.knobs.clear();
+        self.refresh_morph_views(h);
+        let Some(s) = self.sel_slot() else {
+            self.pages = 0;
+            self.sections.clear();
+            self.sections_for = None;
+            self.quick_on = false;
+            self.preset.clear();
+            return;
+        };
+        if h.status(s) != SlotStatus::Ok {
+            self.pages = 0;
+            self.preset = "loading…".into();
+            return;
+        }
+        let Some(Resp::Info { num_params, program, program_name, .. }) = h.call(s, Req::Info) else { return };
+        self.program = program;
+        self.names.insert(s, program_name.clone());
+        self.preset = program_name;
+        if self.sections_for != Some(s) {
+            let params: Vec<(String, f32)> = match h.call(s, Req::Params { first: 0, count: num_params.max(0) }) {
+                Some(Resp::Params { params }) => params.into_iter().map(|p| (p.name, p.value)).collect(),
+                _ => return,
+            };
+            let names: Vec<String> = params.iter().map(|(n, _)| n.clone()).collect();
+            self.sections = if fxunits::is_rack(&names) { fxunits::sections(&names) } else { rparams::sections(&names) };
+            // A device shows its one layer only.
+            let kind = self.device_slot.iter().position(|&x| x == s).and_then(|d| self.devtab.kind(&self.devices[d]));
+            if let Some(kind) = kind {
+                self.sections = rparams::device_sections(kind, std::mem::take(&mut self.sections), &params);
+            }
+            self.sections_for = Some(s);
+            self.quick_on = false;
+            self.sync_quick();
+            self.section = 0;
+            self.page = 0;
+        }
+        self.sync_quick();
+        self.chain_types.clear();
+        if self.editing_rack.is_some() || self.editing_insert {
+            if let Some(Resp::Params { params }) = h.call(s, Req::Params { first: 0, count: (fxunits::UNITS * fxunits::PER_UNIT) as i32 }) {
+                let values: Vec<f32> = params.iter().map(|p| p.value).collect();
+                if values.len() == fxunits::UNITS * fxunits::PER_UNIT {
+                    self.chain_types = fxunits::unit_types(&values);
+                }
+            }
+        }
+        if self.s4.is_some() && self.refresh_s4(s, h) {
+            return;
+        }
+        if self.panel.is_some() && self.refresh_panel(s, h) {
+            return;
+        }
+        if self.on_quick() {
+            self.pages = 1;
+            self.page = 0;
+            let quick: Vec<Option<i32>> = (0..PERFORM_KNOBS).map(|k| self.sel_layer().and_then(|l| l.quick_param(k))).collect();
+            self.knobs = quick
+                .into_iter()
+                .map(|p| {
+                    let got = p.and_then(|p| match h.call(s, Req::Params { first: p, count: 1 }) {
+                        Some(Resp::Params { params }) => params.into_iter().next(),
+                        _ => None,
+                    });
+                    got.map_or_else(KnobView::default, |p| KnobView { display: show(&p.display, &p.label), name: p.name, value: p.value, keep: false, source: String::new() })
+                })
+                .collect();
+            return;
+        }
+        let Some(sec) = self.sections.get(self.section.min(self.sections.len().saturating_sub(1))).cloned() else {
+            self.pages = 0;
+            return;
+        };
+        self.section = self.section.min(self.sections.len() - 1);
+        self.pages = sec.pages();
+        self.page = self.page.min(self.pages - 1);
+        let first = sec.start + self.page * 4;
+        let count = (sec.end - first).min(4);
+        if let Some(Resp::Params { params }) = h.call(s, Req::Params { first: first as i32, count: count as i32 }) {
+            self.knobs = params.into_iter().map(|p| KnobView { display: show(&p.display, &p.label), name: short_param(&p.name, &sec.name), value: p.value, keep: false, source: String::new() }).collect();
+        }
+    }
+
+    /// The plugin the Sound page edits now: the selected sound's, or a rack's.
+    fn sel_plugin(&self) -> Option<String> {
+        if self.editing_rack.is_some() || self.editing_insert {
+            return self.devtab.rack_name().map(str::to_string);
+        }
+        self.sel_layer().map(|l| l.plugin.clone())
+    }
+
+    /// The selected sound, not a rack or its own chain.
+    fn sel_layer(&self) -> Option<&Layer> {
+        self.cur_layers()?.0.get(self.selected)
+    }
+
+    fn edited(&mut self) {
+        match std::mem::take(&mut self.mark) {
+            Mark::Selected => self.mark_changed(Some(self.selected)),
+            Mark::Step => self.mark_changed(None),
+            Mark::Nothing => {}
+        }
+        let devs: Vec<usize> = self.cur_layers().map(|(_, s)| s.iter().copied().filter(|&s| self.is_device(s)).collect()).unwrap_or_default();
+        self.device_dirty.extend(devs);
+        if let Some(g) = self.song().map(|s| s.song_id.clone()) {
+            if let Some(l) = self.loaded.get_mut(&g) {
+                l.edited = true;
+            }
+        }
+        self.dirty_since = Some(Instant::now());
+        self.changed = true;
+    }
+
+    /// The step whose sounds play here, and its sound `layer`, changed since their presets.
+    fn mark_changed(&mut self, layer: Option<usize>) {
+        let Some(st) = self.cur_step_mut() else { return };
+        if let Some(r) = st.preset.as_mut() {
+            r.changed = true;
+        }
+        if let Some(r) = layer.and_then(|i| st.layers.get_mut(i)).and_then(|l| l.preset.as_mut()) {
+            r.changed = true;
+        }
+    }
+
+    /// The sound playing on slot `s` here changed since its preset (and so the step).
+    fn mark_slot(&mut self, s: usize) {
+        let i = self.cur_step().and_then(|(_, slots)| slots.iter().position(|&x| x == s));
+        self.mark_changed(i);
+    }
+
+    /// Every ~10 ms: writes edits that have rested long enough.
+    pub fn tick(&mut self, h: &mut dyn Hosts, now: Instant) {
+        if self.power.tick(now) == crate::power::Step::Closed {
+            self.changed = true;
+        }
+        let left = self.power.left_s(now);
+        if left != self.power_left {
+            self.power_left = left; // the countdown on the prompt
+            self.changed = true;
+        }
+        let due = self.mem_checked.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(500));
+        if due {
+            self.mem_checked = Some(now);
+            let mb = h.mem_free_mb();
+            if mb.map(|m| m / 50) != self.mem_free.map(|m| m / 50) {
+                self.changed = true; // shown in 50 MB steps
+            }
+            self.mem_free = mb;
+            // A host that restarted (a crash, a lean restart) starts at 120 BPM again.
+            for sl in 0..self.used.len() {
+                if self.used[sl] && h.status(sl) != SlotStatus::Ok {
+                    self.tempo_told.remove(&sl);
+                }
+            }
+            self.tell_tempo(h);
+        }
+        self.apply_morphs(h);
+        if due && h.mem_free_mb().is_some_and(|mb| mb < LOW_MB) {
+            let before = self.loaded.len();
+            self.free_memory(LOW_MB, h);
+            if self.loaded.len() < before {
+                self.message = "Memory low: songs around this one let go".into();
+                self.changed = true;
+            }
+        }
+        if self.tidy_checked.is_none_or(|t| now.duration_since(t) >= TIDY_EVERY) {
+            self.tidy_checked = Some(now);
+            self.tidy(h, now);
+        }
+        if self.dirty_since.is_some_and(|t| now.duration_since(t) >= AUTOSAVE_AFTER) {
+            // Every held song with edits, not only the current one: an edit made just before
+            // moving on would otherwise wait until its song is let go, and a crash would lose it.
+            // Not after a caught fault (`fault`), until the player has saved by hand.
+            let auto = self.save_mode == SaveMode::Auto && !self.faulted;
+            if auto {
+                let edited: Vec<String> = self.loaded.iter().filter(|(_, l)| l.edited).map(|(g, _)| g.clone()).collect();
+                for g in edited {
+                    self.save_song(&g, h);
+                }
+            }
+            if self.rack_dirty && auto {
+                self.save_racks(h);
+            }
+            self.dirty_since = None;
+            self.changed = true;
+        }
+    }
+
+    /// The power button went down at `now` (`Cmd::PowerKey` is this at the time it arrives).
+    pub fn power_key(&mut self, now: Instant, h: &mut dyn Hosts, o: &mut dyn Out) {
+        let step = self.power.key(now);
+        self.power_step(step, h, o);
+    }
+
+    /// What the power prompt's answer asks for. Powering off: the unsaved songs saved first (or
+    /// dropped, as chosen), then lived told to stop with `EXIT_POWER_OFF`; its clean stop writes
+    /// the rest (autosaved songs, the set position), as on any stop.
+    fn power_step(&mut self, step: crate::power::Step, h: &mut dyn Hosts, o: &mut dyn Out) {
+        use crate::power::Step;
+        match step {
+            Step::Nothing => {}
+            Step::Opened | Step::Closed => self.changed = true,
+            Step::PowerOff { save } => {
+                if save && self.save_mode == SaveMode::Manual {
+                    self.save_now(h);
+                } else if !save {
+                    // Dropped: nothing kept for a later Save, and the stop writes nothing of
+                    // them (without autosave it only captures the plugins' sounds).
+                    self.unsaved.clear();
+                }
+                eprintln!("lived: power off ({})", if save { "saved" } else { "unsaved edits dropped" });
+                self.message = "Powering off".into();
+                self.changed = true;
+                o.render(ToRender::Exit(crate::power::EXIT_POWER_OFF));
+            }
+        }
+    }
+
+    fn select(&mut self, layer: usize, h: &mut dyn Hosts, o: &mut dyn Out) {
+        let n = self.cur_layers().map_or(0, |(l, _)| l.len());
+        if layer < n {
+            self.editing_rack = None;
+            self.editing_insert = false;
+            self.selected = layer;
+            self.page = 0;
+            self.presets.clear();
+            self.refresh(h);
+            self.pad_lights(o);
+        }
+    }
+
+    /// The step id new sounds go to: the step playing now if it has its own, else the step whose
+    /// sounds it plays, else (nothing in the song yet) this step.
+    fn target_step(&self) -> Option<String> {
+        self.source().or_else(|| self.step_id())
+    }
+
+    fn own_step_mut(&mut self) -> Option<&mut StepSounds> {
+        let g = self.song()?.song_id.clone();
+        let src = self.target_step()?;
+        let l = self.loaded.get_mut(&g)?;
+        l.slots.entry(src.clone()).or_default();
+        Some(l.sounds.steps.entry(src).or_default())
+    }
+
+    /// The step whose sounds play now, with the slot of each layer.
+    fn cur_step(&self) -> Option<(&StepSounds, &Vec<usize>)> {
+        let song = self.song()?;
+        let l = self.loaded.get(&song.song_id)?;
+        let src = self.source()?;
+        Some((l.sounds.steps.get(&src)?, l.slots.get(&src)?))
+    }
+
+    /// Hosts that finished loading since the last look: their page of parameters can be read.
+    pub fn poll_hosts(&mut self, h: &mut dyn Hosts) {
+        let ready: Vec<usize> = self.device_pending.keys().copied().filter(|&s| h.status(s) == SlotStatus::Ok).collect();
+        for s in ready {
+            let state = self.device_pending.remove(&s).expect("listed above");
+            if !self.is_device(s) {
+                continue;
+            }
+            if matches!(h.call(s, Req::SetState { state: state.clone() }), Some(Resp::Ok)) {
+                self.names.remove(&s);
+                if self.sections_for == Some(s) {
+                    self.sections_for = None;
+                }
+                if self.sel_slot() == Some(s) {
+                    self.knobs.clear(); // read again below
+                }
+                self.changed = true;
+            } else {
+                self.device_pending.insert(s, state);
+            }
+        }
+        if let Some(s) = self.loading_msg {
+            if h.status(s) != SlotStatus::Loading {
+                // In (or gone): the message has said what it had to. Another message since stays.
+                if self.message.ends_with(" loading") {
+                    self.message.clear();
+                    self.changed = true;
+                }
+                self.loading_msg = None;
+            }
+        }
+        let blank = self.cur_step().is_some_and(|(st, _)| (0..PERFORM_KNOBS).any(|k| st.perform_knob(k).is_some() && self.perform[k].display.is_empty()));
+        if blank {
+            self.refresh_perform(h);
+            self.changed = true;
+        }
+        let unnamed: Vec<usize> = self.cur_layers().map(|(_, slots)| slots.iter().copied().filter(|s| !self.names.contains_key(s)).collect()).unwrap_or_default();
+        for s in unnamed {
+            if h.status(s) == SlotStatus::Ok {
+                if let Some(Resp::Info { program_name, .. }) = h.call(s, Req::Info) {
+                    self.names.insert(s, program_name);
+                    self.changed = true;
+                }
+            }
+        }
+        if !self.racks_read && !self.rack_slot.is_empty() && self.rack_slot.iter().all(|&s| h.status(s) == SlotStatus::Ok) {
+            self.read_rack_names(h);
+            self.racks_read = true;
+            self.changed = true;
+        }
+        if self.knobs.is_empty() {
+            if let Some(s) = self.sel_slot() {
+                if h.status(s) == SlotStatus::Ok {
+                    self.refresh(h);
+                    self.changed = true;
+                }
+            }
+        }
+    }
+}
+
+fn step_name(song: &Song, id: &str) -> String {
+    song.step(id).and_then(|s| s.name.clone()).unwrap_or_else(|| "another step".into())
+}
+
+/// A parameter's value with its unit, once ("+0.0 dB" stays as it is).
+/// Parameter `param` of slot `s` now.
+fn param_value(h: &mut dyn Hosts, s: usize, param: i32) -> Option<f32> {
+    match h.call(s, Req::Params { first: param, count: 1 }) {
+        Some(Resp::Params { params }) => params.first().map(|p| p.value),
+        _ => None,
+    }
+}
+
+fn show(display: &str, label: &str) -> String {
+    let (d, l) = (display.trim(), label.trim());
+    if l.is_empty() || d.ends_with(l) {
+        d.to_string()
+    } else {
+        format!("{d} {l}")
+    }
+}
+
+/// "Organ A Volume" in section "Organ A" is "Volume" on the knob.
+fn short_param(name: &str, section: &str) -> String {
+    match name.strip_prefix(section) {
+        Some(rest) if !rest.trim().is_empty() && !section.ends_with('…') => rest.trim().to_string(),
+        _ => name.to_string(),
+    }
+}
+
+/// A section's pad colour, by what it is: organs red, pianos amber, synths cyan, effects violet,
+/// rotary and the rest by a steady hash, so a plugin's pads always look the same.
+pub fn section_colour(name: &str) -> [u8; 3] {
+    let n = name.to_lowercase();
+    if n.starts_with("organ") || n.starts_with("rotary") {
+        [127, 20, 0]
+    } else if n.starts_with("piano") || n.starts_with("ep") {
+        [127, 70, 0]
+    } else if n.starts_with("synth") || n.starts_with("osc") || n.starts_with("filter") {
+        [0, 90, 127]
+    } else if name.ends_with('…') {
+        [100, 100, 100]
+    } else if name.len() <= 3 || n.contains("fx") || n.contains("delay") || n.contains("reverb") {
+        [80, 0, 127]
+    } else {
+        const P: [[u8; 3]; 5] = [[0, 127, 60], [127, 0, 70], [90, 127, 0], [0, 127, 127], [127, 40, 40]];
+        P[name.bytes().fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize)) % P.len()]
+    }
+}
+
+/// "CC 20 · ch 1", "Note C3 · ch 2", "Program 4 · ch 1".
+pub fn msg_name(m: [u8; 2]) -> String {
+    let ch = (m[0] & 0x0F) + 1;
+    match m[0] & 0xF0 {
+        0x90 | 0x80 => format!("Note {} · ch {ch}", note_name(m[1])),
+        0xC0 => format!("Program {} · ch {ch}", m[1] + 1),
+        _ => format!("CC {} · ch {ch}", m[1]),
+    }
+}
+
+/// A step's pad colour by its kind, the same in every song and on the screen.
+pub fn step_colour(name: &str) -> [u8; 3] {
+    rig::kind::StepKind::of(name).pad_rgb()
+}
+
+pub fn db_to_gain(db: f32) -> f32 {
+    10f32.powf(db / 20.0)
+}
+
+/// "C3" for 48, as the MPC names the keybed (C3 = 48).
+pub fn note_name(n: u8) -> String {
+    const NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+    format!("{}{}", NAMES[n as usize % 12], n as i32 / 12 - 1)
+}
+
+
+/// The instruments to offer (`DeviceTable::offer`), by their short names.
+fn offer(t: &DeviceTable, folders: Vec<String>) -> Vec<String> {
+    let mut out = t.offer(folders);
+    out.sort_by_key(|n| sounds::short_name(n).to_lowercase());
+    out
+}
+
+/// The instrument plugins under the plugins folder, by folder name, sorted. Folders without a
+/// library, and OpenMPC's manager and the rig's own test plugins, are left out.
+/// Those of `plugins` that take the line in (`sounds::takes_line_in`).
+fn line_in_plugins(dir: &Path, plugins: &[String]) -> Vec<String> {
+    plugins.iter().filter(|p| sounds::takes_line_in(dir, p)).cloned().collect()
+}
+
+pub fn list_plugins(dir: &Path) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut v: Vec<String> = rd
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter(|e| vst2::resolve::library_path(&e.path()).is_ok())
+        .filter_map(|e| e.file_name().to_str().map(|s| s.to_string()))
+        .filter(|n| !n.contains("Plugin Manager") && !n.starts_with("Rig POC"))
+        .collect();
+    v.sort_by_key(|n| sounds::short_name(n).to_lowercase());
+    v
+}

@@ -1,0 +1,12 @@
+[package]
+name = "basic-keys"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "GPL-3.0-or-later"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+vst2 = { path = "../../crates/vst2" }

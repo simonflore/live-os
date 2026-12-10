@@ -1,0 +1,390 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Gigmeister
+//! Routes the keybed to the layers (slots) of the current step, so a step change is gapless.
+//!
+//! Ours (spec, On stage): held notes, a held sustain pedal and held controllers stay with the old
+//! sound until released; a new sound starts from where the wheel and bend are now. A note-off
+//! goes to the slots that got the note-on, whatever step is current by then. Nothing here
+//! allocates after `Router::new`.
+
+/// Slots are bits of a `u64`, by slot index.
+pub const MAX_SLOTS: usize = 64;
+
+pub struct Router {
+    steps: Vec<u64>,
+    step: usize,
+    /// Per channel and note: the slots holding that note.
+    held: [[u64; 128]; 16],
+    /// Per channel: the slots that got a sustain-down not yet released.
+    sustained: [u64; 16],
+    /// Per channel: the pedal is down (CC 64 at 64 or more). Only the press marks slots, so a
+    /// continuous pedal's values while held go to the slots it was pressed for.
+    pedal_down: [bool; 16],
+    bend: [Option<[u8; 2]>; 16],
+    cc1: [Option<u8>; 16],
+    cc11: [Option<u8>; 16],
+    /// Slots that have been current through `set_current`, for panic.
+    known: u64,
+}
+
+impl Router {
+    /// `steps` hold slot indices; step 0 is current. Panics on no steps, an empty step or a slot
+    /// index of 64 or more.
+    pub fn new(steps: &[Vec<usize>]) -> Router {
+        assert!(!steps.is_empty(), "no steps");
+        let steps = steps
+            .iter()
+            .enumerate()
+            .map(|(i, st)| {
+                assert!(!st.is_empty(), "step {i} has no slots");
+                st.iter().fold(0u64, |m, &s| {
+                    assert!(s < MAX_SLOTS, "slot {s} in step {i}: at most {MAX_SLOTS} slots");
+                    m | 1 << s
+                })
+            })
+            .collect();
+        Router {
+            steps,
+            step: 0,
+            held: [[0; 128]; 16],
+            sustained: [0; 16],
+            pedal_down: [false; 16],
+            bend: [None; 16],
+            cc1: [None; 16],
+            cc11: [None; 16],
+            known: 0,
+        }
+    }
+
+    fn current(&self) -> u64 {
+        self.steps[self.step]
+    }
+
+    /// Slots still sounding on `ch`: holding a note or the pedal.
+    fn ringing(&self, ch: usize) -> u64 {
+        self.held[ch].iter().fold(self.sustained[ch], |m, &h| m | h)
+    }
+
+    pub fn step(&self) -> usize {
+        self.step
+    }
+
+    /// Sends `msg` to its target slots through `out`, once per slot, in ascending slot order.
+    pub fn route(&mut self, msg: [u8; 3], out: &mut impl FnMut(usize, [u8; 3])) {
+        let ch = (msg[0] & 0x0F) as usize;
+        let n = (msg[1] & 0x7F) as usize;
+        let cur = self.current();
+        let to = match msg[0] & 0xF0 {
+            0x90 if msg[2] > 0 => {
+                self.held[ch][n] |= cur;
+                cur
+            }
+            0x80 | 0x90 => {
+                let h = std::mem::take(&mut self.held[ch][n]);
+                if h == 0 { cur } else { h }
+            }
+            0xA0 => self.held[ch][n],
+            0xB0 if n == 64 => match (msg[2] >= 64, self.pedal_down[ch]) {
+                (true, false) => {
+                    self.pedal_down[ch] = true;
+                    self.sustained[ch] = cur;
+                    cur
+                }
+                (true, true) => self.sustained[ch],
+                (false, true) => {
+                    self.pedal_down[ch] = false;
+                    std::mem::take(&mut self.sustained[ch]) | cur
+                }
+                (false, false) => cur,
+            },
+            0xB0 | 0xD0 | 0xE0 => {
+                match (msg[0] & 0xF0, n) {
+                    (0xE0, _) => self.bend[ch] = Some([msg[1], msg[2]]),
+                    (0xB0, 1) => self.cc1[ch] = Some(msg[2]),
+                    (0xB0, 11) => self.cc11[ch] = Some(msg[2]),
+                    _ => {}
+                }
+                cur | self.ringing(ch)
+            }
+            _ => 0,
+        };
+        send(to, msg, out);
+    }
+
+    /// A router whose current slots are set from outside (`set_current`): the live engine decides
+    /// the step, the router only keeps held notes and pedals with the sounds that got them.
+    pub fn live() -> Router {
+        let mut r = Router::new(&[vec![0]]);
+        r.steps[0] = 0;
+        r
+    }
+
+    /// Makes `mask` the current slots, as a step change: held notes and a held pedal stay with the
+    /// slots that got them; slots new to the keys get the current bend, mod wheel and expression.
+    /// Panic reaches every slot that has been current since.
+    pub fn set_current(&mut self, mask: u64, out: &mut impl FnMut(usize, [u8; 3])) {
+        let fresh = mask & !self.current();
+        self.known |= mask;
+        self.steps[self.step] = mask;
+        self.send_controllers(fresh, out);
+    }
+
+    fn send_controllers(&self, fresh: u64, out: &mut impl FnMut(usize, [u8; 3])) {
+        for ch in 0..16u8 {
+            let c = ch as usize;
+            if let Some([lsb, msb]) = self.bend[c] {
+                send(fresh, [0xE0 | ch, lsb, msb], out);
+            }
+            if let Some(v) = self.cc1[c] {
+                send(fresh, [0xB0 | ch, 1, v], out);
+            }
+            if let Some(v) = self.cc11[c] {
+                send(fresh, [0xB0 | ch, 11, v], out);
+            }
+        }
+    }
+
+    /// Moves to the next step and sends the new slots the current bend, mod wheel and expression.
+    /// Past the last step it does nothing and returns false.
+    pub fn next(&mut self, out: &mut impl FnMut(usize, [u8; 3])) -> bool {
+        if self.step + 1 >= self.steps.len() {
+            return false;
+        }
+        let fresh = self.steps[self.step + 1] & !self.current();
+        self.step += 1;
+        self.send_controllers(fresh, out);
+        true
+    }
+
+    /// Panic (spec: "all notes off on every live sound, tails included"): sends sustain off, all
+    /// notes off and all sound off on channel 16 to every slot of any step, slot by slot, and
+    /// forgets held notes and the pedal. The step and the wheel and bend values are kept.
+    pub fn panic(&mut self, out: &mut impl FnMut(usize, [u8; 3])) {
+        let mut all = self.steps.iter().fold(self.known, |m, &s| m | s);
+        while all != 0 {
+            let s = all.trailing_zeros() as usize;
+            for m in [[0xBF, 64, 0], [0xBF, 123, 0], [0xBF, 120, 0]] {
+                out(s, m);
+            }
+            all &= all - 1;
+        }
+        self.held = [[0; 128]; 16];
+        self.sustained = [0; 16];
+        self.pedal_down = [false; 16];
+    }
+}
+
+fn send(mut mask: u64, msg: [u8; 3], out: &mut impl FnMut(usize, [u8; 3])) {
+    while mask != 0 {
+        let s = mask.trailing_zeros() as usize;
+        out(s, msg);
+        mask &= mask - 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Sent = Vec<(usize, [u8; 3])>;
+
+    fn run(r: &mut Router, m: [u8; 3]) -> Sent {
+        let mut v = Vec::new();
+        r.route(m, &mut |s, m| v.push((s, m)));
+        v
+    }
+
+    fn nxt(r: &mut Router) -> (bool, Sent) {
+        let mut v = Vec::new();
+        let ok = r.next(&mut |s, m| v.push((s, m)));
+        (ok, v)
+    }
+
+    fn two() -> Router {
+        Router::new(&[vec![0], vec![1]])
+    }
+
+    const ON60: [u8; 3] = [0x90, 60, 100];
+    const OFF60: [u8; 3] = [0x80, 60, 0];
+    const ON64: [u8; 3] = [0x90, 64, 100];
+    const OFF64: [u8; 3] = [0x80, 64, 0];
+
+    #[test]
+    fn note_on_goes_to_the_current_step_and_off_follows_it_across_a_change() {
+        let mut r = two();
+        assert_eq!(run(&mut r, ON60), vec![(0, ON60)]);
+        assert_eq!(nxt(&mut r), (true, vec![]));
+        assert_eq!(run(&mut r, ON64), vec![(1, ON64)]);
+        assert_eq!(run(&mut r, OFF60), vec![(0, OFF60)]);
+        assert_eq!(run(&mut r, OFF64), vec![(1, OFF64)]);
+    }
+
+    #[test]
+    fn live_router_follows_set_current_and_keeps_held_notes() {
+        let mut r = Router::live();
+        assert_eq!(run(&mut r, ON60), vec![], "nothing is current yet");
+        let mut v = Vec::new();
+        r.set_current(0b011, &mut |s, m| v.push((s, m)));
+        assert_eq!(run(&mut r, ON60), vec![(0, ON60), (1, ON60)]);
+        run(&mut r, [0xBF, 1, 90]);
+        let mut v = Vec::new();
+        r.set_current(0b110, &mut |s, m| v.push((s, m)));
+        assert_eq!(v, vec![(2, [0xBF, 1, 90])], "only the new slot gets the mod wheel");
+        assert_eq!(run(&mut r, OFF60), vec![(0, OFF60), (1, OFF60)], "the off follows the on");
+        let mut v = Vec::new();
+        r.panic(&mut |s, _| v.push(s));
+        v.dedup();
+        assert_eq!(v, vec![0, 1, 2], "panic reaches every slot that was current");
+    }
+
+    #[test]
+    fn velocity_zero_is_a_note_off() {
+        let mut r = two();
+        run(&mut r, ON60);
+        nxt(&mut r);
+        assert_eq!(run(&mut r, [0x90, 60, 0]), vec![(0, [0x90, 60, 0])]);
+        // Released: a second off goes to the current step.
+        assert_eq!(run(&mut r, [0x90, 60, 0]), vec![(1, [0x90, 60, 0])]);
+    }
+
+    #[test]
+    fn sustain_held_across_a_change_stays_with_the_old_step_until_released() {
+        let mut r = two();
+        let down = [0xB0, 64, 127];
+        let up = [0xB0, 64, 0];
+        assert_eq!(run(&mut r, down), vec![(0, down)]);
+        nxt(&mut r);
+        assert_eq!(run(&mut r, ON60), vec![(1, ON60)]);
+        assert_eq!(run(&mut r, up), vec![(0, up), (1, up)]);
+        assert_eq!(run(&mut r, down), vec![(1, down)]);
+    }
+
+    #[test]
+    fn controllers_reach_the_current_step_and_ringing_slots() {
+        let mut r = two();
+        let bend = [0xE0, 0, 80];
+        run(&mut r, ON60);
+        nxt(&mut r);
+        assert_eq!(run(&mut r, bend), vec![(0, bend), (1, bend)]);
+        run(&mut r, OFF60);
+        assert_eq!(run(&mut r, bend), vec![(1, bend)]);
+    }
+
+    #[test]
+    fn a_new_step_starts_from_the_current_wheel_and_bend() {
+        let mut r = two();
+        run(&mut r, [0xB0, 1, 90]);
+        run(&mut r, [0xEF, 0, 70]);
+        assert_eq!(nxt(&mut r), (true, vec![(1, [0xB0, 1, 90]), (1, [0xEF, 0, 70])]));
+    }
+
+    #[test]
+    fn rapid_changes_send_the_release_only_where_the_note_went() {
+        let mut r = Router::new(&[vec![0], vec![1], vec![2]]);
+        run(&mut r, ON60);
+        assert_eq!(nxt(&mut r), (true, vec![]));
+        assert_eq!(nxt(&mut r), (true, vec![]));
+        assert_eq!(run(&mut r, OFF60), vec![(0, OFF60)]);
+    }
+
+    #[test]
+    fn retrigger_on_new_step_is_released_on_both() {
+        let mut r = two();
+        run(&mut r, ON60);
+        nxt(&mut r);
+        assert_eq!(run(&mut r, ON60), vec![(1, ON60)]);
+        assert_eq!(run(&mut r, OFF60), vec![(0, OFF60), (1, OFF60)]);
+    }
+
+    #[test]
+    fn shared_layer_gets_one_note_off() {
+        let mut r = Router::new(&[vec![0, 1], vec![1, 2]]);
+        assert_eq!(run(&mut r, ON60), vec![(0, ON60), (1, ON60)]);
+        run(&mut r, [0xB0, 1, 50]);
+        // Slot 1 was in the old step: only slot 2 catches up.
+        assert_eq!(nxt(&mut r), (true, vec![(2, [0xB0, 1, 50])]));
+        assert_eq!(run(&mut r, OFF60), vec![(0, OFF60), (1, OFF60)]);
+    }
+
+    #[test]
+    fn next_past_the_last_step_does_nothing() {
+        let mut r = two();
+        run(&mut r, [0xB0, 1, 90]);
+        assert!(nxt(&mut r).0);
+        assert_eq!(nxt(&mut r), (false, vec![]));
+        assert_eq!(r.step(), 1);
+    }
+
+    #[test]
+    fn channels_are_separate() {
+        let mut r = two();
+        run(&mut r, [0x9F, 60, 100]);
+        nxt(&mut r);
+        assert_eq!(run(&mut r, [0x80, 60, 0]), vec![(1, [0x80, 60, 0])]);
+        assert_eq!(run(&mut r, [0x8F, 60, 0]), vec![(0, [0x8F, 60, 0])]);
+    }
+
+    #[test]
+    fn poly_aftertouch_goes_to_the_note_holders() {
+        let mut r = two();
+        run(&mut r, ON60);
+        nxt(&mut r);
+        assert_eq!(run(&mut r, [0xA0, 60, 40]), vec![(0, [0xA0, 60, 40])]);
+        assert_eq!(run(&mut r, [0xA0, 61, 40]), vec![]);
+    }
+
+    #[test]
+    fn program_change_is_dropped() {
+        let mut r = two();
+        assert_eq!(run(&mut r, [0xC0, 5, 0]), vec![]);
+    }
+
+    #[test]
+    fn expression_is_carried_and_sustain_is_not() {
+        let mut r = two();
+        run(&mut r, [0xB0, 11, 30]);
+        run(&mut r, [0xB0, 64, 127]);
+        assert_eq!(nxt(&mut r), (true, vec![(1, [0xB0, 11, 30])]));
+    }
+
+    #[test]
+    fn a_continuous_pedal_held_across_a_change_stays_with_the_old_step() {
+        // A half-damper pedal sends many values while held; only the press marks slots.
+        let mut r = two();
+        assert_eq!(run(&mut r, [0xB0, 64, 100]), vec![(0, [0xB0, 64, 100])]);
+        nxt(&mut r);
+        assert_eq!(run(&mut r, [0xB0, 64, 90]), vec![(0, [0xB0, 64, 90])]);
+        assert_eq!(run(&mut r, [0xB0, 64, 0]), vec![(0, [0xB0, 64, 0]), (1, [0xB0, 64, 0])]);
+        assert_eq!(run(&mut r, [0xB0, 64, 80]), vec![(1, [0xB0, 64, 80])]);
+    }
+
+    #[test]
+    #[should_panic]
+    fn slot_64_is_refused() {
+        Router::new(&[vec![64]]);
+    }
+
+    #[test]
+    #[should_panic]
+    fn an_empty_step_is_refused() {
+        Router::new(&[vec![0], vec![]]);
+    }
+
+    #[test]
+    fn panic_releases_every_slot_and_forgets_held_notes() {
+        let mut r = Router::new(&[vec![0], vec![1, 2]]);
+        run(&mut r, [0x9F, 60, 100]);
+        run(&mut r, [0xBF, 64, 127]);
+        nxt(&mut r);
+        run(&mut r, [0x9F, 64, 100]);
+        let mut v = Vec::new();
+        r.panic(&mut |s, m| v.push((s, m)));
+        let msgs = [[0xBF, 64, 0], [0xBF, 123, 0], [0xBF, 120, 0]];
+        let want: Sent = (0..3).flat_map(|s| msgs.iter().map(move |&m| (s, m))).collect();
+        assert_eq!(v, want);
+        assert_eq!(r.step(), 1, "the step is kept");
+        assert_eq!(run(&mut r, [0x8F, 60, 0]), vec![(1, [0x8F, 60, 0]), (2, [0x8F, 60, 0])], "held notes forgotten");
+        assert_eq!(run(&mut r, [0xBF, 64, 0]), vec![(1, [0xBF, 64, 0]), (2, [0xBF, 64, 0])], "pedal forgotten");
+    }
+
+}

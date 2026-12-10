@@ -1,0 +1,816 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Gigmeister
+// The Mixer page: a strip per sound of the step, the line in and the two FX returns, then the master
+// with its limiter, the spectrum of what leaves the MPC and the engine's health. Values are worked
+// out in Rust (src/mixer.rs); this file only places them.
+//
+// Ours (2026-12-08): LED ladders instead of smooth bars, like a desk's meter bridge; a clip light
+// over every meter that stays lit three seconds; faders you drag (0.5 dB steps) and a level readout
+// you tap to bring the fader back to 0 dB.
+
+import { Palette, Label, Mono, Pressable, Type, Shape } from "theme.slint";
+import { Icon } from "icons.slint";
+
+export struct StripItem {
+    // 0 sound, 1 line in, 2 FX return
+    kind: int,
+    index: int,
+    name: string,
+    detail: string,
+    color: color,
+    level-db: float,
+    lo-db: float,
+    hi-db: float,
+    // 0..1 on the fader
+    fader: float,
+    level-text: string,
+    mute: bool,
+    loading: bool,
+    failed: bool,
+    // 0..1 on the meter (-60..+6 dBFS), the peak-hold mark, the clip light
+    meter: float,
+    hold: float,
+    clip: bool,
+    send-r: float,
+    send-d: float,
+    // Plays on the step's scene II (true when it has none).
+    in-ii: bool,
+    // Plays on the step's scene I (true when it has no scene II).
+    in-i: bool,
+    solo: bool,
+}
+
+// A meter as a column of LEDs: green, amber from -9 dBFS, red from 0 dBFS (the top 6 dB are over).
+export component LedMeter inherits Rectangle {
+    in property <float> level;
+    in property <float> hold;
+    in property <int> segments: 33;
+    // Draw from the top down (gain reduction).
+    in property <bool> down;
+    in property <color> down-color: Palette.orange;
+    background: Palette.well;
+    border-radius: 2px;
+    property <length> seg: (self.height - 2px) / root.segments;
+    for i in root.segments: Rectangle {
+        // i counts from the bottom; dB at this segment's top edge.
+        property <float> db: -60 + 66 * (i + 1) / root.segments;
+        property <bool> lit: root.down ? root.level * root.segments > (root.segments - 1 - i) : root.level * root.segments > i;
+        property <bool> mark: !root.down && root.hold > 0.01 && floor(root.hold * root.segments - 0.0001) == i;
+        x: 1px;
+        width: parent.width - 2px;
+        height: root.seg - 1px;
+        y: parent.height - 1px - (i + 1) * root.seg;
+        border-radius: 1px;
+        background: root.down ? root.down-color : (self.db > 0 ? Palette.red : (self.db > -9 ? Palette.orange : Palette.green));
+        opacity: self.lit || self.mark ? 1.0 : 0.09;
+    }
+}
+
+// A clip light: dark, then red with CLIP while lit.
+component ClipLight inherits Rectangle {
+    in property <bool> lit;
+    height: 14px;
+    border-radius: 3px;
+    background: root.lit ? Palette.red : Palette.act-off;
+    border-width: 1px;
+    border-color: root.lit ? Palette.red : Palette.act-off-edge;
+    Text {
+        width: parent.width;
+        height: parent.height;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        text: "CLIP";
+        font-family: Type.face;
+        font-size: 10px;
+        font-weight: 700;
+        letter-spacing: 1.5px;
+        color: root.lit ? Palette.on-act : Palette.act-off-ink;
+    }
+}
+
+// Ours (2026-12-08, from the Apple exercise): meter and fader are one capsule. The LEDs inside are
+// the level (red above 0 dBFS), the bright line across is the fader, the thin mark the peak hold.
+// Drag anywhere on it: each 0.5 dB step sends its change once. A clip lights the capsule's rim.
+component Capsule inherits Rectangle {
+    in property <float> level;
+    in property <float> hold;
+    in property <bool> clipped;
+    in property <float> pos;
+    in property <float> level-db;
+    in property <float> lo-db;
+    in property <float> hi-db;
+    in property <color> tint;
+    in property <bool> dim;
+    in property <int> segments: 30;
+    callback nudge(float);
+    callback touched();
+    property <length> pad: 8px;
+    property <length> track: self.height - 2 * self.pad;
+    property <length> seg: self.track / root.segments;
+    property <float> start;
+    property <float> sent;
+    border-radius: Shape.key;
+    background: Palette.well;
+    border-width: 2px;
+    border-color: root.clipped ? Palette.red : (ta.pressed ? root.tint : Palette.hairline);
+    drop-shadow-blur: root.clipped ? 16px : 0px;
+    drop-shadow-color: Palette.red.transparentize(40%);
+    // The fader's share of the capsule, faintly filled from the bottom.
+    Rectangle {
+        x: 4px;
+        width: parent.width - 8px;
+        y: root.pad + (1 - root.pos) * root.track;
+        height: root.pos * root.track + root.pad - 4px;
+        border-radius: Shape.key;
+        background: Palette.faint;
+    }
+    for i in root.segments: Rectangle {
+        property <float> db: -60 + 66 * (i + 1) / root.segments;
+        property <bool> lit: root.level * root.segments > i;
+        property <bool> mark: root.hold > 0.01 && floor(root.hold * root.segments - 0.0001) == i;
+        x: 10px;
+        width: parent.width - 20px;
+        height: root.seg - 2px;
+        y: parent.height - root.pad - (i + 1) * root.seg + 1px;
+        border-radius: 2px;
+        background: self.db > 0 ? Palette.red : (root.dim ? Palette.muted : root.tint);
+        opacity: self.lit ? 0.92 : (self.mark ? 0.7 : 0.06);
+    }
+    // The fader: a bright line with a nub at each side.
+    Rectangle {
+        x: 2px;
+        width: parent.width - 4px;
+        y: root.pad + (1 - root.pos) * root.track - 3px;
+        height: 6px;
+        border-radius: 3px;
+        background: root.dim ? Palette.muted : Palette.ink;
+        drop-shadow-blur: 0px;
+    }
+    if root.clipped: Rectangle {
+        x: (parent.width - 44px) / 2;
+        y: 10px;
+        width: 44px;
+        height: 18px;
+        border-radius: Shape.key;
+        background: Palette.red;
+        Text {
+            width: parent.width;
+            height: parent.height;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            text: "CLIP";
+            font-family: Type.face;
+            font-size: 11px;
+            font-weight: 700;
+            letter-spacing: 1px;
+            color: Palette.on-act;
+        }
+    }
+    ta := TouchArea {
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down) {
+                root.start = root.level-db;
+                root.sent = root.level-db;
+                root.touched();
+            }
+        }
+        // A double tap without sliding: back to 0 dB (as a tap on the level under it).
+        clicked => {
+            if (root.sent != root.start) {
+                root.last-tap = -10s;
+            } else if (animation-tick() - root.last-tap < 400ms) {
+                root.last-tap = -10s;
+                if (root.lo-db <= 0 && root.hi-db >= 0 && root.level-db != 0) {
+                    root.nudge(-root.level-db);
+                }
+            } else {
+                root.last-tap = animation-tick();
+            }
+        }
+    }
+    property <duration> last-tap: -10s;
+    property <float> target: max(root.lo-db, min(root.hi-db, round((root.start + (ta.pressed-y - ta.mouse-y) / root.track * (root.hi-db - root.lo-db)) * 2) / 2));
+    changed target => {
+        if (ta.pressed && root.target != root.sent) {
+            root.nudge(root.target - root.sent);
+            root.sent = root.target;
+        }
+    }
+}
+
+component SendBar inherits Rectangle {
+    in property <string> letter;
+    in property <float> val;
+    in property <color> tint;
+    height: 12px;
+    Text {
+        x: 0;
+        width: 10px;
+        height: parent.height;
+        vertical-alignment: center;
+        text: root.letter;
+        font-family: Type.face;
+        font-size: 11px;
+        color: Palette.muted;
+    }
+    Rectangle {
+        x: 14px;
+        y: 3px;
+        width: parent.width - 14px;
+        height: 6px;
+        border-radius: 3px;
+        background: Palette.well;
+        Rectangle {
+            x: 0;
+            width: parent.width * root.val;
+            height: parent.height;
+            border-radius: 3px;
+            background: root.tint;
+        }
+    }
+}
+
+// A strip's toggle: a full-width row, in its colour when on.
+component StripButton inherits Pressable {
+    in property <string> text;
+    in property <string> icon;
+    in property <bool> on;
+    in property <color> tint;
+    height: 44px;
+    border-radius: Shape.key;
+    // A key: on, its face lifts and its edge lights in the strip's colour; the legend stays ink.
+    background: root.on ? Palette.key-on : Palette.key;
+    border-width: root.on ? 2px : 1px;
+    border-color: root.on ? root.tint : Palette.key-edge;
+    if root.icon != "": Icon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 20px;
+        height: 20px;
+        name: root.icon;
+        tint: root.on ? Palette.ink : Palette.text2;
+    }
+    if root.icon == "": Text {
+        width: parent.width;
+        height: parent.height;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        text: root.text;
+        font-size: 17px;
+        font-weight: 700;
+        color: root.on ? Palette.ink : Palette.muted;
+    }
+}
+
+component StripView inherits Rectangle {
+    in property <StripItem> item;
+    in property <int> number;
+    // The big wheel turns its level: touching the capsule selects it (2026-12-08).
+    in property <bool> focused;
+    callback select();
+    callback nudge(float);
+    callback mute();
+    callback scene();
+    callback solo();
+    // A double tap on its name: open the sound's plugin (2026-12-08).
+    callback open();
+    // Scenes are on (Settings): the strip shows its II button beside the mute.
+    in property <bool> scenes;
+    border-radius: Shape.key;
+    background: Palette.card;
+    border-width: root.focused ? 2px : 1px;
+    border-color: root.focused ? Palette.edit : Palette.border;
+    // The strip's colour along its top, like a scribble strip's tape.
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: 4px;
+        border-radius: 2px;
+        background: root.item.mute ? root.item.color.transparentize(70%) : root.item.color;
+    }
+    if root.item.kind == 0: Mono {
+        x: 8px;
+        y: 10px;
+        text: root.number;
+        font-size: 15px;
+        color: root.item.color;
+    }
+    if root.item.kind != 0: Icon {
+        x: 7px;
+        y: 10px;
+        width: 15px;
+        height: 15px;
+        stroke: 2.2px;
+        name: root.item.kind == 1 ? "wave" : "fx";
+        tint: root.item.color;
+    }
+    Text {
+        x: 23px;
+        y: 10px;
+        width: parent.width - 27px;
+        text: root.item.name;
+        font-size: 14px;
+        font-weight: 700;
+        color: root.item.mute ? Palette.muted : Palette.text;
+        overflow: elide;
+    }
+    Text {
+        x: 8px;
+        y: 30px;
+        width: parent.width - 14px;
+        text: root.item.loading ? "loading…" : (root.item.failed ? "stopped" : root.item.detail);
+        font-size: 13px;
+        color: root.item.failed ? Palette.red : Palette.muted;
+        overflow: elide;
+    }
+    if root.item.kind == 0: TouchArea {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: 50px;
+        // Two taps within 400 ms (as Pressable's, theme.slint).
+        clicked => {
+            if (animation-tick() - root.last-tap < 400ms) {
+                root.last-tap = -10s;
+                root.open();
+            } else {
+                root.last-tap = animation-tick();
+            }
+        }
+    }
+    property <duration> last-tap: -10s;
+    Capsule {
+        x: 8px;
+        y: 52px;
+        width: parent.width - 16px;
+        height: 300px;
+        level: root.item.meter;
+        hold: root.item.hold;
+        clipped: root.item.clip;
+        pos: root.item.fader;
+        level-db: root.item.level-db;
+        lo-db: root.item.lo-db;
+        hi-db: root.item.hi-db;
+        tint: root.item.color;
+        dim: root.item.mute;
+        nudge(d) => { root.nudge(d); }
+        touched => { root.select(); }
+    }
+    // The level; a tap brings it back to 0 dB.
+    Pressable {
+        x: 6px;
+        y: 360px;
+        width: parent.width - 12px;
+        height: 32px;
+        border-radius: 4px;
+        background: Palette.well;
+        Mono {
+            width: parent.width;
+            height: parent.height;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            text: root.item.level-text;
+            font-size: 17px;
+            color: root.item.level-db == 0 ? Palette.text2 : Palette.text;
+        }
+        clicked => {
+            if (root.item.level-db != 0) {
+                root.nudge(-root.item.level-db);
+            }
+        }
+    }
+    // The reverb and delay sends only when this sound uses them (2026-12-08: not at all times).
+    if root.item.kind == 0 && root.item.send-r > 0: SendBar {
+        x: 8px;
+        y: 402px;
+        width: parent.width - 16px;
+        letter: "R";
+        val: root.item.send-r;
+        tint: Palette.send-r;
+    }
+    if root.item.kind == 0 && root.item.send-d > 0: SendBar {
+        x: 8px;
+        y: 420px;
+        width: parent.width - 16px;
+        letter: "D";
+        val: root.item.send-d;
+        tint: Palette.edit;
+    }
+    // Stacked, one per row (2026-12-08: two side by side was too much): II when scenes
+    // are on, solo, mute at the bottom.
+    if root.item.kind == 0 && root.scenes: StripButton {
+        x: 6px;
+        width: parent.width - 12px;
+        y: parent.height - 144px;
+        // Which scenes it plays on, I+II, I or II: a tap moves on (2026-12-08).
+        text: root.item.in-i && root.item.in-ii ? "I+II" : (root.item.in-ii ? "II" : (root.item.in-i ? "I" : "—"));
+        on: !(root.item.in-i && root.item.in-ii);
+        tint: Palette.amber;
+        clicked => { root.scene(); }
+    }
+    if root.item.kind == 0: StripButton {
+        x: 6px;
+        width: parent.width - 12px;
+        y: parent.height - 96px;
+        text: "S";
+        on: root.item.solo;
+        tint: Palette.green;
+        clicked => { root.solo(); }
+    }
+    if root.item.kind == 0: StripButton {
+        x: 6px;
+        width: parent.width - 12px;
+        y: parent.height - 48px;
+        icon: root.item.mute ? "mute" : "speaker";
+        on: root.item.mute;
+        tint: Palette.red;
+        clicked => { root.mute(); }
+    }
+}
+
+// A labelled corner box on the right side.
+component Panel inherits Rectangle {
+    in property <string> title;
+    in property <string> icon;
+    border-radius: Shape.key;
+    background: Palette.card;
+    border-width: 1px;
+    border-color: Palette.border;
+    Icon {
+        x: 12px;
+        y: 10px;
+        width: 14px;
+        height: 14px;
+        stroke: 2.2px;
+        name: root.icon;
+        tint: Palette.muted;
+    }
+    Label {
+        x: 32px;
+        y: 10px;
+        height: 14px;
+        vertical-alignment: center;
+        text: root.title;
+    }
+    @children
+}
+
+export component MixerPage inherits Rectangle {
+    in property <[StripItem]> strips;
+    in property <int> sounds;
+    in property <bool> scenes;
+    // Master: the mix before the limiter, what leaves, the limiter's reduction.
+    in property <float> mix-meter;
+    in property <float> mix-hold;
+    in property <bool> mix-clip;
+    in property <float> out-meter;
+    in property <float> out-hold;
+    in property <bool> out-clip;
+    in property <string> peak-text;
+    in property <float> reduction;
+    in property <string> reduction-text;
+    in property <bool> limiter-on;
+    in property <[float]> spectrum;
+    in property <int> load-pct;
+    in property <int> dropouts;
+    in property <bool> dropout-recent;
+    in property <int> late;
+    in property <bool> late-recent;
+    in property <string> mem-text;
+    in property <bool> mem-low;
+    in property <string> step-name;
+    // A command for the engine, as its JSON line.
+    callback send(string);
+    // The value the big wheel turns (see app.slint).
+    in property <string> wheel-focus;
+    callback focus-wheel(string, string, float);
+    // The empty slots at the end of each group: add a sound to the step, or an FX.
+    callback add-sound();
+    callback add-fx();
+    // A sound's plugin, opened by a double tap on its strip's name.
+    callback open-sound(int);
+
+    property <length> area: 880px;
+    property <length> gap: 6px;
+    property <length> group-gap: 16px;
+    // One slot more per group: the + at the end of the sounds and of the returns.
+    property <int> slots: root.strips.length + 2;
+    property <length> w: min(96px, (root.area - root.group-gap - (root.slots - 1) * root.gap) / root.slots);
+
+    Label {
+        x: 24px;
+        y: 14px;
+        text: "SOUNDS  ·  " + root.step-name.to-uppercase();
+        color: Palette.muted;
+    }
+    for s[i] in root.strips: StripView {
+        x: 24px + (i >= root.sounds ? i + 1 : i) * (root.w + root.gap) + (i >= root.sounds ? root.group-gap : 0);
+        y: 36px;
+        width: root.w;
+        height: 588px;
+        item: s;
+        number: i + 1;
+        property <string> run: s.kind == 0 ? "{\"cmd\":\"layer_level\",\"layer\":" + s.index + ",\"delta_db\":%D}"
+            : (s.kind == 1 ? "{\"cmd\":\"line_level\",\"delta_db\":%D}" : "{\"cmd\":\"fx\",\"unit\":" + s.index + ",\"param\":\"level\",\"delta\":%D}");
+        focused: root.wheel-focus == "mix" + i;
+        select => { root.focus-wheel("mix" + i, self.run, 0.5); }
+        nudge(d) => {
+            if (s.kind == 0) {
+                root.send("{\"cmd\":\"layer_level\",\"layer\":" + s.index + ",\"delta_db\":" + d + "}");
+            } else if (s.kind == 1) {
+                root.send("{\"cmd\":\"line_level\",\"delta_db\":" + d + "}");
+            } else {
+                root.send("{\"cmd\":\"fx\",\"unit\":" + s.index + ",\"param\":\"level\",\"delta\":" + d + "}");
+            }
+        }
+        mute => { root.send("{\"cmd\":\"layer_mute\",\"layer\":" + s.index + "}"); }
+        scenes: root.scenes;
+        scene => { root.send("{\"cmd\":\"scene_layer\",\"layer\":" + s.index + "}"); }
+        solo => { root.send("{\"cmd\":\"layer_solo\",\"layer\":" + s.index + "}"); }
+        open => { root.open-sound(s.index); }
+    }
+    // Empty slots: + adds a sound to this step, or an FX. No words; the icon says it.
+    for slot[k] in [root.sounds, root.slots - 1]: Pressable {
+        x: 24px + slot * (root.w + root.gap) + (k == 1 ? root.group-gap : 0);
+        y: 36px;
+        width: root.w;
+        height: 588px;
+        border-radius: Shape.key;
+        border-width: 1px;
+        border-color: Palette.border;
+        background: Palette.faint;
+        Icon {
+            x: (parent.width - 32px) / 2;
+            y: 120px;
+            width: 32px;
+            height: 32px;
+            name: "plus";
+            tint: Palette.text2;
+        }
+        Icon {
+            x: (parent.width - 24px) / 2;
+            y: 166px;
+            name: k == 0 ? "sound" : "fx";
+            tint: Palette.muted;
+        }
+        clicked => { if (k == 0) { root.add-sound(); } else { root.add-fx(); } }
+    }
+
+    // ------------------------------------------------ master
+    Panel {
+        x: 924px;
+        y: 36px;
+        width: 332px;
+        height: 290px;
+        title: "MAIN OUT";
+        icon: "speaker";
+        // MIX: before the limiter; OUT: what leaves; LIM: the limiter's reduction.
+        for m[i] in [
+            { name: "MIX", level: root.mix-meter, hold: root.mix-hold, clip: root.mix-clip },
+            { name: "OUT", level: root.out-meter, hold: root.out-hold, clip: root.out-clip },
+        ]: Rectangle {
+            x: 16px + i * 50px;
+            y: 36px;
+            width: 40px;
+            height: 240px;
+            ClipLight {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                lit: m.clip;
+            }
+            LedMeter {
+                y: 20px;
+                width: parent.width;
+                height: 200px;
+                level: m.level;
+                hold: m.hold;
+            }
+            Label {
+                y: 226px;
+                width: parent.width;
+                horizontal-alignment: center;
+                text: m.name;
+                font-size: 12px;
+            }
+        }
+        Rectangle {
+            x: 116px;
+            y: 36px;
+            width: 24px;
+            height: 240px;
+            Rectangle {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: 14px;
+                border-radius: 3px;
+                background: root.reduction > 0.08 ? Palette.orange.transparentize(70%) : Palette.well;
+            }
+            LedMeter {
+                y: 20px;
+                width: parent.width;
+                height: 200px;
+                segments: 12;
+                down: true;
+                level: root.reduction;
+            }
+            Label {
+                y: 226px;
+                width: parent.width;
+                horizontal-alignment: center;
+                text: "LIM";
+                font-size: 12px;
+            }
+        }
+        // dB scale beside the meters.
+        for t in [6, 0, -12, -24, -48]: Mono {
+            x: 152px;
+            y: 56px + (1 - (t + 60) / 66) * 200px - 6px;
+            text: t > 0 ? "+" + t : t;
+            font-size: 12px;
+            font-weight: 400;
+            color: t == 0 ? Palette.text2 : Palette.muted;
+        }
+        Label {
+            x: 188px;
+            y: 40px;
+            text: "PEAK";
+            font-size: 12px;
+        }
+        Mono {
+            x: 188px;
+            y: 56px;
+            width: 132px;
+            text: root.peak-text;
+            font-size: 32px;
+            color: root.mix-clip ? Palette.red : Palette.text;
+        }
+        Label {
+            x: 188px;
+            y: 98px;
+            text: "dBFS";
+            font-size: 12px;
+        }
+        Label {
+            x: 188px;
+            y: 128px;
+            text: "LIMITER";
+            font-size: 12px;
+        }
+        Mono {
+            x: 188px;
+            y: 144px;
+            width: 132px;
+            text: root.limiter-on ? root.reduction-text : "OFF";
+            font-size: 22px;
+            color: !root.limiter-on ? Palette.red : (root.reduction > 0.08 ? Palette.orange : Palette.text2);
+        }
+        Pressable {
+            x: 188px;
+            y: 214px;
+            width: 128px;
+            height: 56px;
+            border-radius: Shape.key;
+            background: root.limiter-on ? Palette.key-on : Palette.key;
+            border-width: 1px;
+            border-color: root.limiter-on ? Palette.amber : Palette.red;
+            Icon {
+                x: 14px;
+                y: (parent.height - self.height) / 2;
+                width: 26px;
+                height: 26px;
+                name: "limiter";
+                tint: root.limiter-on ? Palette.amber : Palette.red;
+            }
+            Text {
+                x: 50px;
+                width: parent.width - 56px;
+                height: parent.height;
+                vertical-alignment: center;
+                text: root.limiter-on ? "ON" : "OFF";
+                font-family: Type.face;
+                font-size: 18px;
+                font-weight: 700;
+                color: root.limiter-on ? Palette.amber-ink : Palette.red;
+            }
+            clicked => { root.send("{\"cmd\":\"limiter\"}"); }
+        }
+    }
+
+    // ------------------------------------------------ spectrum
+    Panel {
+        x: 924px;
+        y: 334px;
+        width: 332px;
+        height: 178px;
+        title: "SPECTRUM  ·  OUT";
+        icon: "wave";
+        Rectangle {
+            property <length> bw: self.width / max(root.spectrum.length, 1);
+            x: 12px;
+            y: 34px;
+            width: parent.width - 24px;
+            height: 114px;
+            background: Palette.well;
+            border-radius: 3px;
+            for t in [0.25, 0.5, 0.75]: Rectangle {
+                y: parent.height * t;
+                height: 1px;
+                background: Palette.faint;
+            }
+            for v[i] in root.spectrum: Rectangle {
+                x: i * parent.bw + 1px;
+                y: parent.height * (1 - v);
+                width: parent.bw - 2px;
+                height: parent.height * v;
+                border-radius: 1px;
+                // Coloured by how loud the band is: green, amber from -18 dBFS, red from -6.
+                background: v > 0.92 ? Palette.red : (v > 0.77 ? Palette.orange : Palette.green);
+                opacity: 0.85;
+            }
+        }
+        for f[i] in [
+            { t: "50", p: 0.04 },
+            { t: "200", p: 0.27 },
+            { t: "1k", p: 0.54 },
+            { t: "5k", p: 0.81 },
+            { t: "15k", p: 0.99 },
+        ]: Mono {
+            x: 12px + (parent.width - 24px) * f.p - 12px;
+            y: 154px;
+            width: 28px;
+            horizontal-alignment: center;
+            text: f.t;
+            font-size: 12px;
+            font-weight: 400;
+            color: Palette.muted;
+        }
+    }
+
+    // ------------------------------------------------ engine
+    Panel {
+        x: 924px;
+        y: 520px;
+        width: 332px;
+        height: 104px;
+        title: "ENGINE";
+        icon: "engine";
+        for r[i] in [
+            { icon: "load", label: "", value: root.load-pct + "%", warn: root.load-pct >= 70, fill: root.load-pct / 100 },
+            // Late: blocks a plugin missed (a gap in one sound), shown beside the dropouts once there are any.
+            { icon: "warn", label: root.late > 0 ? "DROP·LATE" : "DROPS", value: root.late > 0 ? root.dropouts + "·" + root.late : root.dropouts, warn: root.dropout-recent || root.late-recent, fill: -1 },
+            { icon: "memory", label: "FREE", value: root.mem-text == "" ? "–" : root.mem-text, warn: root.mem-low, fill: -1 },
+        ]: Rectangle {
+            x: 12px + i * 106px;
+            y: 32px;
+            width: 98px;
+            height: 62px;
+            // Printed beside the icon: an icon alone did not say what the number counts.
+            if r.label != "": Text {
+                x: 32px;
+                y: 9px;
+                text: r.label;
+                font-family: Type.face;
+                font-size: 12px;
+                letter-spacing: 1px;
+                color: r.warn ? Palette.orange : Palette.muted;
+            }
+            border-radius: Shape.key;
+            background: Palette.well;
+            Icon {
+                x: 8px;
+                y: 8px;
+                width: 18px;
+                height: 18px;
+                name: r.icon;
+                tint: r.warn ? Palette.orange : Palette.muted;
+            }
+            Mono {
+                x: 8px;
+                y: 30px;
+                width: parent.width - 16px;
+                text: r.value;
+                font-size: 19px;
+                color: r.warn ? Palette.orange : Palette.text;
+                overflow: elide;
+            }
+            if r.fill >= 0: Rectangle {
+                x: 32px;
+                y: 13px;
+                width: parent.width - 42px;
+                height: 8px;
+                border-radius: 4px;
+                background: Palette.faint;
+                Rectangle {
+                    x: 0;
+                    width: parent.width * min(1, r.fill);
+                    height: parent.height;
+                    border-radius: 4px;
+                    background: r.warn ? Palette.orange : Palette.green;
+                }
+            }
+        }
+    }
+}

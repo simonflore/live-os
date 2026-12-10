@@ -1,0 +1,878 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Gigmeister
+// The stage screens' own parts, built on the kit in theme.slint: buttons, knobs, rows, meters, the
+// keyboard strip. app.slint places them.
+
+import { Palette, Label, Mono, Pressable, Key, Readout, QBadge, Type, Shape } from "theme.slint";
+import { Icon } from "icons.slint";
+import { Row, LayerItem, KnobItem } from "types.slint";
+
+// A small printed tag: "Tested Gen2", "High CPU", "Beta".
+export component Badge inherits Rectangle {
+    in property <string> label;
+    in property <color> tone;
+    height: 24px;
+    width: t.preferred-width + 14px;
+    border-radius: Shape.key;
+    border-width: 1px;
+    border-color: root.tone;
+    t := Text {
+        text: root.label;
+        font-family: Type.face;
+        font-size: Type.small;
+        font-weight: 600;
+        letter-spacing: 1px;
+        color: root.tone;
+        vertical-alignment: center;
+    }
+}
+
+// A hardware key as a printed cap: which MPC button does the same as this tap ("−", "+").
+export component KeyCap inherits Rectangle {
+    in property <string> key;
+    in property <color> tone: Palette.label;
+    width: max(24px, t.preferred-width + 12px);
+    height: 22px;
+    border-radius: Shape.key;
+    border-width: 1px;
+    border-color: root.tone;
+    background: Palette.key;
+    t := Text {
+        text: root.key;
+        font-family: Type.face;
+        font-size: Type.small;
+        font-weight: 700;
+        color: root.tone;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// A key with a word on it. Active, its lamp lights in `accent`; the word stays printed ink.
+export component Button inherits Key {
+    in property <string> label;
+    in property <bool> active;
+    in property <color> accent: Palette.nav;
+    in property <int> size: 18;
+    height: 44px;
+    on: root.active;
+    tone: root.accent;
+    Text {
+        y: root.active && root.height >= 52px ? 3px : 0px;
+        text: root.label;
+        font-family: Type.face;
+        font-size: root.size * 1px;
+        font-weight: 600;
+        color: root.enabled ? Palette.ink : Palette.over;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        width: parent.width;
+        height: parent.height;
+        overflow: elide;
+    }
+}
+
+// A stepped setting of a MIDI layer on a Q-Link: its badge, name and value, with − and + keys.
+// A tap gives it the wheel (`focused`), as the knobs' do.
+export component MidiField inherits Rectangle {
+    in property <int> number;
+    in property <string> name;
+    in property <string> value;
+    in property <bool> on;
+    in property <bool> focused;
+    callback grab();
+    callback step(int);
+    border-radius: Shape.key;
+    background: Palette.card;
+    border-width: root.focused ? 2px : 1px;
+    border-color: root.focused ? Palette.edit : Palette.rule;
+    TouchArea {
+        height: parent.height - 66px;
+        y: 0;
+        clicked => { root.grab(); }
+    }
+    QBadge { x: 10px; y: 10px; number: root.number; tone: root.focused ? Palette.edit : Palette.label; }
+    Label { x: 50px; y: 12px; text: root.name; }
+    Readout {
+        x: 12px;
+        y: 38px;
+        width: parent.width - 24px;
+        height: 40px;
+        text: root.value;
+        ghost: root.value == "–" ? "" : "888";
+        font-size: 30px;
+        tone: root.on ? Palette.edit : Palette.muted;
+    }
+    for d[j] in [-1, 1]: Key {
+        x: 8px + j * (parent.width - 16px) / 2;
+        y: parent.height - 64px;
+        width: (parent.width - 24px) / 2;
+        height: Shape.floor;
+        clicked => { root.grab(); root.step(d); }
+        Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: d > 0 ? "+" : "−"; font-size: Type.body; color: Palette.text; }
+    }
+}
+
+// A key with an icon, and a small printed label under it like the hardware's (leave `label`
+// empty for none). Active, its lamp lights in `accent`.
+export component IconButton inherits Key {
+    in property <string> icon;
+    in property <string> label;
+    in property <bool> active;
+    in property <color> accent: Palette.nav;
+    in property <color> tint: Palette.ink;
+    in property <length> icon-size: 22px;
+    height: 44px;
+    on: root.active;
+    tone: root.accent;
+    Icon {
+        x: (parent.width - self.width) / 2;
+        y: root.label == "" ? (parent.height - self.height) / 2 : (parent.height - self.height - 12px) / 2 + 2px;
+        width: root.icon-size;
+        height: root.icon-size;
+        name: root.icon;
+        tint: !root.enabled ? Palette.over : root.tint;
+    }
+    if root.label != "": Text {
+        y: parent.height - 19px;
+        width: parent.width;
+        horizontal-alignment: center;
+        text: root.label;
+        font-family: Type.face;
+        font-size: 13px;
+        font-weight: 600;
+        letter-spacing: 1.2px;
+        overflow: elide;
+        color: !root.enabled ? Palette.over : Palette.ink2;
+    }
+}
+
+// A swipe that starts in an edge zone: it fires once when the finger has travelled `distance`
+// the given way (0 up, 1 down, 2 left, 3 right); a touch that goes nowhere is a tap. Ours
+// (2026-12-08): swipes live only on the screen's edges and on a sheet's grabber, so faders, knobs
+// and lists keep every drag of their own.
+// A typing keyboard for the screen: letters, digits and signs, shift and backspace. For a Wi-Fi
+// password (2026-12-08); the MPC has no keyboard of its own.
+export component Keyboard inherits Rectangle {
+    callback typed(string);
+    callback erase();
+    property <bool> shift;
+    property <bool> signs;
+    property <[string]> r1: root.signs ? ["!", "@", "#", "$", "%", "^", "&", "*", "(", ")"] : ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"];
+    property <[string]> r2: root.signs ? ["-", "_", "=", "+", "[", "]", "{", "}", ";", ":"] : (root.shift ? ["Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"] : ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"]);
+    property <[string]> r3: root.signs ? ["'", "\"", ",", ".", "<", ">", "/", "?", "\\"] : (root.shift ? ["A", "S", "D", "F", "G", "H", "J", "K", "L"] : ["a", "s", "d", "f", "g", "h", "j", "k", "l"]);
+    property <[string]> r4: root.signs ? ["|", "`", "~", "€", "£"] : (root.shift ? ["Z", "X", "C", "V", "B", "N", "M"] : ["z", "x", "c", "v", "b", "n", "m"]);
+    property <length> kw: (root.width - 9 * 8px) / 10;
+    property <length> kh: (root.height - 4 * 8px) / 5;
+    for k[i] in root.r1: Button { x: i * (root.kw + 8px); y: 0; width: root.kw; height: root.kh; label: k; size: 22; clicked => { root.typed(k); } }
+    for k[i] in root.r2: Button { x: i * (root.kw + 8px); y: root.kh + 8px; width: root.kw; height: root.kh; label: k; size: 22; clicked => { root.typed(k); } }
+    for k[i] in root.r3: Button { x: (root.kw + 8px) / 2 + i * (root.kw + 8px); y: 2 * (root.kh + 8px); width: root.kw; height: root.kh; label: k; size: 22; clicked => { root.typed(k); } }
+    Button {
+        x: 0;
+        y: 3 * (root.kh + 8px);
+        width: root.kw * 1.5;
+        height: root.kh;
+        label: "⇧";
+        size: 22;
+        active: root.shift;
+        clicked => { root.shift = !root.shift; }
+    }
+    for k[i] in root.r4: Button { x: root.kw * 1.5 + 8px + i * (root.kw + 8px); y: 3 * (root.kh + 8px); width: root.kw; height: root.kh; label: k; size: 22; clicked => { root.typed(k); if (root.shift) { root.shift = false; } } }
+    Button {
+        x: root.width - root.kw * 1.5;
+        y: 3 * (root.kh + 8px);
+        width: root.kw * 1.5;
+        height: root.kh;
+        label: "⌫";
+        size: 22;
+        clicked => { root.erase(); }
+    }
+    Button {
+        x: 0;
+        y: 4 * (root.kh + 8px);
+        width: root.kw * 2;
+        height: root.kh;
+        label: root.signs ? "abc" : "#+=";
+        size: 20;
+        active: root.signs;
+        clicked => { root.signs = !root.signs; }
+    }
+    Button {
+        x: root.kw * 2 + 8px;
+        y: 4 * (root.kh + 8px);
+        width: root.width - root.kw * 2 - 8px;
+        height: root.kh;
+        label: "space";
+        size: 18;
+        clicked => { root.typed(" "); }
+    }
+}
+
+export component Swipe inherits TouchArea {
+    in property <int> direction;
+    in property <length> distance: 56px;
+    callback swiped();
+    callback tapped();
+    property <bool> fired;
+    property <length> dx: self.mouse-x - self.pressed-x;
+    property <length> dy: self.mouse-y - self.pressed-y;
+    pointer-event(e) => {
+        if (e.kind == PointerEventKind.down) {
+            self.fired = false;
+        }
+    }
+    moved => {
+        if (self.pressed && !self.fired) {
+            if ((root.direction == 0 && -self.dy > root.distance && -self.dy > abs(self.dx))
+                || (root.direction == 1 && self.dy > root.distance && self.dy > abs(self.dx))
+                || (root.direction == 2 && -self.dx > root.distance && -self.dx > abs(self.dy))
+                || (root.direction == 3 && self.dx > root.distance && self.dx > abs(self.dy))) {
+                self.fired = true;
+                root.swiped();
+            }
+        }
+    }
+    clicked => {
+        if (!self.fired && abs(self.dx) < 12px && abs(self.dy) < 12px) {
+            root.tapped();
+        }
+    }
+}
+
+export component Light inherits Rectangle {
+    in property <bool> ok;
+    in property <string> label;
+    height: 18px;
+    Rectangle {
+        x: 0;
+        y: 5px;
+        width: 8px;
+        height: 8px;
+        border-radius: 4px;
+        background: root.ok ? Palette.green : Palette.orange;
+    }
+    Text {
+        x: 16px;
+        width: parent.width - 16px;
+        height: parent.height;
+        vertical-alignment: center;
+        text: root.label;
+        font-size: 15px;
+        color: Palette.text2;
+        overflow: elide;
+    }
+}
+
+// A level meter: segments from the bottom, green, then amber, then red.
+export component Meter inherits Rectangle {
+    in property <float> level;
+    in property <int> segments: 12;
+    background: Palette.well;
+    border-radius: 2px;
+    for i in root.segments: Rectangle {
+        x: 1px;
+        width: parent.width - 2px;
+        height: (parent.height - 2px) / root.segments - 1px;
+        y: parent.height - 1px - (i + 1) * ((parent.height - 2px) / root.segments);
+        border-radius: 1px;
+        background: i >= root.segments - 1 ? Palette.red : (i >= root.segments - 3 ? Palette.orange : Palette.green);
+        opacity: root.level * root.segments > i ? 1.0 : 0.10;
+    }
+}
+
+// A Q-Link on screen: an LED ring like the hardware's, the value in the middle, the name under it.
+export component Knob inherits Rectangle {
+    in property <KnobItem> item;
+    in property <color> tint;
+    in property <int> number;
+    // Tapped, the big wheel turns it as well as its Q-Link (2026-12-08).
+    in property <bool> focused;
+    callback select();
+    callback turn(int);
+    callback pin();
+    callback quick();
+    // A double tap on the dial: its parameter back to its zero, when it has one.
+    callback reset();
+    property <duration> last-tap: -10s;
+    property <length> r: 58px;
+    property <length> cx: self.width / 2;
+    property <length> cy: 94px;
+    border-radius: Shape.key;
+    background: Palette.card;
+    border-width: root.focused ? 2px : 1px;
+    border-color: root.focused ? Palette.edit : (root.item.touched ? root.tint : Palette.rule);
+    animate border-color { duration: 120ms; }
+    if root.item.name != "": TouchArea {
+        y: 34px;
+        height: 160px;
+        // Two taps within 400 ms, as Pressable's (theme.slint).
+        clicked => {
+            root.select();
+            if (animation-tick() - root.last-tap < 400ms) {
+                root.last-tap = -10s;
+                root.reset();
+            } else {
+                root.last-tap = animation-tick();
+            }
+        }
+    }
+    QBadge {
+        x: 10px;
+        y: 10px;
+        number: root.number;
+        on: root.item.name != "";
+        tone: root.item.touched || root.focused ? root.tint : Palette.label;
+    }
+    for i in 27: Rectangle {
+        property <angle> a: 135deg + i * 10.3846deg;
+        property <bool> lit: root.item.name != "" && root.item.value * 26 + 0.5 >= i;
+        x: root.cx + root.r * cos(self.a) - self.width / 2;
+        y: root.cy + root.r * sin(self.a) - self.height / 2;
+        width: self.lit ? 8px : 6px;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: self.lit ? root.tint : Palette.lamp-off;
+    }
+    Mono {
+        x: 18px;
+        y: root.cy - 22px;
+        width: parent.width - 36px;
+        height: 44px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        text: root.item.name == "" ? "–" : root.item.display;
+        font-size: 21px;
+        overflow: elide;
+    }
+    Text {
+        x: 10px;
+        y: 170px;
+        width: parent.width - 20px;
+        horizontal-alignment: center;
+        text: root.item.name;
+        font-size: 18px;
+        font-weight: 600;
+        color: Palette.text2;
+        overflow: elide;
+    }
+    // Turn from the screen: the left half down, the right half up.
+    // Inset from the card's edge, so a selected card keeps its whole outline.
+    for d[j] in [-1, 1]: Key {
+        x: j == 0 ? 6px : parent.width / 2 + 3px;
+        y: 198px;
+        width: parent.width / 2 - 9px;
+        height: 56px;
+        enabled: root.item.name != "";
+        Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: d < 0 ? "−" : "+"; font-size: 28px; color: parent.enabled ? Palette.ink : Palette.over; }
+        clicked => { root.select(); root.turn(d * 10); }
+    }
+    // Under them, full-size (2026-12-08: the corner chips were too tiny): on the sound's
+    // quick page (the four it opens on), and pinned to the Perform page (SHIFT + touch on the
+    // Q-Link does the same).
+    for t[j] in [{ icon: "quick", label: "QUICK", on: root.item.quick, c: Palette.edit }, { icon: "pin", label: "PERFORM", on: root.item.pinned, c: Palette.amber }]: Key {
+        x: j == 0 ? 6px : parent.width / 2 + 3px;
+        y: 260px;
+        width: parent.width / 2 - 9px;
+        height: 58px;
+        enabled: root.item.name != "";
+        on: t.on;
+        lamp: true;
+        tone: t.c;
+        clicked => {
+            if (j == 0) { root.quick(); } else { root.pin(); }
+        }
+        Icon {
+            x: (parent.width - self.width) / 2;
+            y: 14px;
+            width: 20px;
+            height: 20px;
+            stroke: 2.2px;
+            name: t.icon;
+            tint: !parent.enabled ? Palette.past : (t.on ? Palette.ink : Palette.text2);
+        }
+        Text {
+            y: parent.height - 20px;
+            width: parent.width;
+            horizontal-alignment: center;
+            text: t.label;
+            font-family: Type.face;
+            font-size: 13px;
+            font-weight: 600;
+            letter-spacing: 1.2px;
+            color: !parent.enabled ? Palette.past : (t.on ? Palette.ink : Palette.text2);
+        }
+    }
+}
+
+// A Perform page Q-Link: the parameter pinned to it on this step. Tap the left half to turn it
+// down, the right half up.
+export component PerformTile inherits Rectangle {
+    in property <KnobItem> item;
+    in property <int> number;
+    // The big wheel turns it (2026-12-08): a first tap selects it, then the halves turn it.
+    in property <bool> focused;
+    callback select();
+    callback turn(int);
+    callback keep();
+    callback morph();
+    callback morph-end();
+    property <bool> free: root.item.name == "";
+    property <bool> morphing: root.item.source != "";
+    // The chips on the value line, right-aligned: [learn end] [morph] [keep]. Stage-sized
+    // (2026-12-09 review: 34x22 was 4 mm on the panel).
+    property <length> chip-h: 40px;
+    property <length> chip-w: 48px;
+    property <length> morph-w: root.morphing ? 84px : root.chip-w;
+    property <length> chips-w: root.free ? 0 : root.chip-w + 6px + root.morph-w + (root.morphing ? 6px + root.chip-w : 0);
+    border-radius: Shape.key;
+    background: Palette.card;
+    border-width: root.focused ? 2px : 1px;
+    border-color: root.focused ? Palette.edit : (root.item.touched ? Palette.amber : Palette.rule);
+    animate border-color { duration: 120ms; }
+    // The halves turn it down and up; under the chips, so they keep their own taps.
+    if !root.free: TouchArea {
+        x: 0;
+        width: parent.width / 2;
+        clicked => {
+            if (root.focused) { root.turn(-5); } else { root.select(); }
+        }
+    }
+    if !root.free: TouchArea {
+        x: parent.width / 2;
+        width: parent.width / 2;
+        clicked => {
+            if (root.focused) { root.turn(5); } else { root.select(); }
+        }
+    }
+    QBadge {
+        x: 10px;
+        y: 10px;
+        number: root.number;
+        on: !root.free;
+    }
+    // The whole name: it has the tile's width to itself.
+    Text {
+        x: 46px;
+        y: 8px;
+        width: parent.width - 58px;
+        text: root.free ? "–" : root.item.name;
+        font-size: 18px;
+        font-weight: 600;
+        color: root.free ? Palette.muted : Palette.text;
+        overflow: elide;
+    }
+    Mono {
+        x: 12px;
+        y: 38px;
+        width: parent.width - 30px - root.chips-w;
+        height: root.chip-h;
+        vertical-alignment: center;
+        text: root.free ? "" : root.item.display;
+        font-size: 24px;
+        overflow: elide;
+    }
+    // The value as a bar along the bottom.
+    Rectangle {
+        x: 12px;
+        y: parent.height - 10px;
+        width: parent.width - 24px;
+        height: 4px;
+        border-radius: 2px;
+        background: Palette.border;
+        Rectangle {
+            x: 0;
+            width: root.free ? 0 : parent.width * clamp(root.item.value, 0, 1);
+            height: parent.height;
+            border-radius: 2px;
+            background: Palette.amber;
+        }
+    }
+    // Morph end: where the source at full brings the targets; learn it from their values now.
+    if !root.free && root.morphing: Key {
+        x: parent.width - 12px - root.chips-w;
+        y: 38px;
+        width: root.chip-w;
+        height: root.chip-h;
+        clicked => { root.morph-end(); }
+        Icon { x: (parent.width - 20px) / 2; y: (parent.height - 20px) / 2 - 3px; width: 20px; height: 20px; name: "learn"; stroke: 2px; tint: Palette.edit; }
+    }
+    // Morph: this Q-Link also follows the wheel, aftertouch or the pedal. Tap to cycle.
+    if !root.free: Key {
+        x: parent.width - 18px - root.chip-w - root.morph-w;
+        y: 38px;
+        width: root.morph-w;
+        height: root.chip-h;
+        on: root.morphing;
+        lamp: true;
+        tone: Palette.edit;
+        clicked => { root.morph(); }
+        Icon {
+            x: root.morphing ? 10px : (parent.width - 20px) / 2;
+            y: (parent.height - 20px) / 2 - 3px;
+            width: 20px;
+            height: 20px;
+            name: "morph";
+            stroke: 2.2px;
+            tint: root.morphing ? Palette.ink : Palette.text2;
+        }
+        if root.morphing: Text {
+            x: 36px;
+            width: parent.width - 40px;
+            height: parent.height - 6px;
+            text: root.item.source == "aftertouch" ? "AT" : (root.item.source == "wheel" ? "WHL" : "PED");
+            font-family: Type.face;
+            font-size: 16px;
+            font-weight: 700;
+            color: Palette.ink;
+            vertical-alignment: center;
+        }
+    }
+    // Keep value: this Q-Link carries its value into the next step of the song.
+    if !root.free: Key {
+        x: parent.width - 12px - root.chip-w;
+        y: 38px;
+        width: root.chip-w;
+        height: root.chip-h;
+        on: root.item.pinned;
+        lamp: true;
+        tone: Palette.amber;
+        clicked => { root.keep(); }
+        Icon {
+            x: (parent.width - 20px) / 2;
+            y: (parent.height - 20px) / 2 - 3px;
+            width: 20px;
+            height: 20px;
+            name: "keep";
+            stroke: 2.2px;
+            tint: root.item.pinned ? Palette.ink : Palette.text2;
+        }
+    }
+}
+
+// The keybed, C3 to C6, with a zone lit.
+export component Keys inherits Rectangle {
+    in property <float> from;
+    in property <float> to;
+    in property <color> tint;
+    // How many keys, from a C (the keybed's 37, or more for sounds past it).
+    in property <int> count: 37;
+    // The keybed where the octave buttons put it: keys outside it are dimmed.
+    in property <float> win-from: 0;
+    in property <float> win-to: 1;
+    background: Palette.well;
+    border-radius: 3px;
+    for i in root.count: Rectangle {
+        property <int> pc: Math.mod(i, 12);
+        property <bool> black: self.pc == 1 || self.pc == 3 || self.pc == 6 || self.pc == 8 || self.pc == 10;
+        property <float> at: i / max(1, root.count - 1);
+        property <bool> on: self.at >= root.from - 0.001 && self.at <= root.to + 0.001;
+        opacity: self.at >= root.win-from - 0.001 && self.at <= root.win-to + 0.001 ? 1 : 0.4;
+        x: 2px + i * (parent.width - 4px) / root.count;
+        y: self.black ? 2px : 2px;
+        width: (parent.width - 4px) / root.count - 1px;
+        height: self.black ? (parent.height - 4px) * 0.62 : parent.height - 4px;
+        border-radius: 1px;
+        // Light look: soft grey black keys, so an unlit keybed does not draw as a hard checkerboard.
+        background: self.on ? (self.black ? root.tint.darker(40%) : root.tint) : (self.black ? Palette.black-key : Palette.white-key);
+    }
+}
+
+export component RowView inherits Pressable {
+    in property <Row> item;
+    in property <bool> large;
+    callback picked(int);
+    enabled: root.item.kind == 0;
+    height: root.large ? 60px : 50px;
+    border-radius: Shape.key;
+    background: root.item.current ? Palette.amber-soft : (root.item.kind == 0 ? Palette.card : transparent);
+    border-width: root.item.kind == 0 ? 1px : 0px;
+    border-color: root.item.current ? Palette.amber : Palette.border;
+    clicked => { root.picked(root.item.song); }
+    if root.item.current: Rectangle {
+        x: 0;
+        y: 0;
+        width: 4px;
+        height: parent.height;
+        background: Palette.amber;
+    }
+
+    if root.item.kind == 0: Mono {
+        x: 12px;
+        width: 34px;
+        height: parent.height;
+        vertical-alignment: center;
+        text: root.item.number;
+        font-size: root.large ? 19px : 16px;
+        color: root.item.current ? Palette.amber-ink : Palette.muted;
+    }
+    if root.item.kind == 0: Text {
+        x: 50px;
+        width: parent.width - 50px - (root.large ? 340px : 96px);
+        height: parent.height;
+        vertical-alignment: center;
+        text: root.item.title;
+        font-size: root.large ? 22px : 19px;
+        font-weight: 700;
+        color: root.item.done ? Palette.past : Palette.text;
+        overflow: elide;
+    }
+    // The song's shape at a glance: one segment per step, in its kind's colour.
+    if root.item.kind == 0 && root.large: Rectangle {
+        x: 50px;
+        y: parent.height - 9px;
+        width: min(root.item.kinds.length * 22px, 330px);
+        height: 3px;
+        opacity: root.item.done ? 0.35 : 1;
+        for k[j] in root.item.kinds: Rectangle {
+            x: j * (parent.width / max(root.item.kinds.length, 1));
+            width: parent.width / max(root.item.kinds.length, 1) - 2px;
+            border-radius: 1px;
+            background: Palette.kind(k);
+        }
+    }
+    if root.item.kind == 0 && root.large && root.item.medley != "": Rectangle {
+        x: parent.width - 330px;
+        y: (parent.height - 26px) / 2;
+        width: 180px;
+        height: 26px;
+        border-radius: 4px;
+        border-width: 1px;
+        border-color: Palette.button-border;
+        Label {
+            width: parent.width - 12px;
+            x: 6px;
+            height: parent.height;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+            text: root.item.medley.to-uppercase();
+            color: Palette.text2;
+            overflow: elide;
+        }
+    }
+    if root.item.kind == 0: Mono {
+        x: parent.width - (root.large ? 140px : 96px);
+        width: root.large ? 128px : 86px;
+        height: parent.height;
+        vertical-alignment: center;
+        horizontal-alignment: right;
+        text: root.item.detail;
+        font-weight: 400;
+        font-size: root.large ? 18px : 14px;
+        color: root.item.done ? Palette.past : Palette.text2;
+    }
+    // A note: a break or cue as a divider line with its words, a plain line in italics.
+    if root.item.kind != 0: Rectangle {
+        x: 12px;
+        y: parent.height / 2;
+        width: parent.width - 24px;
+        height: 1px;
+        background: root.item.kind == 3 ? transparent : Palette.border;
+    }
+    if root.item.kind != 0: Rectangle {
+        x: 40px;
+        y: (parent.height - 26px) / 2;
+        width: note-text.preferred-width + 24px;
+        height: 26px;
+        background: Palette.bg;
+        note-text := Label {
+            x: 12px;
+            height: parent.height;
+            vertical-alignment: center;
+            text: (root.item.kind == 1 ? "BREAK" : (root.item.kind == 2 ? "CUE" : "")) + (root.item.kind != 3 && root.item.title != "" ? "  " : "") + root.item.title + (root.item.detail != "" ? "  ·  " + root.item.detail : "");
+            font-size: 14px;
+            color: Palette.text2;
+        }
+    }
+    // A plain note (a cue in words): an amber edge, so it reads as the player's own note and not a
+    // stray label (2026-12-09 review).
+    if root.item.kind == 3: Rectangle {
+        x: 40px;
+        y: (parent.height - 22px) / 2;
+        width: 3px;
+        height: 22px;
+        border-radius: 1.5px;
+        background: Palette.amber;
+    }
+}
+
+// One sound of the step in the layer list.
+export component LayerRow inherits Pressable {
+    in property <LayerItem> item;
+    in property <int> key-count: 37;
+    in property <int> number;
+    height: 74px;
+    border-radius: Shape.key;
+    background: root.item.selected ? Palette.card2 : Palette.card;
+    border-width: 1px;
+    border-color: root.item.selected ? root.item.color : Palette.border;
+    Rectangle {
+        x: 0;
+        width: 6px;
+        height: parent.height;
+        border-radius: 3px;
+        background: root.item.mute ? Palette.past : root.item.color;
+    }
+    Mono {
+        x: 16px;
+        y: 10px;
+        text: root.number;
+        font-size: 17px;
+        color: root.item.color;
+    }
+    Text {
+        x: 40px;
+        y: 8px;
+        width: parent.width - 120px;
+        text: root.item.name;
+        font-size: 20px;
+        font-weight: 700;
+        color: root.item.mute ? Palette.muted : Palette.text;
+        overflow: elide;
+    }
+    Text {
+        x: 40px;
+        y: 32px;
+        width: parent.width - 120px;
+        text: root.item.failed ? "stopped: the plugin failed" : (root.item.loading ? "loading…" : root.item.preset);
+        font-size: 15px;
+        color: root.item.failed ? Palette.red : Palette.text2;
+        overflow: elide;
+    }
+    Keys {
+        x: 40px;
+        y: 54px;
+        width: parent.width - 120px;
+        height: 12px;
+        from: root.item.zone-from;
+        to: root.item.zone-to;
+        count: root.key-count;
+        tint: root.item.color;
+    }
+    Mono {
+        x: parent.width - 76px;
+        y: 10px;
+        width: 50px;
+        horizontal-alignment: right;
+        text: root.item.mute ? "MUTE" : root.item.level;
+        font-size: 14px;
+        font-weight: 400;
+        color: root.item.mute ? Palette.red : Palette.text2;
+    }
+    Mono {
+        x: parent.width - 76px;
+        y: 30px;
+        width: 50px;
+        horizontal-alignment: right;
+        text: root.item.transpose;
+        font-size: 14px;
+        font-weight: 400;
+        color: Palette.muted;
+    }
+    // What its morphs follow: the wheel, the pedal, aftertouch or a Q-Link.
+    if root.item.morphs != "": Mono {
+        x: parent.width - 80px;
+        y: 50px;
+        width: 54px;
+        horizontal-alignment: right;
+        text: root.item.morphs;
+        font-size: 11px;
+        font-weight: 700;
+        color: Palette.edit;
+    }
+    Meter {
+        x: parent.width - 18px;
+        y: 8px;
+        width: 8px;
+        height: parent.height - 16px;
+        level: root.item.meter;
+        segments: 10;
+    }
+}
+
+// A sound's send to one of the step's FX returns, as a fader: drag it, or tap and turn the big
+// wheel. Ours (2026-12-08: the four-button send cards looked wrong).
+export component SendFader inherits Rectangle {
+    in property <string> name;
+    in property <string> icon;
+    in property <color> tint;
+    in property <float> value;
+    // What the return does on this step ("ON", "OFF", "EMPTY", "3 FX"), and whether it sounds.
+    in property <string> state;
+    in property <bool> live;
+    in property <bool> focused;
+    callback set(float);
+    callback select();
+    border-radius: Shape.key;
+    background: Palette.card;
+    border-width: root.focused ? 2px : 1px;
+    border-color: root.focused ? root.tint : (root.value > 0 ? root.tint.transparentize(50%) : Palette.border);
+    TouchArea { clicked => { root.select(); } }
+    Icon { x: 16px; y: 16px; width: 28px; height: 28px; stroke: 2.4px; name: root.icon; tint: root.live ? root.tint : Palette.muted; }
+    Text { x: 16px; y: 54px; text: root.name; font-size: 20px; font-weight: 800; color: Palette.text; }
+    Mono { x: 16px; y: 86px; text: root.value == 0 ? "off" : round(root.value * 100) + "%"; font-size: 32px; color: root.value > 0 ? root.tint : Palette.text2; }
+    Rectangle { x: 16px; y: root.height - 40px; width: 10px; height: 10px; border-radius: 5px; background: root.live ? root.tint : Palette.border; }
+    Label { x: 34px; y: root.height - 44px; text: root.state; color: root.live ? root.tint : Palette.muted; }
+    Rectangle {
+        x: root.width - 72px;
+        y: 14px;
+        width: 56px;
+        height: root.height - 28px;
+        border-radius: Shape.key;
+        background: Palette.well;
+        Rectangle {
+            y: parent.height * (1 - root.value);
+            width: parent.width;
+            height: parent.height * root.value;
+            border-radius: Shape.key;
+            background: root.tint.transparentize(root.live ? 25% : 70%);
+        }
+        Rectangle {
+            x: -5px;
+            y: (parent.height - 12px) * (1 - root.value);
+            width: parent.width + 10px;
+            height: 12px;
+            border-radius: 4px;
+            background: Palette.text;
+        }
+        TouchArea {
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down) {
+                    root.select();
+                    root.set(clamp(1 - self.mouse-y / self.height, 0, 1));
+                }
+            }
+            moved => {
+                if (self.pressed) {
+                    root.set(clamp(1 - self.mouse-y / self.height, 0, 1));
+                }
+            }
+        }
+    }
+}
+
+// A setting of one of the step's FX returns: its value, big − and + buttons, and a tap on the
+// value hands it to the big wheel.
+export component FxRow inherits Rectangle {
+    in property <string> name;
+    in property <string> value;
+    in property <color> tint;
+    in property <bool> focused;
+    callback step(float);
+    callback select();
+    height: 92px;
+    Label { x: 0; y: 0; text: root.name; }
+    Pressable {
+        x: 0;
+        y: 20px;
+        width: root.width - 140px;
+        height: 64px;
+        border-radius: Shape.key;
+        background: Palette.well;
+        border-width: root.focused ? 2px : 0;
+        border-color: root.tint;
+        clicked => { root.select(); }
+        Mono { x: 12px; height: parent.height; vertical-alignment: center; text: root.value; font-size: 26px; color: Palette.text; }
+    }
+    Button { x: root.width - 132px; y: 20px; width: 62px; height: 64px; label: "−"; size: 24; clicked => { root.step(-1); } }
+    Button { x: root.width - 62px; y: 20px; width: 62px; height: 64px; label: "+"; size: 24; clicked => { root.step(1); } }
+}

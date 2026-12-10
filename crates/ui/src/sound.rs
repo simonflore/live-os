@@ -1,0 +1,395 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Gigmeister
+//! The Sound page and the "sounds now" panel, worked out from the live engine's view
+//! (`rig::proto::View`): plain values, so the rules are tested without drawing.
+
+use rig::proto::{LayerView, View, LAYER_RGB};
+
+/// The keybed's lowest and highest key (C3..C6), Seen 2026-12-06.
+pub const KEYBED_LO: u8 = 48;
+pub const KEYBED_HI: u8 = 84;
+
+/// A peak (0..1) on a meter: -48 dB at the bottom, 0 dB at the top.
+pub fn meter(peak: f32) -> f32 {
+    if peak <= 0.0 {
+        return 0.0;
+    }
+    ((20.0 * peak.log10() + 48.0) / 48.0).clamp(0.0, 1.0)
+}
+
+/// A key's place on the keybed, 0..1 (outside it, clamped).
+pub fn on_keybed(n: u8) -> f32 {
+    ((n.clamp(KEYBED_LO, KEYBED_HI) - KEYBED_LO) as f32) / (KEYBED_HI - KEYBED_LO) as f32
+}
+
+/// The keys the keyboards on screen show (2026-12-08: sounds reach past the 37 keys): the
+/// keybed where the octave buttons put it, and every sound's zone, from a C to a C. A sound over
+/// the whole range does not widen it.
+pub fn key_view(layers: &[LayerView], octave: i8) -> (u8, u8) {
+    let k = octave as i32 * 12;
+    let (mut lo, mut hi) = (KEYBED_LO as i32 + k, KEYBED_HI as i32 + k);
+    for l in layers.iter().filter(|l| !(l.lo == 0 && l.hi == 127)) {
+        lo = lo.min(l.lo as i32);
+        hi = hi.max(l.hi as i32);
+    }
+    let lo = (lo.clamp(0, 127) / 12) * 12;
+    let hi = ((hi.clamp(0, 127) + 11) / 12 * 12).min(127);
+    (lo as u8, hi as u8)
+}
+
+/// A key's place on keys `view` shows, 0..1 (outside it, clamped).
+pub fn on_keys(n: u8, (lo, hi): (u8, u8)) -> f32 {
+    (n.clamp(lo, hi) - lo) as f32 / (hi - lo).max(1) as f32
+}
+
+pub fn note_name(n: u8) -> String {
+    const NAMES: [&str; 12] = ["C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B"];
+    format!("{}{}", NAMES[n as usize % 12], n as i32 / 12 - 1)
+}
+
+pub fn zone_text(l: &LayerView) -> String {
+    if l.lo == 0 && l.hi == 127 {
+        "WHOLE KEYBED".into()
+    } else {
+        format!("{} – {}", note_name(l.lo), note_name(l.hi))
+    }
+}
+
+pub fn transpose_text(t: i8) -> String {
+    match t {
+        0 => "0".into(),
+        t if t % 12 == 0 => format!("{:+} oct", t / 12),
+        t => format!("{t:+}"),
+    }
+}
+
+/// The OUT label while the limiter is working hard enough to hear (1 dB or more): "LIM -3".
+pub fn limit_text(on: bool, db: f32) -> String {
+    if on && db <= -1.0 { format!("LIM {:.0}", db) } else { String::new() }
+}
+
+pub fn level_text(db: f32) -> String {
+    if db.abs() < 0.05 {
+        "0 dB".into()
+    } else {
+        format!("{db:+.0} dB")
+    }
+}
+
+/// "sd88me - VST - JN-106" → ("JN-106", "sd88me"): OpenMPC's folder names are maker - VST - name.
+/// A send's name on the Touch sheet: the two FX units, then the racks.
+pub fn send_name(i: usize) -> String {
+    match i {
+        0 => "Reverb".into(),
+        1 => "Delay".into(),
+        r => format!("Rack {}", r - 1),
+    }
+}
+
+pub fn plugin_names(folder: &str) -> (String, String) {
+    let parts: Vec<&str> = folder.split(" - ").collect();
+    match parts.as_slice() {
+        [maker, _, name] => (name.to_string(), maker.to_string()),
+        [maker, name] => (name.to_string(), maker.to_string()),
+        _ => (folder.to_string(), String::new()),
+    }
+}
+
+pub fn layer_rgb(i: usize) -> [u8; 3] {
+    pad_to_screen(LAYER_RGB[i % LAYER_RGB.len()])
+}
+
+/// Pad colours run 0..127; the screen's 0..255, a little lifted so dim ones still read.
+pub fn pad_to_screen(c: [u8; 3]) -> [u8; 3] {
+    c.map(|v| (v as u16 * 2).min(255) as u8)
+}
+
+/// The eight section chips of the current bank, in pad order (pad 9 first); `None` for an empty pad.
+pub fn bank_chips(v: &View) -> Vec<Option<usize>> {
+    let bank = v.section / 8;
+    (0..8).map(|i| bank * 8 + i).map(|s| (s < v.sections.len()).then_some(s)).collect()
+}
+
+pub fn banks(v: &View) -> usize {
+    v.sections.len().div_ceil(8).min(4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meters_and_names() {
+        assert_eq!(meter(0.0), 0.0);
+        assert!((meter(1.0) - 1.0).abs() < 1e-6);
+        assert!(meter(0.1) > 0.5 && meter(0.1) < 0.7);
+        assert_eq!(note_name(60), "C4");
+        assert_eq!(transpose_text(-12), "-1 oct");
+        assert_eq!(transpose_text(5), "+5");
+        assert_eq!(plugin_names("sd88me - VST - JN-106"), ("JN-106".to_string(), "sd88me".to_string()));
+        let z = |lo, hi| LayerView { lo, hi, ..Default::default() };
+        assert_eq!(key_view(&[z(60, 72)], 0), (48, 84), "inside the keybed: its 37 keys");
+        assert_eq!(key_view(&[z(0, 127)], 0), (48, 84), "a whole-range sound widens nothing");
+        assert_eq!(key_view(&[z(85, 96), z(30, 47)], 0), (24, 96), "zones past it widen it, C to C");
+        assert_eq!(key_view(&[], 1), (60, 96), "the keybed an octave up");
+        assert_eq!(key_view(&[], 3), (84, 120));
+        assert_eq!(on_keys(72, (48, 96)), 0.5);
+        assert_eq!(on_keybed(48), 0.0);
+        assert_eq!(on_keybed(127), 1.0);
+    }
+
+    #[test]
+    fn chips_follow_the_bank() {
+        let v = View { sections: (0..11).map(|i| format!("S{i}")).collect(), section: 9, ..Default::default() };
+        let c = bank_chips(&v);
+        assert_eq!(c[0], Some(8));
+        assert_eq!(c[2], Some(10));
+        assert_eq!(c[3], None);
+        assert_eq!(banks(&v), 2);
+    }
+}
+
+/// A morph source as printed on the screen: "wheel" -> "WHL", "q2" -> "Q2", "cc2.74" -> "CC74"
+/// (a USB MIDI controller; "cc2.128" its aftertouch, "MAT").
+pub fn source_tag(source: &str) -> String {
+    match source {
+        "wheel" => "WHL".into(),
+        "aftertouch" => "AT".into(),
+        "pedal" => "PED".into(),
+        "q1" | "q2" | "q3" | "q4" => source.to_uppercase(),
+        _ => match source.strip_prefix("cc").and_then(|r| r.split_once('.')) {
+            Some((_, "128")) => "MAT".into(),
+            Some((_, cc)) => format!("CC{cc}"),
+            None => String::new(),
+        },
+    }
+}
+
+/// A sound's morph sources as one short badge ("wheel pedal" -> "WHL·PED"); three or more as a
+/// count, which fits the row.
+pub fn morph_badge(sources: &str) -> String {
+    let tags: Vec<String> = sources.split_whitespace().map(source_tag).filter(|t| !t.is_empty()).collect();
+    match tags.len() {
+        0 => String::new(),
+        1 | 2 => tags.join("·"),
+        n => format!("MORPH {n}"),
+    }
+}
+
+/// An arp's Q-Link settings as the screen shows them: rate, gate, octaves, fill, swing.
+pub fn arp_values(a: &rig::arp::Arp) -> [String; 5] {
+    [
+        a.rate.label().to_string(),
+        format!("{:.0}%", a.gate * 100.0),
+        a.octaves.to_string(),
+        format!("{:.0}", a.fill * 100.0),
+        if a.swing.abs() < 0.5 { "SONG".into() } else { format!("{:+.0}", a.swing) },
+    ]
+}
+
+/// A lane step's note choice, short: "" the mode's, "1".."4" a held note, "CH" the chord.
+pub fn pick_text(p: rig::arp::Pick) -> String {
+    match p {
+        rig::arp::Pick::Auto => String::new(),
+        rig::arp::Pick::Held(n) => n.to_string(),
+        rig::arp::Pick::Chord => "CH".into(),
+    }
+}
+
+/// A view as the engine sends it, for screenshots and tests on the Mac.
+pub fn demo_view() -> View {
+    use rig::proto::{KnobView, LayerView};
+    let layer = |plugin: &str, preset: &str, lo: u8, hi: u8, t: i8, db: f32, peak: f32| LayerView {
+        name: String::new(),
+        plugin: plugin.into(),
+        preset: preset.into(),
+        lo,
+        hi,
+        transpose: t,
+        level_db: db,
+        mute: false,
+        in_ii: true,
+        in_i: true,
+        solo: false,
+        channel: 0,
+        status: "ok".into(),
+        peak,
+        vel_lo: 1,
+        vel_hi: 127,
+        curve: "normal".into(),
+        sends: vec![0.25, 0.0, 0.5, 0.0],
+        insert: Some("Compressor · Twin Amp 1".into()),
+        expression: Some(-30.0),
+        sustain: true,
+        fade: 3,
+        played_by: "MPC keys".into(),
+        input: String::new(),
+        aux: false,
+        aux_keys: false,
+        takes_audio: false,
+        audio_in: String::new(),
+        midi_out: None,
+        arp: None,
+        panel: true,
+        morphs: String::new(),
+    };
+    View {
+        aux_device: rig::midi::DIN.into(),
+        aux_channel: rig::midi::AUX_CHANNEL,
+        layers: vec![
+            layer("Keys - VST - Grand Piano", "Grand Bright", 0, 127, 0, 0.0, 0.5),
+            LayerView { morphs: "wheel pedal".into(), ..layer("sd88me - VST - JN-106", "Strings 2", 60, 84, 12, -6.0, 0.2) },
+            layer("sd88me - VST - Acid-303", "Rubber Bass", 48, 59, -12, -3.0, 0.7),
+        ],
+        selected: 1,
+        sections: vec!["Volume…".into(), "VCO".into(), "VCF".into(), "ENV".into(), "LFO".into(), "Chorus".into()],
+        section_rgb: vec![[100, 100, 100], [0, 127, 60], [0, 90, 127], [127, 0, 70], [90, 127, 0], [80, 0, 127]],
+        section: 2,
+        page: 0,
+        pages: 2,
+        knobs: vec![
+            KnobView { name: "Cutoff".into(), display: "62 %".into(), value: 0.62, keep: false, source: String::new() },
+            KnobView { name: "Resonance".into(), display: "18 %".into(), value: 0.18, keep: false, source: String::new() },
+            KnobView { name: "Env Amount".into(), display: "40 %".into(), value: 0.4, keep: false, source: String::new() },
+            KnobView { name: "Key Track".into(), display: "Half".into(), value: 0.5, keep: false, source: String::new() },
+        ],
+        touched: 1,
+        plugins: vec![
+            "sd88me - VST - Acid-303".into(),
+            "sd88me - VST - JN-106".into(),
+            "sd88me - VST - JV-880".into(),
+            "sd88me - VST - OB-Xd".into(),
+            "MR HighMan - VST - Omni Sampler".into(),
+            "Keys - VST - Grand Piano".into(),
+        ],
+        line_db: 0.0,
+        line_peak: 0.3,
+        out_peak: 0.5,
+        message: "Saved".into(),
+        perform: vec![
+            KnobView { name: "VCF Cutoff".into(), display: "62 %".into(), value: 0.62, keep: false, source: String::new() },
+            KnobView::default(),
+            KnobView { name: "Organ A Volume".into(), display: "-3.0 dB".into(), value: 0.8, keep: false, source: String::new() },
+            KnobView::default(),
+        ],
+        pinned: vec![true, false, false, false],
+        quick: vec![false, true, false, false],
+        reverb_on: true,
+        reverb_db: -6.0,
+        reverb_decay: 0.5,
+        delay_db: -9.0,
+        delay_note: "1/8.".into(),
+        delay_ms: 360.0,
+        delay_feedback: 0.35,
+        racks: vec!["Compressor · Twin Amp 1 · Chorus".into(), String::new()],
+        expression_cc: 11,
+        expression: 0.6,
+        save_mode: rig::sounds::SaveMode::Auto,
+        morphs: vec![
+            rig::proto::MorphView { index: 0, source: "wheel".into(), name: "VCF Freq".into(), from: 0.35, to: 0.9, here: true },
+            rig::proto::MorphView { index: 1, source: "pedal".into(), name: "Volume".into(), from: 0.2, to: 1.0, here: true },
+            rig::proto::MorphView { index: 2, source: "wheel".into(), name: "FX Drive".into(), from: 0.1, to: 0.6, here: false },
+        ],
+        ..Default::default()
+    }
+}
+
+/// The selected sound's touch, for its button: "Touch: soft" or with a velocity range.
+pub fn touch_text(l: &LayerView) -> String {
+    let curve = if l.curve.is_empty() { "normal" } else { l.curve.as_str() };
+    let (lo, hi) = (l.vel_lo.max(1), if l.vel_hi == 0 { 127 } else { l.vel_hi });
+    if (lo, hi) == (1, 127) {
+        format!("Touch: {curve}")
+    } else {
+        format!("Touch: {curve} · {lo}-{hi}")
+    }
+}
+
+/// The engine light's extra words and whether it turns amber: dropouts so far, and the load
+/// when the render loop runs close to its deadline.
+pub fn health(v: &View) -> (String, bool) {
+    let mut words = Vec::new();
+    if v.load_pct >= 70 {
+        words.push(format!("load {}%", v.load_pct));
+    }
+    match v.dropouts {
+        0 => {}
+        1 => words.push("1 dropout".to_string()),
+        n => words.push(format!("{n} dropouts")),
+    }
+    if v.late_recent {
+        words.push(if v.late_who.is_empty() { "a plugin is late".to_string() } else { format!("{} is late", v.late_who) });
+    }
+    (words.join("  ·  "), v.dropout_recent || v.late_recent || v.load_pct >= 90)
+}
+
+/// The engine tile's value in the top bar when it warns: recent dropouts first, then a plugin
+/// that is late, else the load.
+pub fn engine_short(v: &View) -> String {
+    if v.dropout_recent {
+        format!("{} DROP", v.dropouts)
+    } else if v.late_recent {
+        // A plugin missing its blocks: a gap in that sound the load figure never shows.
+        format!("{} LATE", v.late)
+    } else {
+        format!("{}%", v.load_pct)
+    }
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+
+    #[test]
+    fn the_engine_tile_says_dropouts_before_load() {
+        let mut v = View { load_pct: 92, ..Default::default() };
+        assert_eq!(engine_short(&v), "92%");
+        v.dropouts = 3;
+        v.dropout_recent = true;
+        assert_eq!(engine_short(&v), "3 DROP");
+    }
+
+    #[test]
+    fn a_late_plugin_shows_where_the_load_would_not() {
+        let mut v = View { load_pct: 12, late: 40, late_recent: true, late_who: "Stage Piano".into(), ..Default::default() };
+        assert_eq!(engine_short(&v), "40 LATE");
+        assert_eq!(health(&v), ("Stage Piano is late".to_string(), true));
+        v.late_recent = false;
+        assert_eq!(engine_short(&v), "12%");
+        assert_eq!(health(&v), (String::new(), false));
+    }
+
+    #[test]
+    fn quiet_when_well_amber_after_a_dropout() {
+        let mut v = View::default();
+        v.load_pct = 40;
+        assert_eq!(health(&v), (String::new(), false));
+        v.dropouts = 3;
+        v.dropout_recent = true;
+        v.load_pct = 75;
+        assert_eq!(health(&v), ("load 75%  ·  3 dropouts".to_string(), true));
+        v.dropout_recent = false;
+        assert_eq!(health(&v).1, false);
+    }
+}
+
+/// `demo_view` editing a chain: a comp, a Twin amp (selected, its knobs on the Q-Links), a
+/// bypassed phaser and a hall.
+pub fn demo_rack_view() -> View {
+    use rig::fxunits::by_name;
+    use rig::proto::KnobView;
+    let mut v = demo_view();
+    let u = |name: &str, on: bool| rig::proto::UnitView { kind: by_name(name).unwrap_or(0) as u16, on };
+    v.units = vec![u("Comp Normal", true), u("Amp Twin Type I", true), u("Mod2 Phaser Type I", false), u("Reverb Hall", true), u("Off", false), u("Off", false), u("Off", false), u("Off", false)];
+    v.sections = (1..=8).map(|i| format!("Unit {i}")).collect();
+    v.section_rgb = vec![[120, 110, 0], [127, 50, 10], [33, 13, 42], [40, 70, 127], [30, 30, 30], [30, 30, 30], [30, 30, 30], [30, 30, 30]];
+    v.section = 1;
+    v.pages = 2;
+    v.knobs = vec![
+        KnobView { name: "Drive".into(), display: "4.7".into(), value: 0.47, keep: false, source: String::new() },
+        KnobView { name: "Bass".into(), display: "+2.0 dB".into(), value: 0.56, keep: false, source: String::new() },
+        KnobView { name: "Mid".into(), display: "-1.5 dB".into(), value: 0.45, keep: false, source: String::new() },
+        KnobView { name: "Treble".into(), display: "+0.0 dB".into(), value: 0.5, keep: false, source: String::new() },
+    ];
+    v
+}

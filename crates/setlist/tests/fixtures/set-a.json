@@ -1,0 +1,272 @@
+{
+  "format": 1,
+  "setlist_id": "set-a",
+  "name": "Winter Market (final)",
+  "date": "2026-12-12",
+  "synced_at": null,
+  "medley_mode": false,
+  "device": "NS4",
+  "entries": [
+    {
+      "kind": "song",
+      "entry_id": "e-1",
+      "song_id": "s-1",
+      "title": "Opening Song",
+      "key": "C#m",
+      "tempo": 128.0,
+      "meter": {
+        "beats": 4,
+        "unit": 4
+      },
+      "count_in_bars": 2,
+      "end_rule": "stop",
+      "steps": [
+        {
+          "step_id": "st-1a",
+          "name": "Intro",
+          "program": {
+            "label": "A:23",
+            "wire": {
+              "channel": 2,
+              "msb": 0,
+              "lsb": 0,
+              "pc": 22
+            }
+          }
+        },
+        {
+          "step_id": "st-1b",
+          "name": "Verse",
+          "program": null
+        },
+        {
+          "step_id": "st-1c",
+          "name": "Chorus",
+          "program": {
+            "label": "B:82",
+            "wire": null
+          }
+        }
+      ],
+      "step_sequence": [
+        "st-1a",
+        "st-1b",
+        "st-1c",
+        "st-1b",
+        "st-1c"
+      ],
+      "program": null,
+      "chords": "[Intro]\nC#m A E B x2\n\n[Chorus]\nC#m A E B",
+      "section_marker": null,
+      "group": null,
+      "medley_override": null
+    },
+    {
+      "kind": "song",
+      "entry_id": "e-2",
+      "song_id": "s-2",
+      "title": "Second Song",
+      "key": "Bm",
+      "tempo": 96.0,
+      "meter": {
+        "beats": 6,
+        "unit": 8
+      },
+      "count_in_bars": null,
+      "end_rule": "continue_click",
+      "steps": [
+        {
+          "step_id": "st-2a",
+          "name": "Whole song",
+          "program": {
+            "label": "A:15",
+            "wire": null
+          }
+        }
+      ],
+      "step_sequence": [
+        "st-2a"
+      ],
+      "program": null,
+      "chords": "[Verse]\nBm G D A",
+      "section_marker": null,
+      "group": null,
+      "medley_override": null
+    },
+    {
+      "kind": "note",
+      "note_id": "n-1",
+      "text": "Break",
+      "note_kind": "break",
+      "break_seconds": 900
+    },
+    {
+      "kind": "song",
+      "entry_id": "e-3",
+      "song_id": "s-3",
+      "title": "Third Song",
+      "key": "A",
+      "tempo": 138.5,
+      "meter": null,
+      "count_in_bars": null,
+      "end_rule": "advance",
+      "steps": [
+        {
+          "step_id": "st-3a",
+          "name": "Intro",
+          "program": null
+        },
+        {
+          "step_id": "st-3b",
+          "name": "Solo",
+          "program": {
+            "label": "C:11",
+            "wire": null
+          }
+        }
+      ],
+      "step_sequence": [
+        "st-3a",
+        "st-3b"
+      ],
+      "program": null,
+      "chords": null,
+      "section_marker": null,
+      "group": null,
+      "medley_override": null
+    },
+    {
+      "kind": "note",
+      "note_id": "n-2",
+      "text": "Tune the bass",
+      "note_kind": "cue",
+      "break_seconds": null
+    },
+    {
+      "kind": "song",
+      "entry_id": "e-4",
+      "song_id": "s-4",
+      "title": "Medley Song One",
+      "key": "Bbm",
+      "tempo": 134.0,
+      "meter": {
+        "beats": 4,
+        "unit": 4
+      },
+      "count_in_bars": 1,
+      "end_rule": "stop",
+      "steps": [
+        {
+          "step_id": "st-4a",
+          "name": "Intro",
+          "program": null
+        }
+      ],
+      "step_sequence": [
+        "st-4a"
+      ],
+      "program": null,
+      "chords": null,
+      "section_marker": "90s Medley",
+      "group": {
+        "id": "g-1",
+        "instance_id": "gi-1",
+        "name": "Dance Medley",
+        "kind": "medley"
+      },
+      "medley_override": null
+    },
+    {
+      "kind": "song",
+      "entry_id": "e-5",
+      "song_id": "s-5",
+      "title": "Medley Song Two",
+      "key": null,
+      "tempo": null,
+      "meter": null,
+      "count_in_bars": null,
+      "end_rule": "stop",
+      "steps": [
+        {
+          "step_id": "st-5a",
+          "name": null,
+          "program": null
+        }
+      ],
+      "step_sequence": [
+        "st-5a"
+      ],
+      "program": null,
+      "chords": null,
+      "section_marker": "90s Medley",
+      "group": {
+        "id": "g-1",
+        "instance_id": "gi-1",
+        "name": "Dance Medley",
+        "kind": "medley"
+      },
+      "medley_override": null
+    },
+    {
+      "kind": "song",
+      "entry_id": "e-6",
+      "song_id": "s-6",
+      "title": "Medley Song Three",
+      "key": "Am",
+      "tempo": 125.0,
+      "meter": null,
+      "count_in_bars": null,
+      "end_rule": "stop",
+      "steps": [],
+      "step_sequence": [],
+      "program": {
+        "label": "B:11",
+        "wire": null
+      },
+      "chords": null,
+      "section_marker": "90s Medley",
+      "group": {
+        "id": "g-1",
+        "instance_id": "gi-1",
+        "name": "Dance Medley",
+        "kind": "medley"
+      },
+      "medley_override": null
+    },
+    {
+      "kind": "note",
+      "note_id": "n-3",
+      "text": "pauze 10 min",
+      "note_kind": "break",
+      "break_seconds": null
+    },
+    {
+      "kind": "song",
+      "entry_id": "e-7",
+      "song_id": "s-7",
+      "title": "Encore Song",
+      "key": "G",
+      "tempo": 100.0,
+      "meter": {
+        "beats": 3,
+        "unit": 4
+      },
+      "count_in_bars": 0,
+      "end_rule": "stop",
+      "steps": [],
+      "step_sequence": [],
+      "program": null,
+      "chords": null,
+      "section_marker": "Encore",
+      "group": null,
+      "medley_override": null
+    },
+    {
+      "kind": "note",
+      "note_id": "n-4",
+      "text": "Thank the crew",
+      "note_kind": "line",
+      "break_seconds": null
+    }
+  ]
+}

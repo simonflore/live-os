@@ -1,0 +1,24 @@
+[package]
+name = "live"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+description = "lived: the live engine. Sounds per setlist step, the surface, MIDI out, the screen's engine socket"
+
+[[bin]]
+name = "lived"
+path = "src/main.rs"
+
+[dependencies]
+common = { path = "../common" }
+engine = { path = "../engine" }
+hostlink = { path = "../hostlink" }
+rig = { path = "../rig" }
+setlist = { path = "../setlist" }
+vst2 = { path = "../vst2" }
+samples = { path = "../samples" }
+setup = { path = "../setup" }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

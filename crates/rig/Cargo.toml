@@ -1,0 +1,17 @@
+[package]
+name = "rig"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+description = "The keyboard part of a song (sounds per setlist step) and the line between the live engine and the UI"
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1"
+vst2 = { path = "../vst2" }
+setlist = { path = "../setlist" }
+# The plugin installer (catalog.rs): the catalog over HTTPS, the package's checksum and its zip.
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }

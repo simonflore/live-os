@@ -1,0 +1,226 @@
+{
+  "kit": {
+    "theme": "cyan",
+    "accent": "ff35d6c4"
+  },
+  "qlinkGroups": "columns",
+  "style": {
+    "background": "ff0e1114",
+    "accent": "ff35d6c4",
+    "text": "ffe8edf2",
+    "muted": "ff7d8a96"
+  },
+  "pages": [
+    {
+      "name": "VOCODE",
+      "controls": [
+        {
+          "param": "Mix",
+          "widget": "fader"
+        },
+        {
+          "param": "Formant",
+          "widget": "knob",
+          "polarity": "bipolar"
+        },
+        {
+          "param": "Bandwidth",
+          "widget": "knob"
+        },
+        {
+          "param": "Drive",
+          "widget": "knob"
+        },
+        {
+          "param": "Input",
+          "widget": "knob"
+        },
+        {
+          "param": "Sibilance",
+          "widget": "knob"
+        },
+        {
+          "param": "Tilt",
+          "widget": "knob",
+          "polarity": "bipolar"
+        },
+        {
+          "param": "Output",
+          "widget": "knob"
+        },
+        {
+          "param": "Attack",
+          "widget": "knob"
+        },
+        {
+          "param": "Gate",
+          "widget": "knob"
+        },
+        {
+          "param": "Low Cut",
+          "widget": "knob"
+        },
+        {
+          "param": "Width",
+          "widget": "knob"
+        },
+        {
+          "param": "Release",
+          "widget": "knob"
+        },
+        {
+          "param": "Bands",
+          "widget": "knob",
+          "overlay": "menu"
+        },
+        {
+          "param": "High Cut",
+          "widget": "knob"
+        },
+        {
+          "param": "Pan",
+          "widget": "knob",
+          "polarity": "bipolar"
+        }
+      ]
+    },
+    {
+      "name": "CARRIER",
+      "controls": [
+        {
+          "param": "Wave",
+          "widget": "knob",
+          "overlay": "menu"
+        },
+        {
+          "param": "Note",
+          "widget": "knob",
+          "overlay": "menu"
+        },
+        {
+          "param": "Noise",
+          "widget": "knob"
+        },
+        {
+          "widget": "text",
+          "text": "CARRIER"
+        },
+        {
+          "param": "Octave",
+          "widget": "knob",
+          "overlay": "menu"
+        },
+        {
+          "param": "Follow",
+          "widget": "switch"
+        },
+        "empty",
+        {
+          "widget": "text",
+          "text": "Keys: chords"
+        },
+        {
+          "param": "Detune",
+          "widget": "knob"
+        },
+        {
+          "param": "Glide",
+          "widget": "knob"
+        },
+        "empty",
+        {
+          "widget": "text",
+          "text": "Voice: follows"
+        },
+        {
+          "param": "Unison",
+          "widget": "knob",
+          "overlay": "menu"
+        },
+        {
+          "param": "Sub",
+          "widget": "knob"
+        },
+        "empty",
+        {
+          "param": "Play",
+          "widget": "knob",
+          "overlay": "menu"
+        }
+      ]
+    },
+    {
+      "name": "PERFORM",
+      "controls": [
+        {
+          "param": "Mix",
+          "widget": "fader"
+        },
+        {
+          "param": "Bands",
+          "widget": "knob",
+          "overlay": "menu"
+        },
+        {
+          "param": "Input",
+          "widget": "knob"
+        },
+        {
+          "widget": "text",
+          "text": "VOXCODER"
+        },
+        {
+          "param": "Formant",
+          "widget": "knob",
+          "polarity": "bipolar"
+        },
+        {
+          "param": "Follow",
+          "widget": "switch"
+        },
+        {
+          "param": "Gate",
+          "widget": "knob"
+        },
+        {
+          "widget": "text",
+          "text": "16-band channel"
+        },
+        {
+          "param": "Sibilance",
+          "widget": "knob"
+        },
+        {
+          "param": "Glide",
+          "widget": "knob"
+        },
+        {
+          "param": "Drive",
+          "widget": "knob"
+        },
+        {
+          "widget": "text",
+          "text": "Mic in, keys play"
+        },
+        {
+          "param": "Output",
+          "widget": "knob"
+        },
+        {
+          "param": "Width",
+          "widget": "knob"
+        },
+        {
+          "param": "Pan",
+          "widget": "knob",
+          "polarity": "bipolar"
+        },
+        {
+          "param": "Play",
+          "widget": "knob",
+          "overlay": "menu"
+        }
+      ]
+    }
+  ]
+}

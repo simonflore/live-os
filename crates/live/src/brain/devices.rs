@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Gigmeister
+//! Devices: the always-running instruments that take a preset per step.
+
+use super::*;
+
+impl Brain {
+    /// Starts the devices the show begins with (`Global::devices`) whose plugin is installed.
+    /// Each starts with the sound it plays first on the step the show starts at (the k-th
+    /// device of a plugin plays the step's k-th sound of it, as `free_device` hands them out):
+    /// started empty, a device plugin loaded its program 0 (a whole XL piano) and then the step's
+    /// (9 Dec), twice the load and the memory.
+    pub(super) fn start_devices(&mut self, h: &mut dyn Hosts) {
+        let first: Vec<Layer> = self
+            .song()
+            .and_then(|song| {
+                let ss = sounds::load(&self.paths.sounds, &song.song_id, &song.title).ok()?;
+                let src = ss.source_step(&Self::sequence(song), self.pos.step)?.to_string();
+                Some(ss.steps.get(&src)?.layers.clone())
+            })
+            .unwrap_or_default();
+        let mut started: HashMap<String, usize> = HashMap::new();
+        for plugin in self.devices_cfg.clone() {
+            if self.devtab.kind(&plugin).is_some() && self.plugins.contains(&plugin) {
+                let k = started.entry(plugin.clone()).or_insert(0);
+                let state = first.iter().filter(|l| l.plugin == plugin).nth(*k).map(|l| l.state.clone()).unwrap_or_default();
+                *k += 1;
+                if let Err(e) = self.new_device_with(&plugin, &state, h) {
+                    self.message = e;
+                }
+            }
+        }
+    }
+
+    /// The folder and extra environment a plugin's host starts with (`DeviceTable::host`).
+    pub(super) fn host_of(&self, plugin: &str) -> (PathBuf, Vec<(String, String)>) {
+        self.devtab.host(&self.paths.plugins, plugin)
+    }
+
+    pub(super) fn assign(&mut self, h: &mut dyn Hosts, s: usize, plugin: &str, state: &PluginState) {
+        self.tempo_told.remove(&s);
+        self.rotary_param.remove(&s);
+        let (path, env) = self.host_of(plugin);
+        h.assign_with(s, &path, state, &env);
+    }
+
+    /// Starts one more device of `plugin` on a free slot; its index.
+    /// Starting with `state`, the sound it is wanted for (not an empty one, which a device plugin
+    /// would load in full first).
+    pub(super) fn new_device_with(&mut self, plugin: &str, state: &PluginState, h: &mut dyn Hosts) -> Result<u8, String> {
+        let Some(s) = self.free_slot() else {
+            return Err(format!("No free slot for another {}", sounds::short_name(plugin)));
+        };
+        if !self.devices.is_empty() && !self.free_memory(self.need_mb(plugin, h) + FLOOR_MB, h) {
+            return Err(format!("Not enough memory for another {}: {} MB free", sounds::short_name(plugin), h.mem_free_mb().unwrap_or(0)));
+        }
+        self.used[s] = true;
+        self.assign(h, s, plugin, state);
+        self.devices.push(plugin.to_string());
+        self.device_slot.push(s);
+        Ok((self.devices.len() - 1) as u8)
+    }
+
+    /// Slot `s` is a running device.
+    pub(super) fn is_device(&self, s: usize) -> bool {
+        self.used[s] && self.device_slot.contains(&s)
+    }
+
+    /// A device for a new layer of `plugin` on a step whose layers are `taken`: the first one of
+    /// that kind the step does not use yet, or a new one. Ok(None): the plugin is no device.
+    /// A new device starts with `state`, the sound it is wanted for.
+    pub(super) fn free_device(&mut self, plugin: &str, state: &PluginState, taken: &[Layer], h: &mut dyn Hosts) -> Result<Option<u8>, String> {
+        if self.devtab.kind(plugin).is_none() || !self.plugins.iter().any(|p| p == plugin) {
+            return Ok(None);
+        }
+        let free = (0..self.devices.len()).find(|&d| self.devices[d] == plugin && !taken.iter().any(|l| l.device == Some(d as u8)));
+        match free {
+            Some(d) => Ok(Some(d as u8)),
+            None => self.new_device_with(plugin, state, h).map(Some),
+        }
+    }
+
+    /// Its name on the screen: a device's with its number when there are more of its kind.
+    pub(super) fn device_name(&self, l: &Layer, s: usize) -> String {
+        match l.device.map(|d| d as usize) {
+            Some(d) if self.is_device(s) && d < self.devices.len() && self.devices.iter().filter(|p| **p == self.devices[d]).count() > 1 => {
+                format!("{} {}", l.name, self.devices[..=d].iter().filter(|p| **p == self.devices[d]).count())
+            }
+            _ => l.name.clone(),
+        }
+    }
+
+    /// Device `s` takes the sound of `owner`'s layer. What it held is read back first into its
+    /// own owner's layer when that was edited, so no tweak is lost.
+    pub(super) fn hand_device(&mut self, s: usize, owner: (String, String), state: &PluginState, h: &mut dyn Hosts) {
+        if self.device_owner.get(&s) == Some(&owner) {
+            return;
+        }
+        self.read_back(s, h);
+        self.give_device(s, state, h);
+        self.names.remove(&s);
+        if self.sections_for == Some(s) {
+            self.sections_for = None; // its layer may be another now
+        }
+        self.device_owner.insert(s, owner);
+    }
+
+    /// Device `s` takes `state` now, or once its host is in. Seen 2026-12-09: at power-on the
+    /// devices' hosts were still loading when the first step's sounds were sent, so a device plugin
+    /// Synth kept the empty sound it started with (slot A:11) and nothing sent it again.
+    pub(super) fn give_device(&mut self, s: usize, state: &PluginState, h: &mut dyn Hosts) {
+        h.remember(s, state); // first: a host restarted mid-call comes back with this sound
+        let given = h.status(s) == SlotStatus::Ok && matches!(h.call(s, Req::SetState { state: state.clone() }), Some(Resp::Ok));
+        if given {
+            self.device_pending.remove(&s);
+        } else {
+            self.device_pending.insert(s, state.clone());
+        }
+    }
+}

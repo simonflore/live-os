@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Gigmeister
+// The Live OS design system: role colours, the two faces, shapes, and the parts every screen is
+// built from. Read docs/design-system.md before adding to it.
+//
+// Ours (2026-12-09, "instrument panel + cockpit colour"): the screen is part of the
+// MPC's front panel. One flat panel split by rules and printed labels, no floating cards or
+// shadows. Grey is normal; each hue has one job (amber now, cyan edit, pad colours for sounds and
+// steps, green/amber/red only as ok/look/act). A key that is on has a lit lamp; off is dark. One
+// condensed grotesk for words, a segment face for numbers that change.
+
+import "fonts/BarlowSemiCondensed-Medium.ttf";
+import "fonts/BarlowSemiCondensed-SemiBold.ttf";
+import "fonts/BarlowSemiCondensed-Bold.ttf";
+import "fonts/DSEG7Classic-Bold.ttf";
+
+// The Mac simulator shows the mouse pointer; the unit's touch screen has none.
+export global Pointer {
+    in-out property <bool> shown: false;
+}
+
+// The faces and the three sizes. Words: Barlow Semi Condensed (OFL), printed-panel style.
+// Numbers that change (tempo, levels, transpose): DSEG7 (OFL), like the hardware's LED digits.
+export global Type {
+    out property <string> face: "Barlow Semi Condensed";
+    out property <string> digits: "DSEG7 Classic";
+    // Printed labels on the panel (always capitals, spaced).
+    out property <length> small: 14px;
+    // Names, values, list rows.
+    out property <length> body: 18px;
+    // What is playing now.
+    out property <length> big: 28px;
+}
+
+// Two radii and one edge. Keys are nearly square like the hardware's; panels have no radius.
+export global Shape {
+    out property <length> key: 3px;
+    out property <length> panel: 0px;
+    out property <length> edge: 1px;
+    // Stage target and the floor nothing tappable goes under (7" at ~8.5 px/mm).
+    out property <length> target: 80px;
+    out property <length> floor: 56px;
+}
+
+// Dark by default; light for daylight stages, tuned by itself rather than inverted. The engine
+// keeps the choice with the global settings.
+export global Palette {
+    in-out property <bool> light: false;
+
+    // ---- Roles. New code uses these names.
+    // The panel and what splits it.
+    out property <color> surface: root.light ? #e4e3de : #0c0c0d;
+    out property <color> rule: root.light ? #bab8b0 : #2a2a2d;
+    // Words: printed ink, secondary, labels, and what is over.
+    out property <color> ink: root.light ? #151514 : #eceae4;
+    out property <color> ink2: root.light ? #42423e : #b0aea8;
+    out property <color> label: root.light ? #5a5954 : #8c8b85;
+    out property <color> over: root.light ? #8d8b84 : #5f5e5a;
+    // A key: face, edge, the face of a key that is on, and a lamp that is off.
+    out property <color> key: root.light ? #f6f5f1 : #19191b;
+    out property <color> key-edge: root.light ? #a7a59d : #343437;
+    out property <color> key-on: root.light ? #ffffff : #222225;
+    out property <color> lamp-off: root.light ? #c9c7c0 : #2c2c2f;
+    // Now (the current song, step, value being played): kept in sync with AMBER_RGB in src/lib.rs.
+    out property <color> now: #ff6a13;
+    // Edit / selection.
+    out property <color> edit-role: root.light ? #00658a : #3fd5ff;
+    // Where you are (page, tab, view): a white lamp, so amber and cyan keep their own jobs.
+    out property <color> nav: root.light ? #2a2a28 : #f4f2ec;
+    // Signals only: all good, look, act now.
+    out property <color> ok: root.light ? #0f9447 : #37e07f;
+    out property <color> look: root.light ? #c46a00 : #ffa53a;
+    out property <color> act: root.light ? #d61f35 : #ff3b4e;
+    // Ink on a lit amber or cyan face.
+    out property <color> on-lit: #140700;
+
+    // ---- The older names, mapped onto the roles. Kept so every screen moves at once.
+    out property <color> bg: root.surface;
+    out property <color> bar: root.light ? #dad9d3 : #0f0f10;
+    // No floating cards: a "card" is a zone of the panel, barely lifted, edged by a rule.
+    out property <color> card: root.light ? #e9e8e3 : #111112;
+    out property <color> card2: root.light ? #efeee9 : #151517;
+    out property <color> well: root.light ? #d2d0c8 : #060607;
+    out property <color> border: root.rule;
+    out property <color> button: root.key;
+    out property <color> button-border: root.key-edge;
+    out property <color> text: root.ink;
+    out property <color> text2: root.ink2;
+    out property <color> muted: root.label;
+    out property <color> past: root.over;
+    out property <color> amber: root.now;
+    // Amber for text and thin strokes: on the light look the fill colour is too pale to read.
+    out property <color> amber-ink: root.light ? #9e4100 : #ff6a13;
+    // Once tinted fills; now the lifted face of a key, and the amber or cyan edge says why.
+    out property <color> amber-soft: root.key-on;
+    out property <color> edit: root.edit-role;
+    out property <color> edit-soft: root.key-on;
+    out property <color> green: root.ok;
+    out property <color> orange: root.look;
+    out property <color> red: root.act;
+    // Kinds of step (rig::kind): the pads light the same colours.
+    out property <color> verse: root.light ? #0088b8 : #3fd5ff;
+    out property <color> chorus: root.light ? #b08600 : #ffd23f;
+    out property <color> bridge: root.light ? #7140d8 : #a46bff;
+    out property <color> intro: root.light ? #0f9447 : #37e07f;
+    out property <color> solo: root.light ? #d81f50 : #ff3b6b;
+    out property <color> other: root.light ? #62656e : #b9bcc6;
+    // The scrim under sheets, and faint lines and fills. No drop shadows on the panel.
+    out property <color> shadow: root.light ? #00000030 : #00000090;
+    out property <color> scrim: root.light ? #00000060 : #000000a8;
+    out property <color> hairline: root.light ? #0000001a : #ffffff12;
+    out property <color> faint: root.light ? #0000000d : #ffffff0a;
+    // A red lamp that is off (clip lights), its edge and print, and ink on a lit red.
+    out property <color> act-off: root.light ? #f7dfe2 : #1c0a0d;
+    out property <color> act-off-edge: root.light ? #e6b3b9 : #3a1218;
+    out property <color> act-off-ink: root.light ? #c98b93 : #4a1a22;
+    out property <color> on-act: #1a0005;
+    // Effect families, like pad colours for sounds: reverb, delay, rack 1, rack 2 (and sends).
+    out property <color> fx-reverb: root.light ? #2f64d8 : #508cfe;
+    out property <color> fx-delay: root.light ? #00897c : #00e0cc;
+    out property <color> fx-rack1: root.light ? #c4551a : #fe7a30;
+    out property <color> fx-rack2: root.light ? #8a35c8 : #c060fe;
+    out property <color> send-r: root.light ? #5d49d6 : #8f7bff;
+    // A thumbnail's backing.
+    // Sequencer parts (docs/sequencer.md): eight colours, none near amber (amber is "now").
+    out property <color> part1: root.light ? #2f64d8 : #508cfe;
+    out property <color> part2: root.light ? #5d49d6 : #8f7bff;
+    out property <color> part3: root.light ? #00897c : #00e0cc;
+    out property <color> part4: root.light ? #4f8a1c : #9be15d;
+    out property <color> part5: root.light ? #c42a6e : #ff5fa2;
+    out property <color> part6: root.light ? #8a35c8 : #c060fe;
+    out property <color> part7: root.light ? #9a7a00 : #e6d34a;
+    out property <color> part8: root.light ? #62656e : #b9bcc6;
+    out property <color> thumb: #05080b;
+    // The keybed's keys.
+    out property <color> white-key: root.light ? #fbfaf6 : #3a3a3e;
+    out property <color> black-key: root.light ? #a9a59b : #252527;
+    pure public function kind(k: int) -> color {
+        k == 1 ? verse : (k == 2 ? chorus : (k == 3 ? bridge : (k == 4 ? intro : (k == 5 ? solo : other))))
+    }
+    pure public function part(p: int) -> color {
+        p == 0 ? part1 : (p == 1 ? part2 : (p == 2 ? part3 : (p == 3 ? part4 : (p == 4 ? part5 : (p == 5 ? part6 : (p == 6 ? part7 : part8))))))
+    }
+    // Text on top of a colour: the right ink for it.
+    pure public function ink-on(c: color) -> color {
+        c == root.now || c == root.edit-role ? root.on-lit : root.ink
+    }
+    // Amber as text: the ink version on the light look.
+    pure public function as-text(c: color) -> color {
+        c == root.now ? root.amber-ink : c
+    }
+}
+
+// A printed label: capitals, spaced, in label grey.
+export component Label inherits Text {
+    font-family: Type.face;
+    font-size: Type.small;
+    font-weight: 600;
+    letter-spacing: 1.4px;
+    color: Palette.label;
+}
+
+// A value or a name that must stand out: the word face, bold.
+export component Mono inherits Text {
+    font-family: Type.face;
+    font-weight: 700;
+    color: Palette.ink;
+}
+
+// Numbers that change, as LED digits: the unlit segments show faintly behind, like a real display.
+// `ghost` is the all-segments string ("888.8"); leave it empty for none.
+export component Readout inherits Rectangle {
+    in property <string> text;
+    in property <string> ghost;
+    in property <length> font-size: 28px;
+    in property <color> tone: Palette.amber-ink;
+    in property <TextHorizontalAlignment> horizontal-alignment: left;
+    if root.ghost != "": Text {
+        width: parent.width;
+        height: parent.height;
+        text: root.ghost;
+        font-family: Type.digits;
+        font-size: root.font-size;
+        horizontal-alignment: root.horizontal-alignment;
+        vertical-alignment: center;
+        color: root.tone;
+        opacity: Palette.light ? 0.10 : 0.08;
+    }
+    Text {
+        width: parent.width;
+        height: parent.height;
+        text: root.text;
+        font-family: Type.digits;
+        font-size: root.font-size;
+        horizontal-alignment: root.horizontal-alignment;
+        vertical-alignment: center;
+        color: root.tone;
+    }
+}
+
+// A section of the panel: its printed name with a rule running out to the right, like the
+// silkscreen that groups controls on a synth.
+export component SectionLabel inherits Rectangle {
+    in property <string> text;
+    in property <color> tone: Palette.label;
+    height: 18px;
+    t := Text {
+        x: 0;
+        text: root.text;
+        font-family: Type.face;
+        font-size: Type.small;
+        font-weight: 600;
+        letter-spacing: 1.4px;
+        color: root.tone;
+        vertical-alignment: center;
+        height: parent.height;
+    }
+    Rectangle {
+        x: t.preferred-width + 10px;
+        y: parent.height / 2;
+        width: max(0px, parent.width - self.x);
+        height: 1px;
+        background: Palette.rule;
+    }
+}
+
+// A lamp, as on a hardware key: a short lit bar with a soft halo. Off it is a dark slot.
+export component Lamp inherits Rectangle {
+    in property <bool> on;
+    in property <color> tone: Palette.now;
+    height: 4px;
+    if root.on: Rectangle {
+        x: -3px;
+        y: -3px;
+        width: parent.width + 6px;
+        height: parent.height + 6px;
+        border-radius: 5px;
+        background: root.tone;
+        opacity: Palette.light ? 0.18 : 0.28;
+    }
+    Rectangle {
+        border-radius: 1px;
+        background: root.on ? root.tone : Palette.lamp-off;
+    }
+}
+
+// A Q-Link badge: which of the four knobs over the screen turns this.
+export component QBadge inherits Rectangle {
+    in property <int> number;
+    in property <bool> on: true;
+    in property <color> tone: Palette.amber-ink;
+    width: 32px;
+    height: 22px;
+    border-radius: 11px;
+    border-width: 1.5px;
+    border-color: root.on ? root.tone : Palette.over;
+    Text {
+        text: "Q" + root.number;
+        font-family: Type.face;
+        font-size: 14px;
+        font-weight: 700;
+        color: root.on ? root.tone : Palette.over;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// Anything tappable: it shrinks a little and lights up while the finger is on it.
+export component Pressable inherits Rectangle {
+    callback clicked;
+    callback double-clicked;
+    in property <bool> enabled: true;
+    out property <bool> pressed: tap.pressed;
+    transform-scale: tap.pressed ? 0.96 : 1.0;
+    animate transform-scale { duration: 90ms; easing: ease-out; }
+    @children
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        border-radius: parent.border-radius;
+        background: Palette.light ? #000000 : #ffffff;
+        opacity: tap.pressed ? 0.10 : 0.0;
+        animate opacity { duration: 90ms; }
+    }
+    tap := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none;
+        // Our own double tap: a finger lands a few pixels off and Slint's double-click wants
+        // it in place (Seen 2026-12-08: it never fired on the touchscreen). Two taps on the same
+        // thing within 400 ms.
+        clicked => {
+            root.clicked();
+            if (animation-tick() - root.last-tap < 400ms) {
+                root.last-tap = -10s;
+                root.double-clicked();
+            } else {
+                root.last-tap = animation-tick();
+            }
+        }
+    }
+    property <duration> last-tap: -10s;
+}
+
+
+// A key: the one shape for anything you press. Nearly square corners, a one-pixel edge, a faint
+// highlight along the top like a moulded cap. On, its lamp lights in `tone` and the face lifts;
+// off, a toggle (`lamp: true`) shows a dark slot so you can tell it can be lit.
+export component Key inherits Pressable {
+    in property <bool> on;
+    in property <color> tone: Palette.now;
+    in property <bool> lamp;
+    border-radius: Shape.key;
+    background: root.on ? Palette.key-on : Palette.key;
+    border-width: Shape.edge;
+    border-color: Palette.key-edge;
+    Rectangle {
+        x: 2px;
+        y: 1px;
+        width: parent.width - 4px;
+        height: 1px;
+        background: Palette.light ? #ffffffb0 : #ffffff0e;
+    }
+    // On a tall key the lamp sits along the top; on a short one, under what is printed on it.
+    if root.on || root.lamp: Lamp {
+        x: (parent.width - self.width) / 2;
+        y: root.height >= 52px ? 5px : root.height - 8px;
+        width: min(28px, parent.width - 16px);
+        on: root.on;
+        tone: root.tone;
+    }
+    @children
+}

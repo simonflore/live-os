@@ -1,0 +1,48 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Gigmeister
+# Runs on the MPC, as root, from the unpacked package: copies Live OS into /storage/mpc-live-os.
+# It writes nothing outside /storage, stops nothing and starts nothing: start it afterwards with
+#   sh /storage/mpc-live-os/live/live-start.sh --net 15
+# usage: sh install.sh [--no-plugin]   (--no-plugin: leave /storage/VST2 Plugins alone)
+set -eu
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT=/storage/mpc-live-os
+LIVE=$ROOT/live
+add_plugin=1
+for a in "$@"; do
+    case "$a" in
+        --no-plugin) add_plugin=0 ;;
+        *) echo "usage: sh install.sh [--no-plugin]" >&2; exit 2 ;;
+    esac
+done
+
+[ "$(uname -m)" = aarch64 ] || { echo "install.sh: not an arm64 MPC ($(uname -m))" >&2; exit 1; }
+systemctl cat acvs >/dev/null 2>&1 || { echo "install.sh: no stock MPC app (acvs) here: not an MPC?" >&2; exit 1; }
+[ -d /storage ] || { echo "install.sh: no /storage" >&2; exit 1; }
+model="$(tr -d '\0' < /proc/device-tree/model 2>/dev/null || echo unknown)"
+echo "unit: $model"
+echo "Live OS is tested on the MPC Key 37 G2 only."
+
+mkdir -p "$LIVE/bin" "$LIVE/plugins"
+for b in "$HERE"/bin/*; do
+    n="$(basename "$b")"
+    cp "$b" "$LIVE/bin/.$n.new" && chmod 0755 "$LIVE/bin/.$n.new" && mv "$LIVE/bin/.$n.new" "$LIVE/bin/$n"
+done
+cp "$HERE"/live/live-start.sh "$HERE"/live/live-stop.sh "$HERE"/live/live.conf.example "$LIVE/"
+# Where crash reports and feedback go, if the package has it (docs/reporting.md).
+[ ! -f "$HERE/live/report.dsn" ] || cp "$HERE/live/report.dsn" "$LIVE/"
+cp "$HERE/uninstall.sh" "$HERE/VERSION" "$LIVE/"
+rm -rf "$LIVE/plugins/Basic Keys"
+cp -R "$HERE/plugins/Basic Keys" "$LIVE/plugins/"
+# live.conf: the example the first time; an edited one stays.
+[ -f "$LIVE/live.conf" ] || cp "$LIVE/live.conf.example" "$LIVE/live.conf"
+# Basic Keys as an instrument to pick, next to the plugins installed for the stock app.
+if [ "$add_plugin" = 1 ]; then
+    mkdir -p "/storage/VST2 Plugins"
+    rm -rf "/storage/VST2 Plugins/Live OS - VST - Basic Keys"
+    cp -R "$HERE/plugins/Basic Keys" "/storage/VST2 Plugins/Live OS - VST - Basic Keys"
+fi
+"$LIVE/bin/superd" "$LIVE/live.conf" --check
+echo "installed Live OS $(cat "$HERE/VERSION") in $ROOT"
+echo "start: sh $LIVE/live-start.sh --net 15   (the stock app comes back by itself after 15 minutes)"

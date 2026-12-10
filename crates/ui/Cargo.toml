@@ -1,0 +1,62 @@
+[package]
+name = "ui"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+description = "Build step 6: the stage screens (Perform, Setlist) in Slint, software renderer, offscreen on the Mac and on KMS on the unit"
+
+[[bin]]
+name = "mpc-ui"
+path = "src/main.rs"
+
+[[bin]]
+name = "mpc-sim"
+path = "src/bin/mpc-sim.rs"
+required-features = ["desktop"]
+
+[features]
+# Touch comes from our own evdev reader (src/touch.rs): Slint's libinput path saw no touches on the unit
+# (2026-12-07). The `libinput` feature brings Slint's input back instead (then our reader stays off).
+libinput = ["slint/backend-linuxkms-libinput", "i-slint-backend-linuxkms/libinput"]
+# The Mac simulator: the screens in a window, the live brain behind them on simulated sounds, and the
+# hardware in a browser panel (`sh tools/sim/run.sh`).
+desktop = ["slint/backend-winit", "dep:live", "dep:engine", "dep:hostlink", "dep:vst2"]
+
+[dependencies]
+common = { path = "../common" }
+setlist = { path = "../setlist" }
+rig = { path = "../rig" }
+setup = { path = "../setup" }
+serde_json = "1"
+# Crash reports and feedback to Sentry (src/reporting.rs), from a low-priority thread.
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+# Skin images for the panel (src/panel.rs), decoded here: Slint's own image loader is not built in.
+png = "0.18"
+# Catalog screenshots that are JPEGs (store thumbnails, src/thumbs.rs).
+jpeg-decoder = { version = "0.3", default-features = false }
+# Wi-Fi through connman over the system D-Bus (src/wifi.rs); blocking calls, run off the UI thread.
+zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
+live = { path = "../live", optional = true }
+engine = { path = "../engine", optional = true }
+hostlink = { path = "../hostlink", optional = true }
+vst2 = { path = "../vst2", optional = true }
+# No default features: no winit, no femtovg/skia, no libseat. Software renderer only.
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-18", "renderer-software"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-18", "renderer-software", "backend-linuxkms"] }
+# The crate Slint already pulls in, named here only to turn on `dlopen`: libinput, libudev and
+# libxkbcommon are then opened at run time instead of being DT_NEEDED, so no sysroot is needed to link.
+i-slint-backend-linuxkms = { version = "=1.19.1", default-features = false, features = ["dlopen", "renderer-software"] }
+# Same idea for fontconfig (system font lookup through fontique). Our glyphs are embedded at build
+# time, so the unit doesn't need fontconfig at all.
+i-slint-common = { version = "=1.19.1", default-features = false, features = ["fontconfig-dlopen"] }
+
+[build-dependencies]
+slint-build = "=1.19.1"
+
+[dev-dependencies]
+# Only for examples/shots.rs, which writes PNG screenshots of the screens.
+png = "0.18"

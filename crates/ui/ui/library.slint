@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Gigmeister
+// The library sheet: every setlist, song group and song the setlist source holds (a `library`
+// extension), to play one instead of the next gig's setlist. Ours (2026-12-08: "load any song or
+// song group, or choose another setlist"): three shelves as icon tabs, cards to tap, an A to Z strip for
+// songs, and AUTO to go back to the next upcoming setlist. Words only where a name is the point.
+
+import { Pointer, Palette, Label, Mono, Pressable, Type, Shape } from "theme.slint";
+import { Icon } from "icons.slint";
+
+export struct LibItem {
+    name: string,
+    info: string,
+    // The set playing now came from this item.
+    current: bool,
+}
+
+component Tab inherits Pressable {
+    in property <string> icon;
+    in property <string> label;
+    in property <bool> active;
+    height: 64px;
+    border-radius: Shape.key;
+    background: root.active ? Palette.key-on : Palette.key;
+    border-width: 1px;
+    border-color: root.active ? Palette.edit : Palette.button-border;
+    Icon {
+        x: (parent.width - self.width) / 2;
+        y: 10px;
+        width: 26px;
+        height: 26px;
+        name: root.icon;
+        tint: root.active ? Palette.edit : Palette.text;
+    }
+    Text {
+        y: parent.height - 20px;
+        width: parent.width;
+        horizontal-alignment: center;
+        text: root.label;
+        font-family: Type.face;
+        font-size: 12px;
+        letter-spacing: 1px;
+        color: root.active ? Palette.edit : Palette.text2;
+    }
+}
+
+export component LibrarySheet inherits Rectangle {
+    // 0 setlists, 1 song groups, 2 songs
+    in property <int> shelf;
+    in property <[LibItem]> items;
+    in property <bool> loading;
+    in property <string> error;
+    // Songs only: the strip's letters, and the one picked ("" all).
+    in property <[string]> letters;
+    in property <string> letter;
+    // The set follows the next upcoming setlist (nothing picked by hand).
+    in property <bool> auto;
+    callback pick-shelf(int);
+    callback pick-letter(string);
+    callback choose(int);
+    callback go-auto();
+    callback close();
+
+    background: Palette.bg;
+    TouchArea { mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none; }
+
+    Tab { x: 24px; y: 12px; width: 120px; icon: "setlist"; label: "SETS"; active: root.shelf == 0; clicked => { root.pick-shelf(0); } }
+    Tab { x: 152px; y: 12px; width: 120px; icon: "group"; label: "GROUPS"; active: root.shelf == 1; clicked => { root.pick-shelf(1); } }
+    Tab { x: 280px; y: 12px; width: 120px; icon: "note"; label: "SONGS"; active: root.shelf == 2; clicked => { root.pick-shelf(2); } }
+
+    if root.loading: Label { x: 424px; y: 34px; text: "LOADING …"; color: Palette.edit; }
+    if !root.loading && root.error != "": Rectangle {
+        x: 424px;
+        y: 20px;
+        width: 560px;
+        height: 48px;
+        Icon { x: 0; y: 12px; name: "warn"; tint: Palette.orange; }
+        Text { x: 34px; width: parent.width - 34px; height: parent.height; vertical-alignment: center; text: root.error; font-size: 15px; color: Palette.orange; overflow: elide; }
+    }
+
+    // Back to the next upcoming setlist.
+    Tab {
+        x: 1008px;
+        y: 12px;
+        width: 120px;
+        icon: "sync";
+        label: "AUTO";
+        active: root.auto;
+        clicked => { root.go-auto(); }
+    }
+    Tab { x: 1136px; y: 12px; width: 120px; icon: "close"; label: "DONE"; clicked => { root.close(); } }
+
+    // A to Z for songs: a letter shows only the songs filed under it, again shows all.
+    property <length> strip-h: root.shelf == 2 && root.letters.length > 0 ? 64px : 0px;
+    // As wide as the row allows, at least 56 px (then the strip scrolls).
+    property <length> letter-w: max(56px, min(96px, (1232px - (root.letters.length - 1) * 6px) / max(1, root.letters.length)));
+    if root.shelf == 2: Flickable {
+        x: 24px;
+        y: 88px;
+        width: 1232px;
+        height: root.strip-h;
+        content-width: max(self.width, root.letters.length * (root.letter-w + 6px));
+        for l[i] in root.letters: Pressable {
+            x: i * (root.letter-w + 6px);
+            y: 4px;
+            width: root.letter-w;
+            height: 56px;
+            border-radius: Shape.key;
+            background: root.letter == l ? Palette.key-on : Palette.key;
+            border-width: 1px;
+            border-color: root.letter == l ? Palette.edit : Palette.button-border;
+            clicked => { root.pick-letter(l); }
+            Mono {
+                width: parent.width;
+                height: parent.height;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                text: l;
+                font-size: 17px;
+                color: root.letter == l ? Palette.edit : Palette.text;
+            }
+        }
+    }
+
+    Flickable {
+        x: 24px;
+        y: 92px + root.strip-h;
+        width: 1232px;
+        height: parent.height - self.y - 12px;
+        content-height: max(self.height, ceil(root.items.length / 4) * 92px);
+        for it[i] in root.items: Pressable {
+            x: Math.mod(i, 4) * 310px;
+            y: floor(i / 4) * 92px;
+            width: 298px;
+            height: 82px;
+            border-radius: Shape.key;
+            background: it.current ? Palette.amber-soft : Palette.card;
+            border-width: 1px;
+            border-color: it.current ? Palette.amber : Palette.border;
+            clicked => { root.choose(i); }
+            Rectangle {
+                x: 0;
+                y: 0;
+                width: 6px;
+                height: parent.height;
+                border-radius: 3px;
+                background: it.current ? Palette.amber : (root.shelf == 0 ? Palette.edit : (root.shelf == 1 ? Palette.chorus : Palette.green));
+            }
+            Text {
+                x: 20px;
+                y: 12px;
+                width: parent.width - 32px;
+                text: it.name;
+                font-size: 21px;
+                font-weight: 700;
+                color: Palette.text;
+                overflow: elide;
+            }
+            Label {
+                x: 20px;
+                y: 50px;
+                width: parent.width - 32px;
+                text: it.info.to-uppercase();
+                overflow: elide;
+            }
+        }
+    }
+}

@@ -1,0 +1,1396 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Gigmeister
+//! mpc-ui: the stage screens of build step 6 (Perform and Setlist).
+//!
+//!   mpc-ui --help
+//!   mpc-ui --dry [OUTDIR] [--set PATH] [--cmd CMD]... [--frames N]
+//!         offscreen: applies the commands (`next`, `prev`, `step N`, `song N`), renders both pages as the
+//!         panel buffer holds them, times N renders and writes perform-panel.ppm and setlist-panel.ppm.
+//!         Touches no device.
+//!   mpc-ui --send CMD [--sock PATH]
+//!         sends one command (`next`, `prev`, `step N`, `song N`, `sync`) to a running mpc-ui.
+//!   mpc-ui --sync-once [NAME-OR-ID] [--set PATH]
+//!         reads the set into the cache once and exits. From /storage/mpc-live-os/setlist.txt (or the file in
+//!         $MPC_SETLIST_FILE) when there is one; else from the setlist extension in
+//!         /storage/mpc-live-os/extensions (docs/EXTENSIONS.md), which reads NAME-OR-ID as it understands it.
+//!   mpc-ui --probe
+//!         (Linux) builds Slint's linuxkms backend: dlopens libudev, libinput and libxkbcommon; opens no DRM
+//!         device and no tty.
+//!   mpc-ui [--set PATH] [--sock PATH] [--position PATH] [--seconds N]
+//!         (Linux) full screen on KMS, rotated into the portrait panel. Takes DRM master: the MPC app must
+//!         be stopped. The set is the cached copy (default /storage/mpc-live-os/setlist.json), else a demo.
+//!         Commands arrive on the control socket (default /run/mpc-live-os/ui.sock); the position is kept in
+//!         /run/mpc-live-os/position. Runs until killed, or N seconds when given. Touch comes from the
+//!         touch screen's evdev node (found by name, or --touch DEV); MPC_UI_TOUCH=swap,flipx,flipy fixes
+//!         the axes if taps land in the wrong place.
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use setlist::{Cache, Position, DEVICE_CACHE};
+use ui::control::{self, Command};
+use ui::{Page, Source, Stage, KMS_ROTATION};
+
+const USAGE: &str = "usage: mpc-ui --help | --dry [OUTDIR] [--set PATH] [--cmd CMD]... [--frames N] | --send CMD [--sock PATH] | --probe | \
+[--set PATH] [--sock PATH] [--position PATH] [--touch DEV] [--seconds N]";
+
+fn arg_after(args: &[String], flag: &str) -> Option<String> {
+    args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned()
+}
+
+fn args_after(args: &[String], flag: &str) -> Vec<String> {
+    args.windows(2).filter(|w| w[0] == flag).map(|w| w[1].clone()).collect()
+}
+
+/// The cached set at `path`, else the demo.
+fn load_stage(path: &str, pos: Position) -> Stage {
+    match Cache::new(path).load() {
+        Ok(set) => Stage::new(set, Source::Cached, pos),
+        Err(e) => {
+            eprintln!("mpc-ui: no cached set at {path} ({e}); showing the demo set");
+            Stage::new(ui::demo::demo_set(), Source::Demo, pos)
+        }
+    }
+}
+
+/// Applies a command to the stage. True when the position changed.
+fn handle(stage: &mut Stage, cmd: Command) -> bool {
+    match cmd {
+        Command::Next => stage.next(),
+        Command::Prev => stage.prev(),
+        Command::Step(i) => stage.step(i),
+        Command::Song(i) => stage.pick(i),
+        Command::Sync => false,
+    }
+}
+
+fn main() {
+    common::panic::abort_unless_caught(&[]);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let code = match args.first().map(String::as_str) {
+        Some("--help") | Some("-h") => {
+            println!("{USAGE}");
+            0
+        }
+        Some("--dry") => dry(&args),
+        Some("--probe") => probe(),
+        Some("--send") => send(&args),
+        Some("--sync-once") => sync_once(&args),
+        _ if args.iter().all(|a| !a.starts_with("--") || ["--set", "--sock", "--position", "--touch", "--seconds", "--engine"].contains(&a.as_str())) => run(&args),
+        Some(other) => {
+            eprintln!("unknown argument {other}\n{USAGE}");
+            2
+        }
+        None => unreachable!(),
+    };
+    std::process::exit(code);
+}
+
+fn dry(args: &[String]) -> i32 {
+    let out = PathBuf::from(args.get(1).filter(|a| !a.starts_with("--")).cloned().unwrap_or_else(|| ".".into()));
+    let frames: u32 = arg_after(args, "--frames").and_then(|s| s.parse().ok()).unwrap_or(10);
+    let mut stage = match arg_after(args, "--set") {
+        Some(p) => load_stage(&p, Position::start()),
+        None => Stage::new(ui::demo::demo_set(), Source::Demo, Position::start()),
+    };
+    for c in args_after(args, "--cmd") {
+        match Command::parse(&c) {
+            Some(cmd) => {
+                handle(&mut stage, cmd);
+            }
+            None => {
+                eprintln!("bad --cmd '{c}'");
+                return 2;
+            }
+        }
+    }
+    for (page, name) in [(Page::Perform, "perform-panel.ppm"), (Page::Setlist, "setlist-panel.ppm")] {
+        let mut times = Vec::new();
+        let mut last = None;
+        for _ in 0..frames.max(1) {
+            let t = Instant::now();
+            match ui::render_panel(&stage, page) {
+                Ok(s) => last = Some(s),
+                Err(e) => {
+                    eprintln!("render failed: {e}");
+                    return 1;
+                }
+            }
+            times.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let snap = last.unwrap();
+        println!(
+            "{name}: {}x{} (rotation {KMS_ROTATION}) {} renders: min {:.2} ms median {:.2} ms max {:.2} ms (instance + full repaint)",
+            snap.width,
+            snap.height,
+            times.len(),
+            times[0],
+            times[times.len() / 2],
+            times[times.len() - 1]
+        );
+        let path = out.join(name);
+        if let Err(e) = ui::write_ppm(&snap, &path) {
+            eprintln!("{}: {e}", path.display());
+            return 1;
+        }
+    }
+    println!("position {} · wrote {}", stage.pos, out.display());
+    0
+}
+
+/// The hand-written setlist on the MPC (setlist::FileSource). When it exists it wins over any service.
+const SETLIST_FILE: &str = "/storage/mpc-live-os/setlist.txt";
+
+/// Where extensions are looked for: `$MPC_EXTENSIONS_DIR`, else `setlist::EXTENSIONS_DIR`.
+fn extensions_dir() -> PathBuf {
+    std::env::var_os("MPC_EXTENSIONS_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(setlist::EXTENSIONS_DIR))
+}
+
+/// A setlist file is in use: `$MPC_SETLIST_FILE` is set or `SETLIST_FILE` exists. It wins over any extension.
+fn setlist_file() -> Option<PathBuf> {
+    std::env::var_os("MPC_SETLIST_FILE").map(PathBuf::from).or_else(|| {
+        let p = PathBuf::from(SETLIST_FILE);
+        p.is_file().then_some(p)
+    })
+}
+
+/// Where a sync reads the set: the setlist file when there is one, else the first extension that provides
+/// "setlist" (docs/EXTENSIONS.md). `wanted` goes to the source.
+fn source() -> Result<Box<dyn setlist::Source>, String> {
+    if let Some(p) = setlist_file() {
+        return Ok(Box::new(setlist::FileSource::new(p)));
+    }
+    match setlist::find_extension(&extensions_dir(), "setlist") {
+        Some(ext) => Ok(Box::new(setlist::CommandSource::new(ext))),
+        None => Err(format!("no setlist file ({SETLIST_FILE}) and no setlist extension")),
+    }
+}
+
+/// The library to pick a set from: the first extension that provides "library", unless a setlist file is in use.
+fn library_source() -> Result<Box<dyn setlist::Library>, String> {
+    if setlist_file().is_some() {
+        return Err("a setlist file is in use".into());
+    }
+    match setlist::find_extension(&extensions_dir(), "library") {
+        Some(ext) => Ok(Box::new(setlist::CommandSource::new(ext))),
+        None => Err("no library extension".into()),
+    }
+}
+
+/// The library button shows when a library could be asked: no file in use and a library extension found.
+fn library_available() -> bool {
+    setlist_file().is_none() && setlist::find_extension(&extensions_dir(), "library").is_some()
+}
+
+/// Fetches the set into the cache. Returns the fresh set, or the error with the cached copy left alone.
+fn fetch(cache_path: &str, wanted: Option<&str>) -> (Option<setlist::Set>, Option<String>) {
+    let cache = Cache::new(cache_path);
+    match source() {
+        Ok(src) => {
+            let o = setlist::sync(&src, &cache, wanted, &setlist::today_local());
+            (o.set.filter(|_| o.fresh), o.error.map(|e| e.to_string()))
+        }
+        Err(e) => (None, Some(e)),
+    }
+}
+
+fn sync_once(args: &[String]) -> i32 {
+    let wanted = args.get(1).filter(|a| !a.starts_with("--")).cloned();
+    let cache_path = arg_after(args, "--set").unwrap_or_else(|| DEVICE_CACHE.into());
+    match fetch(&cache_path, wanted.as_deref()) {
+        (Some(set), err) => {
+            println!("synced '{}' ({} songs) into {cache_path}", set.name, set.songs().count());
+            if let Some(e) = err {
+                eprintln!("but: {e}");
+                return 1;
+            }
+            0
+        }
+        (None, err) => {
+            eprintln!("sync failed: {}", err.unwrap_or_default());
+            1
+        }
+    }
+}
+
+fn send(args: &[String]) -> i32 {
+    let Some(cmd) = args.get(1).filter(|c| Command::parse(c).is_some()) else {
+        eprintln!("--send needs a command: next, prev, step N, song N, sync");
+        return 2;
+    };
+    let sock = PathBuf::from(arg_after(args, "--sock").unwrap_or_else(|| control::CONTROL_SOCK.into()));
+    match control::send(&sock, cmd) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{}: {e}", sock.display());
+            1
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe() -> i32 {
+    match i_slint_backend_linuxkms::BackendBuilder::default().with_renderer_name("software".into()).build() {
+        Ok(_) => {
+            if cfg!(feature = "libinput") {
+                println!("linuxkms backend built: libudev.so.1, libinput.so.10 and libxkbcommon.so.0 loaded");
+            } else {
+                println!("linuxkms backend built (no libinput in this build: no input libraries needed)");
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("linuxkms backend failed: {e}");
+            1
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe() -> i32 {
+    eprintln!("--probe needs Linux (the linuxkms backend)");
+    2
+}
+
+thread_local! {
+    // The stage lives on the UI thread; other threads reach it through slint::invoke_from_event_loop.
+    static STAGE: RefCell<Option<Stage>> = const { RefCell::new(None) };
+}
+
+struct Paths {
+    position: PathBuf,
+}
+
+thread_local! {
+    // The link to the live engine, and the last hardware page request seen.
+    static LINK: RefCell<Option<ui::engine::Link>> = const { RefCell::new(None) };
+    static SCREEN_SEQ: RefCell<Option<u32>> = const { RefCell::new(None) };
+}
+
+/// Sends a command to the engine when it is connected; false when it is not (the screen then acts alone).
+fn to_engine(c: &rig::proto::Cmd) -> bool {
+    LINK.with(|l| l.borrow().as_ref().is_some_and(|l| l.send(c)))
+}
+
+fn line_to_engine(line: &str) -> bool {
+    LINK.with(|l| l.borrow().as_ref().is_some_and(|l| l.send_line(line)))
+}
+
+/// A view from the engine: its position and sounds are the truth.
+fn engine_view(app: &ui::App, mut v: rig::proto::View) {
+    // The library comes only when it changed: keep the last one.
+    if v.library.is_none() {
+        v.library = STAGE.with(|c| c.borrow().as_ref().and_then(|s| s.sound.as_ref()).and_then(|o| o.library.clone()));
+    }
+    // So do the sample screens and their waveform.
+    if v.samples.is_none() {
+        v.samples = STAGE.with(|c| c.borrow().as_ref().and_then(|s| s.sound.as_ref()).and_then(|o| o.samples.clone()));
+    }
+    if v.wave.is_none() {
+        v.wave = STAGE.with(|c| c.borrow().as_ref().and_then(|s| s.sound.as_ref()).and_then(|o| o.wave.clone()));
+    }
+    // So do the plugin and preset lists.
+    if std::mem::take(&mut v.lists_same) {
+        STAGE.with(|c| {
+            if let Some(o) = c.borrow().as_ref().and_then(|s| s.sound.as_ref()) {
+                (v.plugins, v.presets) = (o.plugins.clone(), o.presets.clone());
+            }
+        });
+    }
+    let first = SCREEN_SEQ.with(|s| s.borrow().is_none());
+    let asked = SCREEN_SEQ.with(|s| {
+        let mut s = s.borrow_mut();
+        let new = s.is_some_and(|old| old != v.screen_seq);
+        *s = Some(v.screen_seq);
+        new
+    });
+    if asked {
+        match v.screen.as_str() {
+            "sound" => ui::set_page(app, Page::Sound),
+            "perform" => ui::set_page(app, Page::Perform),
+            "setlist" => ui::set_page(app, Page::Setlist),
+            // MIXER: the Mixer sheet, again to close it.
+            "mixer" => {
+                let open = app.get_mixer_open();
+                app.invoke_close_all();
+                app.set_mixer_open(!open);
+            }
+            // The sample screens, again to close them.
+            "samples" => {
+                let open = app.get_samples_open();
+                app.invoke_close_all();
+                app.set_samples_open(!open);
+            }
+            "browser" => {
+                ui::set_page(app, Page::Sound);
+                app.set_picker_replace(false);
+                app.set_picker_open(true);
+            }
+            // MENU: the Global sheet, again to close it.
+            "global" => {
+                let open = app.get_pedals_open();
+                app.invoke_close_all();
+                app.set_pedals_open(!open);
+            }
+            // TRACK EDIT: how the selected sound is played.
+            "touch" => {
+                ui::set_page(app, Page::Sound);
+                app.set_touch_open(true);
+            }
+            _ => {}
+        }
+    }
+    if first {
+        // Tell a new engine which page is up, so its wheel and pads act accordingly.
+        let name = ["perform", "setlist", "sound", "mixer"].get(app.get_page() as usize).copied().unwrap_or("perform");
+        to_engine(&rig::proto::Cmd::Screen { name: name.into() });
+    }
+    with_stage(app, |s| {
+        let pos = Position { song: v.song, step: v.step };
+        let moved = s.pos != pos;
+        s.pos = s.set.clamp_position(pos);
+        s.sound = Some(v);
+        moved
+    });
+}
+
+thread_local! {
+    static PATHS: RefCell<Option<Paths>> = const { RefCell::new(None) };
+    // Get plugins: the catalog and what is installing. UI thread.
+    static STORE: RefCell<ui::store::Store> = RefCell::new(Default::default());
+    // Catalog screenshots decoded for the cards, and those asked for already.
+    static THUMBS: RefCell<std::collections::HashMap<String, slint::Image>> = RefCell::new(Default::default());
+    static THUMBS_ASKED: RefCell<std::collections::HashSet<String>> = RefCell::new(Default::default());
+}
+
+/// Where the engine installs plugins (its view says), else the unit's folder.
+fn plugins_dir() -> PathBuf {
+    STAGE.with(|c| c.borrow().as_ref().and_then(|s| s.sound.as_ref()).map(|v| v.plugins_dir.clone()))
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/storage/VST2 Plugins"))
+}
+
+fn show_store(app: &ui::App) {
+    THUMBS.with(|t| STORE.with(|st| ui::apply_store(app, &st.borrow(), &t.borrow())));
+    fetch_thumbs(app);
+}
+
+/// Where catalog screenshots are kept between runs: beside the plugins, out of their list.
+fn thumbs_dir() -> PathBuf {
+    plugins_dir().join(".openmpc-thumbs")
+}
+
+/// Fetches the screenshots of the cards on the page and of the open details, one worker at a time.
+/// Ours: at most `MAX_THUMBS` decoded are kept (the oldest go).
+fn fetch_thumbs(app: &ui::App) {
+    const MAX_THUMBS: usize = 36;
+    let wanted: Vec<rig::catalog::Entry> = STORE.with(|st| {
+        let st = st.borrow();
+        let mut v = st.page_entries();
+        if let Some(e) = st.open.as_deref().and_then(|id| st.entry(id)) {
+            v.push(e.clone());
+        }
+        v
+    });
+    let todo: Vec<rig::catalog::Entry> = THUMBS.with(|t| {
+        let t = t.borrow();
+        THUMBS_ASKED.with(|a| {
+            let mut a = a.borrow_mut();
+            wanted.into_iter().filter(|e| !e.screenshot.is_empty() && !t.contains_key(&e.id) && a.insert(e.id.clone())).collect()
+        })
+    });
+    if todo.is_empty() {
+        return;
+    }
+    let dir = thumbs_dir();
+    let weak = app.as_weak();
+    std::thread::spawn(move || {
+        for e in todo {
+            let got = rig::catalog::screenshot(&e, &dir).ok().and_then(|b| ui::thumbs::thumb(&b));
+            let weak = weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(t) = got else { return };
+                let img = slint::Image::from_rgba8(slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&t.rgba, t.w, t.h));
+                THUMBS.with(|m| {
+                    let mut m = m.borrow_mut();
+                    if m.len() >= MAX_THUMBS {
+                        // Keep the ones on screen: drop any other.
+                        let keep: Vec<String> = STORE.with(|st| st.borrow().page_entries().into_iter().map(|e| e.id).collect());
+                        if let Some(k) = m.keys().find(|k| !keep.contains(k)).cloned() {
+                            m.remove(&k);
+                            THUMBS_ASKED.with(|a| a.borrow_mut().remove(&k));
+                        }
+                    }
+                    m.insert(e.id.clone(), img);
+                });
+                if let Some(a) = weak.upgrade() {
+                    THUMBS.with(|t| STORE.with(|st| ui::apply_store(&a, &st.borrow(), &t.borrow())));
+                }
+            });
+        }
+    });
+}
+
+/// Fetches the catalog unless it is there or coming (the screen and the web page both ask).
+fn ensure_catalog(app: &ui::App) {
+    let fetch = STORE.with(|st| {
+        let mut st = st.borrow_mut();
+        let go = st.entries.is_empty() && !st.loading;
+        if go {
+            st.loading = true;
+            st.status.clear();
+        }
+        go
+    });
+    if !fetch {
+        return;
+    }
+    let weak = app.as_weak();
+    let dir = plugins_dir();
+    std::thread::spawn(move || {
+        let got = rig::catalog::fetch(rig::catalog::ARCH);
+        let _ = slint::invoke_from_event_loop(move || {
+            STORE.with(|st| {
+                let mut st = st.borrow_mut();
+                st.loading = false;
+                match got {
+                    Ok(e) => {
+                        st.entries = e;
+                        st.refresh_installed(&dir);
+                    }
+                    Err(e) => st.status = format!("No catalog: {e}"),
+                }
+            });
+            if let Some(a) = weak.upgrade() {
+                show_store(&a);
+            }
+        });
+    });
+}
+
+/// Opens Get plugins, fetching the catalog the first time (or after a failure).
+fn open_store(app: &ui::App) {
+    app.set_store_open(true);
+    let dir = plugins_dir();
+    STORE.with(|st| st.borrow_mut().refresh_installed(&dir));
+    ensure_catalog(app);
+    show_store(app);
+}
+
+/// Installs or updates one plugin on a worker thread; the engine lists it once it is there.
+fn store_get(app: &ui::App, id: &str) -> Result<(), String> {
+    let entry = STORE.with(|st| {
+        let mut st = st.borrow_mut();
+        if st.busy.is_some() {
+            return Err("another plugin is being worked on".to_string());
+        }
+        let e = st.entry(id).cloned().ok_or("no such plugin")?;
+        st.busy = Some((e.id.clone(), ui::store::Job::Install));
+        st.failed.remove(&e.id);
+        st.status = format!("Installing {}…", e.name);
+        Ok(e)
+    });
+    let e = entry?;
+    show_store(app);
+    let dir = plugins_dir();
+    let weak = app.as_weak();
+    std::thread::spawn(move || {
+        let got = rig::catalog::download_and_install(&e, &dir);
+        let _ = slint::invoke_from_event_loop(move || {
+            STORE.with(|st| {
+                let mut st = st.borrow_mut();
+                st.busy = None;
+                match &got {
+                    Ok(_) => st.status = format!("{} {} is installed: pick it to add a sound", e.name, e.version),
+                    Err(err) => {
+                        eprintln!("mpc-ui: install {}: {err}", e.id);
+                        st.status = format!("{}: {err}", e.name);
+                        st.failed.insert(e.id.clone(), err.clone());
+                    }
+                }
+                st.refresh_installed(&dir);
+            });
+            if got.is_ok() {
+                to_engine(&rig::proto::Cmd::Rescan);
+            }
+            if let Some(a) = weak.upgrade() {
+                show_store(&a);
+            }
+        });
+    });
+    Ok(())
+}
+
+/// Remove on the screen asks once ("sure?"), then removes; the web page asks in the browser.
+fn store_remove(app: &ui::App, id: &str, confirmed: bool) -> Result<(), String> {
+    let entry = STORE.with(|st| {
+        let mut st = st.borrow_mut();
+        if !confirmed && !st.confirm_remove {
+            st.confirm_remove = true;
+            return Ok(None);
+        }
+        st.confirm_remove = false;
+        if st.busy.is_some() {
+            return Err("another plugin is being worked on".to_string());
+        }
+        let e = st.entry(id).cloned().ok_or("no such plugin")?;
+        if !st.installed.contains_key(&e.id) {
+            return Err("it is not installed".to_string());
+        }
+        st.busy = Some((e.id.clone(), ui::store::Job::Remove));
+        st.status = format!("Removing {}…", e.name);
+        Ok(Some(e))
+    });
+    let e = match entry {
+        Ok(Some(e)) => e,
+        Ok(None) => {
+            show_store(app);
+            return Ok(());
+        }
+        Err(err) => {
+            show_store(app);
+            return Err(err);
+        }
+    };
+    show_store(app);
+    let dir = plugins_dir();
+    let weak = app.as_weak();
+    std::thread::spawn(move || {
+        let got = rig::catalog::remove(&e, &dir);
+        let _ = slint::invoke_from_event_loop(move || {
+            STORE.with(|st| {
+                let mut st = st.borrow_mut();
+                st.busy = None;
+                st.status = match &got {
+                    Ok(()) => format!("{} is removed", e.name),
+                    Err(err) => format!("{}: {err}", e.name),
+                };
+                st.refresh_installed(&dir);
+            });
+            to_engine(&rig::proto::Cmd::Rescan);
+            if let Some(a) = weak.upgrade() {
+                show_store(&a);
+            }
+        });
+    });
+    Ok(())
+}
+
+/// The web page's requests, answered on the UI thread (where the store lives).
+fn web_answer(weak: slint::Weak<ui::App>, req: ui::web::Request) -> ui::web::Response {
+    use ui::web::Response;
+    match (req.method.as_str(), req.path.split('?').next().unwrap_or("")) {
+        ("GET", "/") => Response::page(),
+        ("GET", "/api/store") | ("POST", "/api/install") | ("POST", "/api/remove") => {
+            if req.method == "POST" && !req.may_change() {
+                return Response::error(403, "changes come from the page itself");
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(a) = weak.upgrade() else { return };
+                let result = match req.path.as_str() {
+                    "/api/install" => req.id().ok_or("no id".to_string()).and_then(|id| store_get(&a, &id)),
+                    "/api/remove" => req.id().ok_or("no id".to_string()).and_then(|id| store_remove(&a, &id, true)),
+                    _ => {
+                        let dir = plugins_dir();
+                        STORE.with(|st| {
+                            let mut st = st.borrow_mut();
+                            if !st.loading && st.busy.is_none() {
+                                st.refresh_installed(&dir);
+                            }
+                        });
+                        ensure_catalog(&a);
+                        if a.get_store_open() {
+                            show_store(&a);
+                        }
+                        Ok(())
+                    }
+                };
+                let json = STORE.with(|st| ui::web::store_json(&st.borrow()));
+                let _ = tx.send(result.map(|_| json));
+            });
+            match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(Ok(json)) => Response::json(&json),
+                Ok(Err(e)) => Response::error(409, &e),
+                Err(_) => Response::error(503, "the MPC is busy"),
+            }
+        }
+        _ => Response::error(404, "not here"),
+    }
+}
+
+/// Runs `f` on the stage, then shows the result and keeps the position. UI thread only.
+fn with_stage(app: &ui::App, f: impl FnOnce(&mut Stage) -> bool) {
+    STAGE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(stage) = guard.as_mut() else { return };
+        let moved = f(stage);
+        ui::apply(app, stage);
+        if moved {
+            PATHS.with(|p| {
+                if let Some(p) = p.borrow().as_ref() {
+                    if let Err(e) = control::write_position(&p.position, stage.pos) {
+                        eprintln!("mpc-ui: position not kept: {e}");
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// Fetches the set on a worker thread; the result comes back to the UI thread.
+fn start_sync(app: &ui::App, cache_path: String) {
+    start_sync_wanted(app, cache_path, None);
+}
+
+/// A sync for `wanted` (a library pick); without it, the pick kept beside the cache, else the config's.
+fn start_sync_wanted(app: &ui::App, cache_path: String, wanted: Option<String>) {
+    let already = STAGE.with(|c| c.borrow().as_ref().is_some_and(|s| s.syncing));
+    if already {
+        return;
+    }
+    with_stage(app, |s| {
+        s.syncing = true;
+        false
+    });
+    let weak = app.as_weak();
+    std::thread::spawn(move || {
+        let wanted = wanted.or_else(|| ui::library::read_choice(&ui::library::choice_path(Path::new(&cache_path))));
+        let outcome = fetch(&cache_path, wanted.as_deref());
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(app) = weak.upgrade() else { return };
+            with_stage(&app, |s| {
+                s.syncing = false;
+                s.sync_error = outcome.1.clone();
+                if let Some(e) = &outcome.1 {
+                    eprintln!("mpc-ui: sync: {e}");
+                }
+                match outcome.0 {
+                    Some(set) => {
+                        s.replace_set(set, Source::Fresh);
+                        to_engine(&rig::proto::Cmd::ReloadSet);
+                        true
+                    }
+                    None => false,
+                }
+            });
+        });
+    });
+}
+
+thread_local! {
+    // The library sheet's shelves. UI thread.
+    static LIBRARY: RefCell<ui::library::Shelves> = RefCell::new(Default::default());
+}
+
+fn show_library(app: &ui::App, cache_path: &str) {
+    let current = STAGE.with(|c| c.borrow().as_ref().map(|s| s.set.setlist_id.clone())).unwrap_or_default();
+    let auto = ui::library::read_choice(&ui::library::choice_path(Path::new(cache_path))).is_none();
+    LIBRARY.with(|l| ui::library::apply(app, &l.borrow(), &current, auto));
+}
+
+/// Lists a shelf on a worker thread when it isn't listed yet.
+fn library_shelf(app: &ui::App, cache_path: &str, shelf: setlist::Shelf) {
+    let ask = LIBRARY.with(|l| {
+        let mut l = l.borrow_mut();
+        let ask = l.show(shelf);
+        if ask {
+            l.loading[shelf.index()] = true;
+        }
+        ask
+    });
+    show_library(app, cache_path);
+    if !ask {
+        return;
+    }
+    let weak = app.as_weak();
+    let cp = cache_path.to_string();
+    std::thread::spawn(move || {
+        let got = library_source().and_then(|lib| lib.list(shelf, &setlist::today_local()).map_err(|e| e.to_string()));
+        if let Err(e) = &got {
+            eprintln!("mpc-ui: library: {e}");
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(app) = weak.upgrade() else { return };
+            LIBRARY.with(|l| l.borrow_mut().listed(shelf, got));
+            show_library(&app, &cp);
+        });
+    });
+}
+
+/// The library sheet (ui/library.slint): look, pick, and AUTO.
+fn library_hooks(app: &ui::App, cache_path: &str) {
+    app.set_library_on(library_available());
+    app.set_set_source(source().map(|s| s.name().to_uppercase()).unwrap_or_else(|_| "FILE".into()).into());
+    let weak = app.as_weak();
+    let cp = cache_path.to_string();
+    app.on_library_show(move || {
+        let Some(a) = weak.upgrade() else { return };
+        let current = STAGE.with(|c| c.borrow().as_ref().map(|s| s.set.setlist_id.clone())).unwrap_or_default();
+        LIBRARY.with(|l| l.borrow_mut().clear());
+        a.set_library_open(true);
+        library_shelf(&a, &cp, ui::library::shelf_of(&current));
+    });
+    let weak = app.as_weak();
+    let cp = cache_path.to_string();
+    app.on_library_pick_shelf(move |i| {
+        let (Some(a), Some(shelf)) = (weak.upgrade(), setlist::Shelf::from_index(i.max(0) as usize)) else { return };
+        library_shelf(&a, &cp, shelf);
+    });
+    let weak = app.as_weak();
+    let cp = cache_path.to_string();
+    app.on_library_pick_letter(move |l| {
+        let Some(a) = weak.upgrade() else { return };
+        if let Some(c) = l.chars().next() {
+            LIBRARY.with(|s| s.borrow_mut().pick_letter(c));
+        }
+        show_library(&a, &cp);
+    });
+    let weak = app.as_weak();
+    let cp = cache_path.to_string();
+    app.on_library_choose(move |i| {
+        let Some(a) = weak.upgrade() else { return };
+        let Some(id) = LIBRARY.with(|l| l.borrow().item(i.max(0) as usize).map(|it| it.id.clone())) else { return };
+        if let Err(e) = ui::library::write_choice(&ui::library::choice_path(Path::new(&cp)), &id) {
+            eprintln!("mpc-ui: library: cannot keep the pick: {e}");
+        }
+        a.set_library_open(false);
+        start_sync_wanted(&a, cp.clone(), Some(id));
+    });
+    let weak = app.as_weak();
+    let cp = cache_path.to_string();
+    app.on_library_auto_pick(move || {
+        let Some(a) = weak.upgrade() else { return };
+        if let Err(e) = ui::library::clear_choice(&ui::library::choice_path(Path::new(&cp))) {
+            eprintln!("mpc-ui: library: cannot clear the pick: {e}");
+        }
+        a.set_library_open(false);
+        start_sync_wanted(&a, cp.clone(), Some(setlist::WANT_UPCOMING.to_string()));
+    });
+}
+
+use slint::ComponentHandle;
+
+/// A touch as Slint pointer events: press, move, release, then exit so no hover state stays behind.
+#[allow(dead_code)]
+fn dispatch_touch(app: &ui::App, t: ui::touch::Touch) {
+    use slint::platform::{PointerEventButton, WindowEvent};
+    use slint::LogicalPosition;
+    use ui::touch::Touch;
+    let w = app.window();
+    match t {
+        Touch::Down(x, y) => {
+            let position = LogicalPosition::new(x, y);
+            w.dispatch_event(WindowEvent::PointerMoved { position });
+            w.dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
+        }
+        Touch::Move(x, y) => {
+            w.dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new(x, y) });
+        }
+        Touch::Up(x, y) => {
+            w.dispatch_event(WindowEvent::PointerReleased { position: LogicalPosition::new(x, y), button: PointerEventButton::Left });
+            w.dispatch_event(WindowEvent::PointerExited);
+        }
+    }
+}
+
+fn run(args: &[String]) -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        // Before any thread starts. Respect values the caller set.
+        if std::env::var_os("SLINT_BACKEND").is_none() {
+            std::env::set_var("SLINT_BACKEND", "linuxkms-software");
+        }
+        if std::env::var_os("SLINT_KMS_ROTATION").is_none() {
+            std::env::set_var("SLINT_KMS_ROTATION", KMS_ROTATION);
+        }
+    }
+    let cache_path = arg_after(args, "--set").unwrap_or_else(|| DEVICE_CACHE.into());
+    let sock = PathBuf::from(arg_after(args, "--sock").unwrap_or_else(|| control::CONTROL_SOCK.into()));
+    let position = PathBuf::from(arg_after(args, "--position").unwrap_or_else(|| control::POSITION_FILE.into()));
+    let seconds: Option<u64> = arg_after(args, "--seconds").and_then(|s| s.parse().ok());
+
+    let pos = control::read_position(&position).unwrap_or_default();
+    let stage = load_stage(&cache_path, pos);
+    let app = match ui::App::new() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("could not start the UI: {e}");
+            return 1;
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    {
+        use slint::ComponentHandle;
+        app.global::<ui::Pointer>().set_shown(true);
+    }
+    ui::apply(&app, &stage);
+    STAGE.with(|c| *c.borrow_mut() = Some(stage));
+    PATHS.with(|p| *p.borrow_mut() = Some(Paths { position }));
+
+    let weak = app.as_weak();
+    app.on_next(move || {
+        if to_engine(&rig::proto::Cmd::Next) {
+            return;
+        }
+        if let Some(a) = weak.upgrade() {
+            with_stage(&a, |s| s.next());
+        }
+    });
+    let weak = app.as_weak();
+    app.on_prev(move || {
+        if to_engine(&rig::proto::Cmd::Prev) {
+            return;
+        }
+        if let Some(a) = weak.upgrade() {
+            with_stage(&a, |s| s.prev());
+        }
+    });
+    let weak = app.as_weak();
+    app.on_step(move |i| {
+        let song = STAGE.with(|c| c.borrow().as_ref().map(|s| s.pos.song)).unwrap_or(0);
+        if to_engine(&rig::proto::Cmd::Goto { song, step: i.max(0) as usize }) {
+            return;
+        }
+        if let Some(a) = weak.upgrade() {
+            with_stage(&a, |s| s.step(i.max(0) as usize));
+        }
+    });
+    let weak = app.as_weak();
+    app.on_pick(move |i| {
+        if let Some(a) = weak.upgrade() {
+            if i >= 0 {
+                if !to_engine(&rig::proto::Cmd::Goto { song: i as usize, step: 0 }) {
+                    with_stage(&a, |s| s.pick(i as usize));
+                }
+                ui::set_page(&a, Page::Perform);
+            }
+        }
+    });
+    let weak = app.as_weak();
+    let cp = cache_path.clone();
+    app.on_sync(move || {
+        if let Some(a) = weak.upgrade() {
+            start_sync(&a, cp.clone());
+        }
+    });
+    library_hooks(&app, &cache_path);
+
+    // Wi-Fi (src/wifi.rs): connman's calls block, so each runs on a thread of its own.
+    wifi_hooks(&app);
+    // Crash reports and feedback (src/reporting.rs): a low-priority thread sends what waits.
+    reporting_hooks(&app);
+    // Setups (src/setups.rs): the Live OS folder is the one that holds the cached set.
+    setups_hooks(&app, Path::new(&cache_path).parent().unwrap_or(Path::new("/storage/mpc-live-os")).to_path_buf());
+
+    // Commands from the Sound page go to the engine as they are.
+    app.on_send(|line| {
+        if !line_to_engine(&line) {
+            eprintln!("mpc-ui: engine not connected, dropped {line}");
+        }
+    });
+    let weak = app.as_weak();
+    app.on_choose_plugin(move |i, replace| {
+        let Some(a) = weak.upgrade() else { return };
+        let folder = STAGE.with(|c| c.borrow().as_ref().and_then(|s| s.sound.as_ref()).and_then(|v| v.plugins.get(i.max(0) as usize).cloned()));
+        if let Some(plugin) = folder {
+            let c = if replace { rig::proto::Cmd::SetPlugin { plugin } } else { rig::proto::Cmd::AddLayer { plugin } };
+            to_engine(&c);
+        }
+        a.set_confirm_remove(false);
+    });
+    app.on_load_preset(|tab, name| {
+        to_engine(&rig::proto::Cmd::LoadPreset { kind: ui::presets::kind_of(tab).into(), name: name.to_string() });
+    });
+    app.on_save_preset(|tab, name| {
+        to_engine(&rig::proto::Cmd::SavePreset { kind: ui::presets::kind_of(tab).into(), name: Some(name.trim().to_string()) });
+    });
+    app.on_update_preset(|tab| {
+        to_engine(&rig::proto::Cmd::UpdatePreset { kind: ui::presets::kind_of(tab).into() });
+    });
+    {
+        let weak = app.as_weak();
+        app.on_bank_refresh(move || {
+            let Some(app) = weak.upgrade() else { return };
+            let lib = STAGE.with(|c| c.borrow().as_ref().and_then(|s| s.sound.as_ref()).and_then(|v| v.library.clone())).unwrap_or_default();
+            ui::apply_presets(&app, &lib);
+        });
+    }
+    app.on_panel_set(|param, value| {
+        to_engine(&rig::proto::Cmd::PanelSet { param, value });
+    });
+    let weak = app.as_weak();
+    app.on_store_show(move || {
+        if let Some(a) = weak.upgrade() {
+            open_store(&a);
+        }
+    });
+    let weak = app.as_weak();
+    app.on_store_get(move |id| {
+        if let Some(a) = weak.upgrade() {
+            if let Err(e) = store_get(&a, &id) {
+                STORE.with(|st| st.borrow_mut().status = e);
+                show_store(&a);
+            }
+        }
+    });
+    let weak = app.as_weak();
+    app.on_store_remove(move |id| {
+        if let Some(a) = weak.upgrade() {
+            if let Err(e) = store_remove(&a, &id, false) {
+                STORE.with(|st| st.borrow_mut().status = e);
+                show_store(&a);
+            }
+        }
+    });
+    let weak = app.as_weak();
+    app.on_store_details(move |id| {
+        STORE.with(|st| st.borrow_mut().open_details(Some(id.to_string()).filter(|i| !i.is_empty())));
+        if let Some(a) = weak.upgrade() {
+            show_store(&a);
+        }
+    });
+    let weak = app.as_weak();
+    app.on_store_set_tab(move |t| {
+        let t = match t {
+            1 => ui::store::Tab::Installed,
+            2 => ui::store::Tab::Updates,
+            _ => ui::store::Tab::Discover,
+        };
+        STORE.with(|st| st.borrow_mut().set_tab(t));
+        if let Some(a) = weak.upgrade() {
+            show_store(&a);
+        }
+    });
+    // The store on a phone or laptop (ui::web): http://<the MPC>:8790/.
+    let weak = app.as_weak();
+    let web_port = arg_after(args, "--web-port").and_then(|p| p.parse().ok()).unwrap_or(ui::web::PORT);
+    // Files dropped on http://<the MPC>:8790/drop go to the sample inbox beside the set's cache
+    // (/storage/mpc-live-os/inbox on the unit, where lived's Samples screen looks).
+    let inbox = arg_after(args, "--inbox").map(PathBuf::from).or_else(|| Path::new(&cache_path).parent().map(|d| d.join("inbox")));
+    match ui::web::serve(web_port, inbox, move |req| web_answer(weak.clone(), req)) {
+        Ok(()) => println!("mpc-ui: plugin store page at http://<this MPC>:{web_port}/, sample drop at /drop"),
+        Err(e) => eprintln!("mpc-ui: no plugin store page on port {web_port}: {e}"),
+    }
+    let weak = app.as_weak();
+    app.on_store_turn(move |d| {
+        STORE.with(|st| st.borrow_mut().turn(d));
+        if let Some(a) = weak.upgrade() {
+            show_store(&a);
+        }
+    });
+    let weak = app.as_weak();
+    app.on_store_set_filter(move |f| {
+        let f = match f {
+            1 => ui::store::Filter::Instruments,
+            2 => ui::store::Filter::Effects,
+            _ => ui::store::Filter::All,
+        };
+        STORE.with(|st| st.borrow_mut().set_filter(f));
+        if let Some(a) = weak.upgrade() {
+            show_store(&a);
+        }
+    });
+    let weak = app.as_weak();
+    app.on_page_shown(move |p| {
+        let name = ["perform", "setlist", "sound", "mixer", "samples", "chop", "clean", "send"].get(p as usize).copied().unwrap_or("perform");
+        to_engine(&rig::proto::Cmd::Screen { name: name.into() });
+        // The engine lets go of a tapped value on another page; so does the screen.
+        if let Some(a) = weak.upgrade() {
+            a.set_wheel_focus("".into());
+        }
+    });
+    // A value tapped on the screen: the big wheel turns it from now on (2026-12-08).
+    let weak = app.as_weak();
+    app.on_focus_wheel(move |id, run, step| {
+        if let Some(a) = weak.upgrade() {
+            a.set_wheel_focus(id);
+        }
+        to_engine(&rig::proto::Cmd::Wheel { run: run.to_string(), step });
+    });
+
+    // The live engine: it owns the position and the sounds once it is there.
+    let weak_v = app.as_weak();
+    let weak_d = app.as_weak();
+    let engine_sock = PathBuf::from(arg_after(args, "--engine").unwrap_or_else(|| rig::proto::ENGINE_SOCK.into()));
+    let link = ui::engine::Link::spawn(
+        engine_sock,
+        move |v| {
+            let weak = weak_v.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(a) = weak.upgrade() {
+                    engine_view(&a, v);
+                }
+            });
+        },
+        move || {
+            // In the journal: the screen showing an empty Sound page for a moment was this (9 Dec).
+            eprintln!("mpc-ui: engine link lost (no view for {} s, or closed): reconnecting", ui::engine::VIEW_TIMEOUT.as_secs());
+            let weak = weak_d.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                SCREEN_SEQ.with(|s| *s.borrow_mut() = None);
+                if let Some(a) = weak.upgrade() {
+                    with_stage(&a, |s| {
+                        s.sound = None;
+                        false
+                    });
+                }
+            });
+        },
+    );
+    LINK.with(|l| *l.borrow_mut() = Some(link));
+
+    // The control socket: the engine (or a shell) moves the screen.
+    let control = match control::Control::bind(&sock) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            eprintln!("mpc-ui: no control socket at {} ({e}); touch only", sock.display());
+            None
+        }
+    };
+    if let Some(c) = control {
+        let weak = app.as_weak();
+        let cp = cache_path.clone();
+        std::thread::spawn(move || {
+            while let Ok(cmd) = c.recv() {
+                let weak = weak.clone();
+                let cp = cp.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(a) = weak.upgrade() else { return };
+                    match cmd {
+                        Command::Sync => start_sync(&a, cp),
+                        cmd => with_stage(&a, |s| handle(s, cmd)),
+                    }
+                });
+            }
+        });
+    }
+
+    // Touch: our own evdev reader unless Slint's libinput input is built in.
+    #[cfg(target_os = "linux")]
+    if !cfg!(feature = "libinput") {
+        let orient = match std::env::var("MPC_UI_TOUCH") {
+            Ok(v) => ui::touch::Orient::parse(&v).unwrap_or_else(|| {
+                eprintln!("mpc-ui: MPC_UI_TOUCH='{v}' not understood (swap, flipx, flipy); using the default");
+                Default::default()
+            }),
+            Err(_) => Default::default(),
+        };
+        let device = arg_after(args, "--touch").map(PathBuf::from);
+        let weak = app.as_weak();
+        let weak2 = app.as_weak();
+        if let Err(e) = ui::touch::spawn(
+            device,
+            orient,
+            move |t| {
+                let weak = weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(a) = weak.upgrade() else { return };
+                    dispatch_touch(&a, t);
+                });
+            },
+            // Every finger: on an organ's drawbars, each pulls its own bar.
+            move |_slot, x, y| {
+                let weak = weak2.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    // Drawbars are on the organ's first tab only.
+                    if weak.upgrade().is_none_or(|app| app.get_s4_tab() != 0) {
+                        return;
+                    }
+                    if let Some((param, value)) = ui::s4_drawbar_pull(x, y) {
+                        to_engine(&rig::proto::Cmd::PanelSet { param, value });
+                    }
+                });
+            },
+        ) {
+            eprintln!("mpc-ui: no touch ({e})");
+        }
+    }
+
+    let _quit = seconds.map(|n| {
+        let t = slint::Timer::default();
+        t.start(slint::TimerMode::SingleShot, std::time::Duration::from_secs(n), || {
+            let _ = slint::quit_event_loop();
+        });
+        t
+    });
+    let start = Instant::now();
+    if let Err(e) = app.run() {
+        eprintln!("UI failed: {e}");
+        return 1;
+    }
+    println!("ran {:.1} s", start.elapsed().as_secs_f32());
+    0
+}
+
+/// Crash reports and feedback: the consent answer, Send, and the sending thread's news.
+fn reporting_hooks(app: &ui::App) {
+    use ui::reporting;
+    let root = common::reports::root();
+    fn show(a: &ui::App, st: &reporting::Status) {
+        a.set_reports_state(st.state.into());
+        a.set_reports_waiting(st.waiting as i32);
+    }
+    show(app, &reporting::status(&root));
+    let weak = app.as_weak();
+    let nudge = reporting::start(root.clone(), move |st, note| {
+        let weak = weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(a) = weak.upgrade() {
+                show(&a, &st);
+                if let Some(n) = note {
+                    a.set_reports_note(n.into());
+                }
+            }
+        });
+    });
+    let (weak, r, n) = (app.as_weak(), root.clone(), nudge.clone());
+    app.on_reports_set(move |on| {
+        if let Err(e) = common::reports::set_crashes(&r, on) {
+            eprintln!("mpc-ui: crash report answer not kept: {e}");
+        }
+        if let Some(a) = weak.upgrade() {
+            show(&a, &reporting::status(&r));
+        }
+        let _ = n.send(());
+    });
+    let (weak, r) = (app.as_weak(), root.clone());
+    app.on_reports_new_unit(move || {
+        let ok = common::reports::new_unit(&r).is_ok();
+        if let Some(a) = weak.upgrade() {
+            a.set_reports_note(if ok { "New unit id: reports from now on start a new group." } else { "Could not make a new unit id." }.into());
+        }
+    });
+    let (weak, r, n) = (app.as_weak(), root, nudge);
+    app.on_fb_send(move || {
+        let Some(a) = weak.upgrade() else { return };
+        match reporting::send_feedback(&r, a.get_fb_text().as_str()) {
+            Ok(()) => {
+                a.set_fb_text("".into());
+                a.set_reports_note("Thanks! Sent when the unit is on Wi-Fi.".into());
+                let _ = n.send(());
+            }
+            Err(e) => a.set_reports_note(e.into()),
+        }
+        show(&a, &reporting::status(&r));
+    });
+    let weak = app.as_weak();
+    app.on_fb_erase(move || {
+        if let Some(a) = weak.upgrade() {
+            let mut t = a.get_fb_text().to_string();
+            t.pop();
+            a.set_fb_text(t.into());
+        }
+    });
+}
+
+/// Wi-Fi: the list on open and on Scan (a scan takes a few seconds), joining and forgetting,
+/// the password's backspace, and the joined network's name every 30 s for Settings.
+fn wifi_hooks(app: &ui::App) {
+    fn list(weak: slint::Weak<ui::App>, status: String) {
+        let nets = ui::wifi::networks();
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(a) = weak.upgrade() else { return };
+            match nets {
+                Ok(n) => {
+                    ui::apply_wifi(&a, &n);
+                    let joining = if ui::wifi::JOIN_ALLOWED { "" } else { "  ·  Joining from here is off" };
+                    a.set_wifi_status(format!("{status}{joining}").trim_start_matches("  ·  ").into());
+                }
+                Err(e) => a.set_wifi_status(e.into()),
+            }
+        });
+    }
+    let weak = app.as_weak();
+    app.on_wifi_refresh(move || {
+        let weak = weak.clone();
+        if let Some(a) = weak.upgrade() {
+            a.set_wifi_status("Looking for networks…".into());
+        }
+        std::thread::spawn(move || {
+            let _ = ui::wifi::scan();
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            list(weak, String::new());
+        });
+    });
+    let weak = app.as_weak();
+    app.on_wifi_join(move |path, pass| {
+        let weak = weak.clone();
+        if let Some(a) = weak.upgrade() {
+            a.set_wifi_status("Joining…".into());
+        }
+        let (path, pass) = (path.to_string(), pass.to_string());
+        std::thread::spawn(move || {
+            let r = ui::wifi::connect(&path, (!pass.is_empty()).then_some(pass));
+            list(weak, match r {
+                Ok(()) => "Connected".into(),
+                Err(e) => e,
+            });
+        });
+    });
+    let weak = app.as_weak();
+    app.on_wifi_forget(move |path| {
+        let weak = weak.clone();
+        let path = path.to_string();
+        std::thread::spawn(move || {
+            let r = ui::wifi::forget(&path);
+            list(weak, match r {
+                Ok(()) => "Forgotten".into(),
+                Err(e) => e,
+            });
+        });
+    });
+    let weak = app.as_weak();
+    app.on_save_erase(move || {
+        if let Some(a) = weak.upgrade() {
+            let mut n = a.get_save_name().to_string();
+            n.pop();
+            a.set_save_name(n.into());
+        }
+    });
+    let weak = app.as_weak();
+    app.on_wifi_erase(move || {
+        if let Some(a) = weak.upgrade() {
+            let mut p = a.get_wifi_pass().to_string();
+            p.pop();
+            a.set_wifi_pass(p.into());
+        }
+    });
+    let weak = app.as_weak();
+    std::thread::spawn(move || loop {
+        if let Ok(n) = ui::wifi::networks() {
+            let weak = weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(a) = weak.upgrade() {
+                    ui::apply_wifi(&a, &n);
+                }
+            });
+        }
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    });
+}
+
+thread_local! {
+    /// The Setups sheet's rows as last listed, for Restore's index.
+    static SETUP_ROWS: RefCell<Vec<ui::setups::Row>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Setups: the list on open and on Look again, Save to card on a thread with its progress, and
+/// Restore asked for, then lived restarted to carry it out (`live::setups`).
+fn setups_hooks(app: &ui::App, root: PathBuf) {
+    fn relist(weak: slint::Weak<ui::App>, root: PathBuf, plugins: PathBuf, status: Option<String>) {
+        std::thread::spawn(move || {
+            let drives = common::drives::drives();
+            let rows = ui::setups::rows(&root, &plugins, &drives);
+            let target = ui::setups::target(&drives).map(|t| t.1);
+            let pending = setup::pending(&root);
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(a) = weak.upgrade() else { return };
+                ui::apply_setups(&a, &rows, target.as_deref());
+                SETUP_ROWS.with(|r| *r.borrow_mut() = rows);
+                if a.get_setups_name().is_empty() {
+                    let n = a.get_set_name().to_string();
+                    a.set_setups_name(if n.trim().is_empty() { "My setup".into() } else { n.trim().into() });
+                }
+                if let Some(st) = status {
+                    a.set_setups_status(st.into());
+                } else if pending {
+                    a.set_setups_status("A restore is waiting for Live OS to restart".into());
+                } else if !a.get_setups_busy() {
+                    a.set_setups_status("".into());
+                }
+            });
+        });
+    }
+    let (weak, r) = (app.as_weak(), root.clone());
+    app.on_setups_refresh(move || relist(weak.clone(), r.clone(), plugins_dir(), None));
+    let weak = app.as_weak();
+    app.on_setups_erase(move || {
+        if let Some(a) = weak.upgrade() {
+            let mut n = a.get_setups_name().to_string();
+            n.pop();
+            a.set_setups_name(n.into());
+        }
+    });
+    let (weak, r) = (app.as_weak(), root.clone());
+    app.on_setups_save(move || {
+        let Some(a) = weak.upgrade() else { return };
+        if a.get_setups_busy() {
+            return;
+        }
+        let Some((dir, _)) = ui::setups::target(&common::drives::drives()) else {
+            a.set_setups_status("Put in an SD card or a USB stick".into());
+            return;
+        };
+        let (name, with_samples) = (a.get_setups_name().to_string(), a.get_setups_samples());
+        a.set_setups_busy(true);
+        a.set_setups_status(format!("Saving {name}…").into());
+        let (weak, root, plugins) = (weak.clone(), r.clone(), plugins_dir());
+        std::thread::spawn(move || {
+            let opts = setup::ExportOptions { with_samples, made_by: format!("Live OS {}", option_env!("LIVEOS_COMMIT").unwrap_or(env!("CARGO_PKG_VERSION"))) };
+            let mut shown = std::time::Instant::now();
+            let w = weak.clone();
+            let r = setup::export(&root, &dir, &name, &opts, &mut |done, total, _| {
+                if shown.elapsed() >= std::time::Duration::from_millis(250) {
+                    shown = std::time::Instant::now();
+                    let line = format!("Saving… {} of {}", setup::size_text(done), setup::size_text(total));
+                    let w = w.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(a) = w.upgrade() {
+                            a.set_setups_status(line.into());
+                        }
+                    });
+                }
+            });
+            let status = match r {
+                Ok(f) => format!("Saved: {} on the card", f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
+                Err(e) => e,
+            };
+            let w = weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(a) = w.upgrade() {
+                    a.set_setups_busy(false);
+                }
+            });
+            relist(weak, root, plugins, Some(status));
+        });
+    });
+    let weak = app.as_weak();
+    app.on_setups_restore(move |i| {
+        let Some(a) = weak.upgrade() else { return };
+        let Some(row) = SETUP_ROWS.with(|r| r.borrow().get(i as usize).cloned()) else { return };
+        match setup::request(&root, &row.folder) {
+            Ok(_) => {
+                a.set_setups_busy(true);
+                let restarting = line_to_engine(r#"{"cmd":"restart"}"#);
+                a.set_setups_status(if restarting { format!("Restoring {}: Live OS restarts…", row.name) } else { format!("{} is restored when Live OS starts", row.name) }.into());
+                // The sheet waits until lived has carried it out (or dropped it), then lists again.
+                let (weak, root, plugins) = (weak.clone(), root.clone(), plugins_dir());
+                std::thread::spawn(move || {
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(if restarting { 600 } else { 2 });
+                    while setup::pending(&root) && std::time::Instant::now() < until {
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                    }
+                    let status = if setup::pending(&root) {
+                        format!("{} is restored when Live OS starts", row.name)
+                    } else if setup::backups(&root).first().is_some_and(|b| b.manifest.name == format!("Before {}", row.name)) {
+                        format!("{} restored. The setup before it is kept below", row.name)
+                    } else {
+                        format!("{} was not restored: see the message on Perform", row.name)
+                    };
+                    let w = weak.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(a) = w.upgrade() {
+                            a.set_setups_busy(false);
+                        }
+                    });
+                    relist(weak, root, plugins, Some(status));
+                });
+            }
+            Err(e) => a.set_setups_status(e.into()),
+        }
+    });
+}

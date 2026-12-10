@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Drop samples · MPC</title>
+<style>
+:root{--bg:#121315;--card:#1d1e22;--line:#2c2e33;--text:#ecebe6;--text2:#9a9a94;--accent:#ff6a1a;--green:#3fbf7f;--red:#e5484d}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.4 -apple-system,system-ui,sans-serif;min-height:100vh}
+header{padding:16px;border-bottom:1px solid var(--line)}
+h1{font-size:18px;margin:0}
+p.hint{color:var(--text2);font-size:13px;margin:4px 0 0}
+#zone{margin:16px;border:2px dashed var(--line);border-radius:14px;min-height:220px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:24px;cursor:pointer}
+#zone.over{border-color:var(--accent);background:#2a160b}
+#zone svg{width:48px;height:48px;stroke:var(--accent);fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+#zone b{font-size:17px}
+#zone span{color:var(--text2);font-size:13px}
+input[type=file]{display:none}
+ul{list-style:none;margin:0 16px;padding:0;display:flex;flex-direction:column;gap:8px}
+li{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px;display:flex;gap:10px;align-items:center}
+li .n{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+li .s{font:13px ui-monospace,monospace;color:var(--text2)}
+li.ok{border-color:var(--green)} li.ok .s{color:var(--green)}
+li.bad{border-color:var(--red)} li.bad .s{color:var(--red)}
+.bar{height:4px;background:var(--line);border-radius:2px;overflow:hidden;width:90px}
+.bar i{display:block;height:100%;background:var(--accent);width:0}
+h2{font-size:12px;letter-spacing:.08em;color:var(--text2);margin:24px 16px 8px;text-transform:uppercase}
+</style>
+</head>
+<body>
+<header>
+  <h1>Drop samples on the MPC</h1>
+  <p class="hint">WAV, AIFF, FLAC, MP3 or M4A. They wait under WEB on the MPC's Samples screen until you import them.</p>
+</header>
+<label id="zone">
+  <svg viewBox="0 0 24 24"><path d="M12 3 V15 M7 10 L12 15 L17 10 M4 15 V20.5 H20 V15"/></svg>
+  <b>Drop files here</b>
+  <span>or tap to choose</span>
+  <input id="pick" type="file" multiple accept=".wav,.wave,.aif,.aiff,.flac,.mp3,.m4a,.aac,.mp4,audio/*">
+</label>
+<ul id="list"></ul>
+<h2>Waiting on the MPC</h2>
+<ul id="waiting"></ul>
+<script>
+const KINDS = ["wav","wave","aif","aiff","flac","mp3","m4a","aac","mp4"];
+const zone = document.getElementById("zone"), list = document.getElementById("list");
+const queue = [];
+let busy = false;
+
+function row(name) {
+  const li = document.createElement("li");
+  li.innerHTML = '<span class="n"></span><span class="bar"><i></i></span><span class="s">waiting</span>';
+  li.querySelector(".n").textContent = name;
+  list.prepend(li);
+  return li;
+}
+
+function add(files) {
+  for (const f of files) {
+    const ext = (f.name.split(".").pop() || "").toLowerCase();
+    const li = row(f.name);
+    if (!KINDS.includes(ext)) { li.className = "bad"; li.querySelector(".s").textContent = "not audio"; continue; }
+    queue.push({ f, li });
+  }
+  next();
+}
+
+function next() {
+  if (busy || !queue.length) return;
+  busy = true;
+  const { f, li } = queue.shift();
+  const x = new XMLHttpRequest();
+  x.open("PUT", "/drop/" + encodeURIComponent(f.name));
+  x.setRequestHeader("x-live", "1");
+  x.upload.onprogress = e => { if (e.lengthComputable) li.querySelector(".bar i").style.width = (100 * e.loaded / e.total) + "%"; };
+  x.onload = () => {
+    let r = {}; try { r = JSON.parse(x.responseText); } catch (e) {}
+    li.className = x.status === 200 ? "ok" : "bad";
+    li.querySelector(".s").textContent = x.status === 200 ? "on the MPC" : (r.error || "failed");
+    done();
+  };
+  x.onerror = () => { li.className = "bad"; li.querySelector(".s").textContent = "no connection"; done(); };
+  li.querySelector(".s").textContent = "sending";
+  x.send(f);
+}
+
+function done() { busy = false; refresh(); next(); }
+
+async function refresh() {
+  try {
+    const r = await (await fetch("/api/inbox", { cache: "no-store" })).json();
+    const ul = document.getElementById("waiting");
+    ul.innerHTML = "";
+    for (const n of r.waiting) { const li = document.createElement("li"); li.textContent = n; ul.append(li); }
+    if (!r.waiting.length) { const li = document.createElement("li"); li.className = "s"; li.textContent = "Nothing yet"; ul.append(li); }
+  } catch (e) {}
+}
+
+document.getElementById("pick").onchange = e => { add(e.target.files); e.target.value = ""; };
+["dragenter","dragover"].forEach(t => zone.addEventListener(t, e => { e.preventDefault(); zone.classList.add("over"); }));
+["dragleave","drop"].forEach(t => zone.addEventListener(t, e => { e.preventDefault(); zone.classList.remove("over"); }));
+zone.addEventListener("drop", e => add(e.dataTransfer.files));
+document.addEventListener("dragover", e => e.preventDefault());
+document.addEventListener("drop", e => e.preventDefault());
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>

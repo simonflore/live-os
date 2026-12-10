@@ -1,0 +1,311 @@
+{
+ "api": 1,
+ "prefixes": [
+  "Organ {layer} ",
+  "Rotary ",
+  "Key Click",
+  "Tone Wheels"
+ ],
+ "first": {
+  "name": "DRAWBARS",
+  "items": [
+   {
+    "type": "drawbars",
+    "bars": [
+     [
+      "16'",
+      "16'",
+      0
+     ],
+     [
+      "5 1/3'",
+      "5 1/3",
+      0
+     ],
+     [
+      "8'",
+      "8'",
+      1
+     ],
+     [
+      "4'",
+      "4'",
+      1
+     ],
+     [
+      "2 2/3'",
+      "2 2/3",
+      2
+     ],
+     [
+      "2'",
+      "2'",
+      1
+     ],
+     [
+      "1 3/5'",
+      "1 3/5",
+      2
+     ],
+     [
+      "1 1/3'",
+      "1 1/3",
+      2
+     ],
+     [
+      "1'",
+      "1'",
+      1
+     ]
+    ]
+   },
+   {
+    "type": "choice",
+    "field": "Model",
+    "title": "MODEL",
+    "cols": 3
+   }
+  ],
+  "knobs": [
+   [
+    "16'",
+    "5 1/3'",
+    "8'",
+    "4'"
+   ],
+   [
+    "2 2/3'",
+    "2'",
+    "1 3/5'",
+    "1 1/3'"
+   ],
+   [
+    "1'",
+    "Volume",
+    "Rotary Drive",
+    "Key Click"
+   ]
+  ],
+  "at": [
+   0,
+   1
+  ],
+  "graphic": {
+   "type": "drawbars",
+   "model": "Model"
+  }
+ },
+ "tabs": [
+  {
+   "name": "KEYS",
+   "at": [
+    0,
+    0
+   ],
+   "graphic": {
+    "type": "keys",
+    "click": "Key Click",
+    "sustain": "Sustain",
+    "octave": "Octave"
+   },
+   "items": [
+    {
+     "type": "choice",
+     "field": "Octave",
+     "title": "OCTAVE",
+     "cols": 5
+    },
+    {
+     "type": "switches",
+     "title": "KEYS",
+     "fields": [
+      [
+       "Sustain",
+       "Sustain"
+      ]
+     ]
+    },
+    {
+     "type": "choice",
+     "field": "Tone Wheels",
+     "title": "LEAKAGE",
+     "cols": 3
+    },
+    {
+     "type": "knob",
+     "field": "Key Click",
+     "title": "KEY CLICK"
+    }
+   ],
+   "knobs": [
+    [
+     "Key Click",
+     "Octave",
+     "Sustain",
+     "Volume"
+    ]
+   ]
+  },
+  {
+   "name": "PERCUSSION",
+   "at": [
+    1,
+    1
+   ],
+   "graphic": {
+    "type": "perc",
+    "on": "Perc On",
+    "third": "Perc 3rd",
+    "fast": "Perc Fast",
+    "soft": "Perc Soft"
+   },
+   "items": [
+    {
+     "type": "switches",
+     "title": "PERCUSSION",
+     "fields": [
+      [
+       "Perc On",
+       "On"
+      ],
+      [
+       "Perc 3rd",
+       "3rd"
+      ],
+      [
+       "Perc Fast",
+       "Fast"
+      ],
+      [
+       "Perc Soft",
+       "Soft"
+      ]
+     ],
+     "cols": 4
+    }
+   ],
+   "knobs": [
+    [
+     "Perc On",
+     "Perc 3rd",
+     "Perc Fast",
+     "Perc Soft"
+    ]
+   ]
+  },
+  {
+   "name": "VIBRATO",
+   "at": [
+    0,
+    2
+   ],
+   "graphic": {
+    "type": "vibrato",
+    "on": "Vib On",
+    "kind": "Vib Type"
+   },
+   "items": [
+    {
+     "type": "off_or_choice",
+     "title": "VIBRATO / CHORUS",
+     "on": "Vib On",
+     "choice": "Vib Type",
+     "cols": 4
+    }
+   ],
+   "knobs": [
+    [
+     "Vib Type",
+     "Vib On",
+     "Rotary Speed",
+     "Volume"
+    ]
+   ]
+  },
+  {
+   "name": "ROTARY",
+   "at": [
+    0,
+    3
+   ],
+   "graphic": {
+    "type": "rotary",
+    "speed": "Rotary Speed",
+    "drive": "Rotary Drive",
+    "mic": "Rotary Mic",
+    "stop": "Rotary Stop"
+   },
+   "items": [
+    {
+     "type": "choice",
+     "field": "Rotary Speed",
+     "title": "SPEED",
+     "cols": 3
+    },
+    {
+     "type": "knob",
+     "field": "Rotary Mic",
+     "title": "MIC"
+    },
+    {
+     "type": "choice",
+     "field": "Rotary Stop",
+     "title": "STOPS AT",
+     "cols": 4
+    },
+    {
+     "type": "knob",
+     "field": "Rotary Drive",
+     "title": "DRIVE"
+    }
+   ],
+   "knobs": [
+    [
+     "Rotary Speed",
+     "Rotary Drive",
+     "Rotary Mic",
+     "Rotary Stop"
+    ]
+   ]
+  },
+  {
+   "name": "OUT",
+   "at": [
+    0,
+    4
+   ],
+   "graphic": {
+    "type": "out",
+    "level": "Volume",
+    "zone": "KB Zone"
+   },
+   "items": [
+    {
+     "type": "choice",
+     "field": "KB Zone",
+     "title": "KB ZONE",
+     "cols": 6
+    },
+    {
+     "type": "knob",
+     "field": "Volume",
+     "title": "LEVEL"
+    }
+   ],
+   "knobs": [
+    [
+     "Volume",
+     "KB Zone",
+     "Octave",
+     "Sustain"
+    ]
+   ]
+  }
+ ],
+ "knobs": [
+  "Volume",
+  "Rotary Drive",
+  "Vib Type",
+  "Model"
+ ]
+}

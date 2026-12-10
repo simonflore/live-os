@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Gigmeister
+// Setups (docs/setups.md): the whole setup (settings, sounds, presets, set, samples) saved to the SD
+// card as one folder, and any saved setup put back: after a failure, or to swap to another band.
+// Values are worked out in Rust (src/setups.rs); this file only places them.
+//
+// Ours (2026-12-10): saving is one big key; restoring always asks first, on a card that says what is
+// replaced and that the current setup is kept. Lists come in pages with arrows (Slint flicks have no
+// damping).
+
+import { Pointer, Palette, Label, Mono, Pressable, Type, Shape } from "theme.slint";
+import { Icon } from "icons.slint";
+import { Button, Keyboard } from "widgets.slint";
+
+export struct SetupRow {
+    name: string,
+    // "10 Dec 2026 15:31 · 12 songs · 40 presets · 3 samples · 210 MB"
+    detail: string,
+    // "sd", "usb" or "keep" (a backup a restore made, on the MPC)
+    place: string,
+    // What to warn about before restoring ("" nothing): plugins it needs that are not installed.
+    warn: string,
+}
+
+export component SetupsSheet inherits Rectangle {
+    in property <[SetupRow]> rows;
+    // Where Save goes: "SD card 3333-6439 · 12 GB free", "" when no card or stick is in.
+    in property <string> target;
+    in-out property <string> name;
+    in-out property <bool> samples: true;
+    // Saving or restoring: the progress line; the keys wait meanwhile.
+    in property <bool> busy;
+    in property <string> status;
+    // Songs with unsaved edits (Manual saving): they are not in a saved setup.
+    in property <int> unsaved;
+    callback refresh();
+    callback save();
+    callback restore(int);
+    callback erase();
+    callback close();
+
+    property <int> page: 0;
+    property <int> per-page: 6;
+    property <int> pages: max(1, ceil(root.rows.length / root.per-page));
+    property <int> asking: -1;
+    property <bool> typing;
+
+    background: Palette.bg;
+    TouchArea { mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none; }
+
+    Label { x: 24px; y: 18px; text: "SETTINGS  ·  SETUPS"; color: Palette.amber-ink; }
+    Text { x: 24px; y: 36px; text: "Setups"; font-size: 30px; font-weight: 800; color: Palette.text; }
+    Text {
+        x: 220px;
+        y: 44px;
+        width: 720px;
+        text: root.status;
+        font-size: 16px;
+        color: root.busy ? Palette.edit : Palette.text2;
+        overflow: elide;
+    }
+    Button {
+        x: 960px;
+        y: 22px;
+        width: 140px;
+        label: "Look again";
+        enabled: !root.busy;
+        clicked => { root.asking = -1; root.page = 0; root.refresh(); }
+    }
+    Button {
+        x: 1116px;
+        y: 14px;
+        width: 140px;
+        height: 56px;
+        label: "Done";
+        enabled: !root.busy;
+        clicked => { root.typing = false; root.asking = -1; root.close(); }
+    }
+
+    // ---------------------------------------------------------------- save
+    Label { x: 24px; y: 104px; text: "SAVE THIS SETUP"; }
+    Pressable {
+        x: 24px;
+        y: 124px;
+        width: 400px;
+        height: 64px;
+        border-radius: Shape.key;
+        background: Palette.well;
+        border-width: 1px;
+        border-color: root.typing ? Palette.edit : Palette.border;
+        clicked => { root.typing = !root.typing; }
+        Label { x: 16px; y: 8px; text: "NAME"; }
+        Text { x: 16px; y: 26px; width: parent.width - 32px; text: root.name + (root.typing ? "▏" : ""); font-size: 21px; font-weight: 700; color: Palette.text; overflow: elide; }
+    }
+    Pressable {
+        x: 24px;
+        y: 200px;
+        width: 400px;
+        height: 56px;
+        border-radius: Shape.key;
+        background: Palette.card;
+        border-width: 1px;
+        border-color: root.samples ? Palette.amber : Palette.border;
+        clicked => { root.samples = !root.samples; }
+        Icon { x: 16px; y: 15px; width: 26px; height: 26px; name: "wave"; tint: root.samples ? Palette.amber : Palette.text2; }
+        Text { x: 56px; height: parent.height; vertical-alignment: center; text: root.samples ? "With samples" : "Without samples"; font-size: 18px; font-weight: 700; color: Palette.text; }
+    }
+    Pressable {
+        x: 24px;
+        y: 268px;
+        width: 400px;
+        height: 96px;
+        border-radius: Shape.key;
+        enabled: !root.busy && root.target != "" && root.name != "";
+        opacity: self.enabled ? 1 : 0.4;
+        background: Palette.amber-soft;
+        border-width: 2px;
+        border-color: Palette.amber;
+        clicked => { root.typing = false; root.save(); }
+        Icon { x: 20px; y: 32px; width: 32px; height: 32px; name: "sd"; tint: Palette.amber; }
+        Text { x: 70px; y: 20px; text: "Save to card"; font-size: 24px; font-weight: 800; color: Palette.amber-ink; }
+        Text { x: 70px; y: 56px; width: parent.width - 86px; text: root.target != "" ? root.target : "Put in an SD card or a USB stick"; font-size: 15px; color: Palette.text2; overflow: elide; }
+    }
+    Text {
+        x: 24px;
+        y: 380px;
+        width: 400px;
+        wrap: word-wrap;
+        text: (root.unsaved > 0 ? root.unsaved + " song(s) have unsaved edits: save them first, or they are not in it. " : "")
+            + "Settings, every song's sounds, presets, the set and" + (root.samples ? " samples" : " (no) samples") + ". Plugins and extensions stay on the MPC.";
+        font-size: 15px;
+        color: root.unsaved > 0 ? Palette.orange : Palette.text2;
+    }
+
+    // ---------------------------------------------------------------- restore
+    Label { x: 456px; y: 104px; text: root.rows.length == 0 ? "NO SAVED SETUPS FOUND" : "RESTORE  ·  TAP ONE"; }
+    for r[i] in root.rows: Pressable {
+        visible: i >= root.page * root.per-page && i < (root.page + 1) * root.per-page;
+        x: 456px;
+        y: 124px + (i - root.page * root.per-page) * 80px;
+        width: 720px;
+        height: 72px;
+        border-radius: Shape.key;
+        enabled: !root.busy;
+        background: root.asking == i ? Palette.amber-soft : Palette.card;
+        border-width: 1px;
+        border-color: root.asking == i ? Palette.amber : Palette.border;
+        clicked => { root.typing = false; root.asking = i; }
+        Icon { x: 16px; y: 23px; width: 26px; height: 26px; name: r.place; tint: r.place == "keep" ? Palette.text2 : Palette.edit; }
+        Text { x: 58px; y: 10px; width: parent.width - 74px; text: r.name; font-size: 20px; font-weight: 700; color: Palette.text; overflow: elide; }
+        Text {
+            x: 58px;
+            y: 42px;
+            width: parent.width - 74px;
+            text: r.warn != "" ? "⚠ " + r.warn : r.detail;
+            font-size: 14px;
+            color: r.warn != "" ? Palette.orange : Palette.text2;
+            overflow: elide;
+        }
+    }
+    if root.pages > 1: Button {
+        x: 1192px;
+        y: 124px;
+        width: 64px;
+        height: 64px;
+        label: "▲";
+        enabled: root.page > 0;
+        clicked => { root.page -= 1; }
+    }
+    if root.pages > 1: Mono {
+        x: 1192px;
+        y: 196px;
+        width: 64px;
+        horizontal-alignment: center;
+        text: (root.page + 1) + "/" + root.pages;
+        font-size: 14px;
+    }
+    if root.pages > 1: Button {
+        x: 1192px;
+        y: 224px;
+        width: 64px;
+        height: 64px;
+        label: "▼";
+        enabled: root.page < root.pages - 1;
+        clicked => { root.page += 1; }
+    }
+
+    // The name's keyboard, over the list.
+    if root.typing: Keyboard {
+        x: 456px;
+        y: 124px;
+        width: 800px;
+        height: 420px;
+        typed(t) => { root.name += t; }
+        erase => { root.erase(); }
+    }
+
+    // Restore asks first, always.
+    if root.asking >= 0 && root.asking < root.rows.length: Rectangle {
+        background: Palette.scrim;
+        TouchArea { clicked => { root.asking = -1; } }
+        Rectangle {
+            x: (parent.width - 720px) / 2;
+            y: 120px;
+            width: 720px;
+            height: 400px;
+            border-radius: Shape.key;
+            background: Palette.bg;
+            border-width: 2px;
+            border-color: Palette.amber;
+            TouchArea { }
+            Label { x: 32px; y: 24px; text: "RESTORE SETUP"; color: Palette.amber-ink; }
+            Text { x: 32px; y: 44px; width: parent.width - 64px; text: root.rows[root.asking].name; font-size: 28px; font-weight: 800; color: Palette.text; overflow: elide; }
+            Text { x: 32px; y: 88px; width: parent.width - 64px; text: root.rows[root.asking].detail; font-size: 15px; color: Palette.text2; overflow: elide; }
+            Text {
+                x: 32px;
+                y: 124px;
+                width: parent.width - 64px;
+                wrap: word-wrap;
+                text: "It replaces the settings, every song's sounds, the presets, the set and the samples it holds. The setup you have now is kept on the MPC: it shows in this list to go back. Live OS restarts for it, so the sound stops for a moment.";
+                font-size: 17px;
+                color: Palette.text;
+            }
+            if root.rows[root.asking].warn != "": Text {
+                x: 32px;
+                y: 236px;
+                width: parent.width - 64px;
+                wrap: word-wrap;
+                text: "⚠ " + root.rows[root.asking].warn;
+                font-size: 15px;
+                color: Palette.orange;
+            }
+            Button {
+                x: 32px;
+                y: parent.height - 92px;
+                width: 300px;
+                height: 64px;
+                label: "Cancel";
+                clicked => { root.asking = -1; }
+            }
+            Button {
+                x: parent.width - 332px;
+                y: parent.height - 92px;
+                width: 300px;
+                height: 64px;
+                label: "Restore";
+                active: true;
+                accent: Palette.amber;
+                clicked => {
+                    root.restore(root.asking);
+                    root.asking = -1;
+                }
+            }
+        }
+    }
+}

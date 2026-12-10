@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Gigmeister
+// The sequencer on screen (design "Live OS sequencer", 2026-12-10): the Perform page's PARTS
+// tab, there only while the sequencer is on in Settings.
+// Ours: where the song is (bar and beat), PLAY and STOP as on the hardware, then each part as a
+// card: a tap mutes it at its boundary, › moves it to the next layer of the step. Parts come
+// from a MIDI file (Import); recording on the MPC comes later.
+
+import { Palette, Label, Mono, Pressable, Key, Readout, Type, Shape } from "theme.slint";
+import { Icon } from "icons.slint";
+import { Button } from "widgets.slint";
+
+// One part as the screen draws it (`rig::proto::PartLane`).
+export struct PartLaneItem {
+    name: string,
+    target: string,
+    clip: string,
+    // "playing", "queued", "stopped", "muted" or "no layer".
+    state: string,
+    permille: int,
+    clips: int,
+}
+
+export component PartsTab inherits Rectangle {
+    in property <bool> playing;
+    in property <bool> grid;
+    in property <int> count-in;
+    in property <int> bar;
+    in property <int> beat;
+    in property <[PartLaneItem]> lanes;
+    in property <[string]> files;
+    property <bool> import-open;
+    callback send(string);
+
+    // ---- where the song is, PLAY, STOP
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: 132px;
+        height: 52px;
+        border-radius: Shape.key;
+        background: Palette.well;
+        border-width: 1px;
+        border-color: Palette.rule;
+        Readout {
+            x: 10px;
+            width: parent.width - 20px;
+            height: parent.height;
+            horizontal-alignment: right;
+            text: !root.playing ? "" : (root.bar < 1 ? "-" + root.beat : root.bar + "." + root.beat);
+            ghost: "888.8";
+            tone: root.playing ? Palette.amber-ink : Palette.past;
+            font-size: 34px;
+        }
+    }
+    Label {
+        x: 146px;
+        y: 4px;
+        text: root.grid ? "GRID  ·  COUNT-IN " + root.count-in + (root.count-in == 1 ? " BAR" : " BARS") : "FREE  ·  STARTS ON PLAY";
+    }
+    Mono {
+        x: 146px;
+        y: 22px;
+        width: 300px;
+        text: !root.playing ? "Stopped" : (root.bar < 1 ? "Count-in" : "Playing");
+        font-size: 24px;
+        font-weight: 700;
+        color: root.playing ? Palette.amber-ink : Palette.text2;
+    }
+    Button {
+        x: root.width - 412px;
+        y: 0;
+        width: 144px;
+        height: 52px;
+        label: root.grid ? "▶  Count in" : "▶  Play";
+        enabled: root.lanes.length > 0;
+        active: root.playing;
+        accent: Palette.now;
+        clicked => { root.send("{\"cmd\":\"parts_play\",\"count_in\":true}"); }
+    }
+    Button {
+        x: root.width - 260px;
+        y: 0;
+        width: 124px;
+        height: 52px;
+        label: "■  Stop";
+        enabled: root.playing;
+        clicked => { root.send("{\"cmd\":\"parts_stop\"}"); }
+    }
+    Button {
+        x: root.width - 128px;
+        y: 0;
+        width: 128px;
+        height: 52px;
+        label: "Import";
+        active: root.import-open;
+        accent: Palette.edit;
+        clicked => {
+            root.import-open = !root.import-open;
+            if root.import-open { root.send("{\"cmd\":\"parts_files\"}"); }
+        }
+    }
+
+    // ---- no parts yet
+    if root.lanes.length == 0 && !root.import-open: Rectangle {
+        x: 0;
+        y: 64px;
+        width: root.width;
+        height: min(root.height - 64px, 180px);
+        border-radius: Shape.key;
+        background: Palette.card;
+        border-width: 1px;
+        border-color: Palette.rule;
+        Text {
+            x: 20px;
+            y: 16px;
+            width: parent.width - 40px;
+            text: "No parts in this song yet. Import a MIDI file: each track becomes a part, and markers named like the song's steps give each step its own section.";
+            font-family: Type.face;
+            font-size: 18px;
+            color: Palette.text2;
+            wrap: word-wrap;
+        }
+        Button {
+            x: 20px;
+            y: parent.height - 72px;
+            width: 260px;
+            height: 56px;
+            label: "Import a MIDI file  ›";
+            accent: Palette.edit;
+            clicked => {
+                root.import-open = true;
+                root.send("{\"cmd\":\"parts_files\"}");
+            }
+        }
+    }
+
+    // ---- the parts: two columns of four
+    for l[i] in root.lanes: Pressable {
+        x: mod(i, 2) * (root.width / 2 + 4px);
+        y: 62px + floor(i / 2) * 54px;
+        width: root.width / 2 - 4px;
+        height: 48px;
+        visible: !root.import-open;
+        border-radius: Shape.key;
+        background: l.state == "playing" ? Palette.key-on : Palette.key;
+        border-width: 1px;
+        border-color: l.state == "queued" ? Palette.orange : Palette.key-edge;
+        opacity: l.state == "muted" || l.state == "no layer" ? 0.55 : 1.0;
+        clicked => { root.send("{\"cmd\":\"part_mute\",\"part\":" + i + "}"); }
+        Rectangle { x: 0; y: 0; width: 6px; height: parent.height; background: Palette.part(i); }
+        Text {
+            x: 16px;
+            y: 4px;
+            width: 190px;
+            text: l.name;
+            font-family: Type.face;
+            font-size: 18px;
+            font-weight: 700;
+            color: Palette.text;
+            overflow: elide;
+        }
+        Text {
+            x: 16px;
+            y: 26px;
+            width: 190px;
+            text: "→ " + l.target;
+            font-family: Type.face;
+            font-size: 14px;
+            color: Palette.muted;
+            overflow: elide;
+        }
+        Text {
+            x: 214px;
+            y: 4px;
+            width: parent.width - 214px - 60px;
+            text: l.clip != "" ? l.clip : (l.clips == 1 ? "1 clip" : l.clips + " clips");
+            font-family: Type.face;
+            font-size: 16px;
+            font-weight: 600;
+            color: l.clip != "" ? Palette.text : Palette.past;
+            overflow: elide;
+        }
+        Label {
+            x: 214px;
+            y: 26px;
+            text: l.state == "queued" ? "NEXT BAR" : (l.state == "no layer" ? "NO LAYER HERE" : (l.state == "muted" ? "MUTED" : (l.state == "playing" ? "PLAYING" : "STOPPED")));
+            color: l.state == "queued" ? Palette.orange : (l.state == "playing" ? Palette.as-text(Palette.part(i)) : Palette.muted);
+        }
+        // How far into its clip.
+        if l.state == "playing": Rectangle {
+            x: 6px;
+            y: parent.height - 3px;
+            width: (parent.width - 6px) * l.permille / 1000;
+            height: 3px;
+            background: Palette.part(i);
+        }
+        // The next layer of the step for this part.
+        Pressable {
+            x: parent.width - 52px;
+            y: 4px;
+            width: 48px;
+            height: 40px;
+            border-radius: Shape.key;
+            background: Palette.card;
+            border-width: 1px;
+            border-color: Palette.rule;
+            clicked => { root.send("{\"cmd\":\"part_target\",\"part\":" + i + ",\"delta\":1}"); }
+            Text {
+                width: parent.width;
+                height: parent.height;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                text: "›";
+                font-size: 26px;
+                color: Palette.text2;
+            }
+        }
+    }
+
+    // ---- import: the MIDI files found
+    if root.import-open: Rectangle {
+        x: 0;
+        y: 62px;
+        width: root.width;
+        height: root.height - 62px;
+        border-radius: Shape.key;
+        background: Palette.card;
+        border-width: 1px;
+        border-color: Palette.rule;
+        Label {
+            x: 16px;
+            y: 12px;
+            text: root.files.length == 0 ? "MIDI FILES" : "MIDI FILES  ·  " + root.files.length + "  ·  REPLACES THIS SONG'S PARTS";
+        }
+        if root.files.length == 0: Text {
+            x: 16px;
+            y: 38px;
+            width: parent.width - 32px;
+            text: "No MIDI files found. Put .mid files on a USB stick, an SD card or in the midi folder.";
+            font-family: Type.face;
+            font-size: 17px;
+            color: Palette.muted;
+            wrap: word-wrap;
+        }
+        Flickable {
+            x: 16px;
+            y: 36px;
+            width: parent.width - 32px;
+            height: parent.height - 36px - 64px;
+            content-height: root.files.length * 50px;
+            for f[i] in root.files: Pressable {
+                x: mod(i, 2) * (parent.width / 2 + 4px);
+                y: floor(i / 2) * 50px;
+                width: parent.width / 2 - 4px;
+                height: 44px;
+                border-radius: Shape.key;
+                background: Palette.key;
+                border-width: 1px;
+                border-color: Palette.key-edge;
+                clicked => {
+                    root.import-open = false;
+                    root.send("{\"cmd\":\"parts_import\",\"file\":" + i + "}");
+                }
+                Icon { x: 12px; y: 11px; width: 22px; height: 22px; name: "import"; tint: Palette.text2; }
+                Text {
+                    x: 44px;
+                    width: parent.width - 56px;
+                    height: parent.height;
+                    vertical-alignment: center;
+                    text: f;
+                    font-family: Type.face;
+                    font-size: 17px;
+                    font-weight: 600;
+                    color: Palette.text;
+                    overflow: elide;
+                }
+            }
+        }
+        Button {
+            x: 16px;
+            y: parent.height - 56px;
+            width: 220px;
+            height: 44px;
+            label: "Remove this song's parts";
+            size: 15;
+            enabled: root.lanes.length > 0;
+            clicked => {
+                root.import-open = false;
+                root.send("{\"cmd\":\"parts_clear\"}");
+            }
+        }
+        Button {
+            x: parent.width - 156px;
+            y: parent.height - 56px;
+            width: 140px;
+            height: 44px;
+            label: "Close";
+            clicked => { root.import-open = false; }
+        }
+    }
+}

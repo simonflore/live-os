@@ -1,0 +1,15 @@
+{
+  "name": "Basic Keys",
+  "manufacturer": "Live OS",
+  "version": "0.1.0",
+  "format": "vst2",
+  "kind": "instrument",
+  "uid": "LvBk",
+  "numInputs": 0,
+  "numOutputs": 2,
+  "category": "Keys",
+  "file64": "VST/basic-keys-arm64.so",
+  "description": "A small FM electric piano that ships with Live OS: the safe-mode sound and a first instrument before any other plugin is installed.",
+  "author": "Live OS",
+  "license": "GPL-3.0-or-later"
+}

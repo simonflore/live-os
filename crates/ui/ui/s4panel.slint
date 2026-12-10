@@ -1,0 +1,1946 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Gigmeister
+// A device's own panel (src/s4.rs lays it out; the plugin's answers fill it). Ours (
+// 2026-12-08): the generic MPC skin was unusable; this one is built like a stage keyboard's front panel on a
+// small screen. Big buttons (54 px, about 6 mm), one row per setting, lists by the plugin's categories,
+// drawbars that follow the finger and the oscillator's waves for its type and category only.
+//
+// Ours (2026-12-09, "Red Lacquer"): the panel wears the stage piano's material, as
+// docs/design-system.md allows plugin panels: red enamel with walnut cheeks, black keys whose
+// red LED lights when they are the setting, knobs with a ring of LEDs, backlit readouts, and
+// drawbars with coloured caps on dark rods. No maker's logo or lettering.
+//
+// Ours (2026-12-09, signal flow): a panel whose file places its tabs on a map ("flow", the synth)
+// shows the instrument's architecture instead of tabs: the audio path KEYS ▸ OSC ▸ FILTER ▸ AMP
+// ▸ OUT across the top, what modulates it underneath with a wire up into what it moves. Each
+// tile carries a small live picture. A tap opens that section under the map: a backlit display
+// drawing what its settings do (wave, FM operators, filter curve, envelope, LFO, glide and
+// vibrato, arpeggio, keyboard zone), its keys, and along the bottom the four Q-Links in the
+// order they sit on the instrument.
+
+import { Type, Pressable, Palette } from "theme.slint";
+import { Icon } from "icons.slint";
+
+export struct S4Opt {
+    label: string,
+    param: int,
+    value: float,
+    param2: int,
+    value2: float,
+    on: bool,
+    // A small picture on the key: path commands in a 64 x 26 box (a wave key's: 96 x 30).
+    path: string,
+}
+
+export struct S4Group {
+    title: string,
+    cols: int,
+    options: [S4Opt],
+    // The Q-Link (1-4) that turns it now, 0 for none.
+    q: int,
+}
+
+// A tile of the signal-flow map (ui::s4 Tile).
+export struct S4Tile {
+    tab: int,
+    name: string,
+    value: string,
+    lane: int,
+    col: int,
+    line: string,
+    fill: string,
+    dim: bool,
+}
+
+export struct S4Mark {
+    x: float,
+    y: float,
+    text: string,
+}
+
+// An FM operator on the oscillator's display.
+export struct S4Op {
+    x: float,
+    y: float,
+    size: float,
+    label: string,
+    carrier: bool,
+}
+
+// A section of the signal-flow panel (ui::s4 Section): its display and its keys.
+export struct S4Sect {
+    tab: int,
+    kind: string,
+    title: string,
+    line: string,
+    fill: string,
+    ghost: string,
+    marker: string,
+    marks: [S4Mark],
+    ops: [S4Op],
+    wires: string,
+    note: string,
+    dim: bool,
+    groups: [S4Group],
+}
+
+export struct S4Bar {
+    label: string,
+    param: int,
+    plain: int,
+    // 0 brown, 1 white, 2 black
+    tone: int,
+    q: int,
+}
+
+export struct S4Slider {
+    title: string,
+    param: int,
+    value: float,
+    display: string,
+    q: int,
+    // A setting in steps (ui::s4 Slider): each step's name and the one it is on; or a switch.
+    steps: [string],
+    step: int,
+    switch: bool,
+}
+
+// One thing on a tab page: a group of buttons or a slider, in column col at y (px, from the top).
+export struct S4Cell {
+    tab: int,
+    col: int,
+    y: float,
+    is-group: bool,
+    group: S4Group,
+    slider: S4Slider,
+}
+
+// A row of a list: a category (index) or a sound (id).
+export struct S4Row {
+    name: string,
+    detail: string,
+    index: int,
+    id: string,
+    on: bool,
+    installed: bool,
+}
+
+// The material: red enamel, its silkscreen, black keys, LEDs and the backlit readouts.
+export global Lq {
+    out property <brush> enamel: @linear-gradient(180deg, #b3221c 0%, #9c1b16 55%, #86140f 100%);
+    out property <color> print: #fff6ee;
+    out property <color> print2: #ffd9cc;
+    // A recessed area of the panel, and its edge.
+    out property <color> well: #2804023a;
+    out property <color> well-edge: #ffdcd22a;
+    out property <brush> key: @linear-gradient(180deg, #2c2c2c 0%, #161616 100%);
+    out property <color> key-ink: #f3f3f3;
+    out property <color> led: #ff3b1f;
+    out property <color> led-off: #4a1410;
+    // Where you are (the tab): a white lamp, as in the rest of Live OS.
+    out property <color> nav: #f4f2ec;
+    out property <color> lcd: #120606;
+    out property <color> lcd-ink: #ff6b3d;
+    out property <color> lcd-dim: #ff6b3d59;
+    out property <color> lcd-fill: #ff6b3d26;
+    out property <color> lcd-grid: #ff6b3d1a;
+    // The wires of the signal-flow map, silkscreened.
+    out property <color> wire: #ffd9ccb0;
+    out property <color> q: #ffcf3a;
+    out property <color> walnut: #5a2e17;
+    out property <color> walnut-grain: #6b3a1e;
+    out property <color> insert: #121212;
+}
+
+// "Q1".."Q4": this control is on that Q-Link now.
+export component LqBadge inherits Rectangle {
+    in property <int> q;
+    width: 34px;
+    height: 20px;
+    border-radius: 4px;
+    background: Lq.q;
+    visible: root.q > 0;
+    Text {
+        text: "Q" + root.q;
+        font-family: Type.face;
+        font-size: 13px;
+        font-weight: 800;
+        color: #111111;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// A silkscreened section name.
+component Caption inherits Text {
+    font-family: Type.face;
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 2px;
+    color: Lq.print2;
+    height: 18px;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+// An LED: lit, with a halo; off, a dark red dot.
+export component Led inherits Rectangle {
+    in property <bool> on;
+    in property <color> tone: Lq.led;
+    width: 10px;
+    height: 10px;
+    if root.on: Rectangle {
+        x: -6px;
+        y: -6px;
+        width: 22px;
+        height: 22px;
+        border-radius: 11px;
+        background: root.tone;
+        opacity: 0.30;
+    }
+    Rectangle {
+        border-radius: 5px;
+        background: root.on ? root.tone : (root.tone == Lq.led ? Lq.led-off : #3a3a3a);
+    }
+}
+
+// A black key with its LED: lit when it is the setting now.
+export component LedKey inherits Pressable {
+    in property <string> label;
+    in property <bool> on;
+    in property <color> lamp: Lq.led;
+    in property <length> font-size: 18px;
+    // A small picture above the name (a filter's curve, an LFO's shape): path commands, 64 x 26.
+    in property <string> icon;
+    property <bool> pictured: root.icon != "";
+    border-radius: 6px;
+    background: Lq.key;
+    // The key's lower edge, as a moulded cap sits on the panel.
+    Rectangle {
+        y: parent.height - 3px;
+        height: 3px;
+        border-radius: 2px;
+        background: #000000;
+        opacity: 0.6;
+    }
+    Rectangle {
+        x: 2px;
+        y: 1px;
+        width: parent.width - 4px;
+        height: 1px;
+        background: #ffffff;
+        opacity: 0.08;
+    }
+    Led {
+        x: root.pictured ? 9px : 12px;
+        y: root.pictured ? 9px : (parent.height - self.height) / 2;
+        on: root.on;
+        tone: root.lamp;
+    }
+    if root.pictured: Path {
+        x: (parent.width - 64px) / 2 + 6px;
+        y: 5px;
+        width: 64px;
+        height: 26px;
+        viewbox-width: 64;
+        viewbox-height: 26;
+        commands: root.icon;
+        stroke: root.on ? Lq.lcd-ink : #b8b8b8;
+        stroke-width: 2px;
+    }
+    Text {
+        x: root.pictured ? 4px : 30px;
+        y: root.pictured ? 30px : 0px;
+        width: parent.width - (root.pictured ? 8px : 38px);
+        height: root.pictured ? 22px : parent.height;
+        horizontal-alignment: root.pictured ? center : left;
+        text: root.label;
+        font-family: Type.face;
+        font-size: root.font-size;
+        font-weight: root.on ? 800 : 600;
+        color: Lq.key-ink;
+        opacity: root.on ? 1.0 : 0.82;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+component GroupView {
+    in property <S4Group> group;
+    callback set(int, float, int, float);
+    property <int> rows: Math.ceil(root.group.options.length / max(1, root.group.cols));
+    height: 24px + root.rows * 54px + (root.rows - 1) * 8px;
+    Caption { x: 0; y: 0; width: parent.width - 40px; text: root.group.title; }
+    LqBadge { x: parent.width - self.width; y: 0; q: root.group.q; }
+    for o[i] in root.group.options: LedKey {
+        property <length> w: (root.width - (root.group.cols - 1) * 8px) / max(1, root.group.cols);
+        x: mod(i, root.group.cols) * (self.w + 8px);
+        y: 24px + floor(i / root.group.cols) * 62px;
+        width: self.w;
+        height: 54px;
+        label: o.label;
+        on: o.on;
+        icon: o.path;
+        font-size: o.path != "" ? 15px : 18px;
+        clicked => { root.set(o.param, o.value, o.param2, o.value2); }
+    }
+}
+
+// A knob: black knurled skirt, chrome cap, white pointer and a ring of eleven LEDs lit up to the
+// value; its name and a backlit readout beside it. Drag up or right to turn it up.
+component KnobView {
+    in property <S4Slider> s;
+    // An empty Q-Link (nothing on it on this page): just its well.
+    property <bool> live: root.s.param >= 0;
+    callback set(int, float);
+    // A double tap without dragging: the parameter back to its zero, when its range has one.
+    callback reset(int);
+    property <duration> last-tap: -10s;
+    property <bool> dragged;
+    property <float> shown: area.pressed ? root.drag : root.s.value;
+    property <float> drag;
+    property <float> from;
+    property <length> start-x;
+    property <length> start-y;
+    // How it is drawn: a sweep (a knob with its LED ring), a few steps (a row of keys, one lit),
+    // many steps (a selector knob with a lamp at each detent) or a switch (one lit key).
+    property <int> n: root.s.steps.length;
+    property <bool> few: !root.s.switch && root.n >= 2 && root.n <= 5;
+    property <bool> knob: !root.s.switch && !root.few;
+    property <bool> detents: root.n > 5;
+    property <float> snapped: root.detents && !area.pressed ? root.s.step / (root.n - 1) : root.shown;
+    property <angle> turn: -135deg + root.snapped * 270deg;
+    height: 128px;
+    Rectangle {
+        border-radius: 10px;
+        background: Lq.well;
+        border-width: 1px;
+        border-color: Lq.well-edge;
+    }
+    Rectangle {
+        visible: root.live;
+        // The LED ring, centred on (64, 64), radius 54: lit up to the value; on a selector, a
+        // lamp at each step with only the chosen one lit.
+        for i in (root.detents ? root.n : 11): Rectangle {
+            property <angle> a: -135deg + i * 270deg / (root.detents ? root.n - 1 : 10);
+            property <bool> lit: root.detents ? i == (area.pressed ? round(root.shown * (root.n - 1)) : root.s.step) : i <= round(root.shown * 10);
+            visible: root.knob;
+            x: 64px + 54px * sin(self.a) - 4px;
+            y: 64px - 54px * cos(self.a) - 4px;
+            width: 8px;
+            height: 8px;
+            Rectangle {
+                visible: parent.lit;
+                x: -4px;
+                y: -4px;
+                width: 16px;
+                height: 16px;
+                border-radius: 8px;
+                background: Lq.led;
+                opacity: 0.30;
+            }
+            Rectangle {
+                border-radius: 4px;
+                background: parent.lit ? Lq.led : Lq.led-off;
+            }
+        }
+        if root.knob: Rectangle {
+            // The skirt with its knurling, the cap, and the pointer. Drawn by angle rather than rotated,
+            // so it looks the same on every renderer (the software one does not rotate rectangles).
+            Rectangle {
+                x: 22px;
+                y: 22px;
+                width: 84px;
+                height: 84px;
+                border-radius: 42px;
+                background: @linear-gradient(180deg, #2a2a2a 0%, #0e0e0e 100%);
+                border-width: 3px;
+                border-color: #0a0a0a;
+                drop-shadow-blur: 8px;
+                drop-shadow-offset-y: 5px;
+                drop-shadow-color: #00000099;
+            }
+            for k in 24: Rectangle {
+                property <angle> a: k * 15deg;
+                x: 64px + 36px * sin(self.a) - 1.5px;
+                y: 64px - 36px * cos(self.a) - 1.5px;
+                width: 3px;
+                height: 3px;
+                border-radius: 1.5px;
+                background: #3c3c3c;
+            }
+            Rectangle {
+                x: 39px;
+                y: 39px;
+                width: 50px;
+                height: 50px;
+                border-radius: 25px;
+                background: @linear-gradient(180deg, #3a3a3a 0%, #1c1c1c 100%);
+                border-width: 1px;
+                border-color: #080808;
+            }
+            // The pointer: a line printed on the cap only, from near its middle to its rim, with a
+            // dark edge under it so it sits in the cap rather than on top of the knob.
+            Path {
+                x: 64px - 25px;
+                y: 64px - 25px + 1px;
+                width: 50px;
+                height: 50px;
+                viewbox-width: 50;
+                viewbox-height: 50;
+                commands: "M " + (25 + 7 * sin(root.turn)) + " " + (25 - 7 * cos(root.turn)) + " L " + (25 + 21 * sin(root.turn)) + " " + (25 - 21 * cos(root.turn));
+                stroke: #000000;
+                stroke-width: 4px;
+                stroke-line-cap: round;
+                opacity: 0.55;
+            }
+            Path {
+                x: 64px - 25px;
+                y: 64px - 25px + 0px;
+                width: 50px;
+                height: 50px;
+                viewbox-width: 50;
+                viewbox-height: 50;
+                commands: "M " + (25 + 7 * sin(root.turn)) + " " + (25 - 7 * cos(root.turn)) + " L " + (25 + 21 * sin(root.turn)) + " " + (25 - 21 * cos(root.turn));
+                stroke: #ece6da;
+                stroke-width: 3px;
+                stroke-line-cap: round;
+                opacity: 1;
+            }
+        }
+        // A switch: one key that lights, where the knob would be.
+        if root.s.switch: Pressable {
+            x: 14px;
+            y: 50px;
+            width: parent.width - 28px;
+            height: 62px;
+            border-radius: 6px;
+            background: Lq.key;
+            clicked => { root.set(root.s.param, root.s.step == 1 ? 0 : 1); }
+            Rectangle {
+                x: (parent.width - 36px) / 2;
+                y: 9px;
+                width: 36px;
+                height: 6px;
+                border-radius: 3px;
+                background: root.s.step == 1 ? Lq.led : Lq.led-off;
+                drop-shadow-blur: root.s.step == 1 ? 10px : 0px;
+                drop-shadow-color: Lq.led;
+            }
+            Text {
+                y: 20px;
+                width: parent.width;
+                height: parent.height - 24px;
+                text: root.s.step == 1 ? "On" : "Off";
+                font-family: Type.face;
+                font-size: 18px;
+                font-weight: 700;
+                color: root.s.step == 1 ? Lq.key-ink : Lq.print2;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        // A few steps: their keys across the slot, the chosen one lit.
+        if root.few: Rectangle {
+            x: 14px;
+            y: 50px;
+            width: parent.width - 28px;
+            height: 62px;
+            for t[i] in root.s.steps: Pressable {
+                x: i * (parent.width + 6px) / root.n;
+                width: (parent.width + 6px) / root.n - 6px;
+                height: parent.height;
+                border-radius: 6px;
+                background: Lq.key;
+                clicked => { root.set(root.s.param, i / (root.n - 1)); }
+                Rectangle {
+                    x: (parent.width - self.width) / 2;
+                    y: 9px;
+                    width: min(28px, parent.width - 16px);
+                    height: 6px;
+                    border-radius: 3px;
+                    background: i == root.s.step ? Lq.led : Lq.led-off;
+                    drop-shadow-blur: i == root.s.step ? 8px : 0px;
+                    drop-shadow-color: Lq.led;
+                }
+                Text {
+                    x: 4px;
+                    y: 20px;
+                    width: parent.width - 8px;
+                    height: parent.height - 24px;
+                    text: t;
+                    font-family: Type.face;
+                    font-size: root.n > 3 ? 16px : 18px;
+                    font-weight: 700;
+                    color: i == root.s.step ? Lq.key-ink : Lq.print2;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+        Caption { x: root.knob ? 132px : 18px; y: 14px; width: parent.width - (root.knob ? 182px : 68px); text: root.s.title; }
+        LqBadge { x: parent.width - self.width - 12px; y: 13px; q: root.s.q; }
+        if root.knob: Rectangle {
+            x: 132px;
+            y: 44px;
+            width: parent.width - 146px;
+            height: 46px;
+            border-radius: 6px;
+            background: Lq.lcd;
+            Text {
+                x: 12px;
+                width: parent.width - 24px;
+                text: root.s.display;
+                font-family: Type.face;
+                font-size: 24px;
+                font-weight: 700;
+                color: Lq.lcd-ink;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+        area := TouchArea {
+            enabled: root.knob;
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down) {
+                    root.from = root.s.value;
+                    root.drag = root.s.value;
+                    root.start-x = self.mouse-x;
+                    root.start-y = self.mouse-y;
+                    root.dragged = false;
+                }
+            }
+            moved => {
+                // A finger lands a few pixels off: under 6 px is still a tap.
+                if (!root.dragged && abs(root.start-y - self.mouse-y) + abs(self.mouse-x - root.start-x) < 6px) {
+                    return;
+                }
+                root.dragged = true;
+                root.last-tap = -10s;
+                root.drag = max(0, min(1, root.from + ((root.start-y - self.mouse-y) + (self.mouse-x - root.start-x)) / 320px));
+                root.set(root.s.param, root.drag);
+            }
+            clicked => {
+                if (root.dragged) {
+                    return;
+                }
+                if (animation-tick() - root.last-tap < 400ms) {
+                    root.last-tap = -10s;
+                    root.reset(root.s.param);
+                } else {
+                    root.last-tap = animation-tick();
+                }
+            }
+        }
+    }
+}
+
+// A drawbar: pulled out from the top, its cap follows the finger (down = louder, as on the
+// instrument), in eight steps. The numbers on the rod show as it comes out; the footage is on the
+// cap. src/s4.rs (drawbar_at) mirrors this geometry for multi-touch: keep them in step.
+component Drawbar {
+    in property <S4Bar> bar;
+    callback set(int, float);
+    in property <length> track: 460px;
+    property <length> cap: 78px;
+    property <length> step: (root.track - root.cap) / 8;
+    property <int> shown: area.pressed ? root.drag : root.bar.plain;
+    property <int> drag;
+    property <brush> face: root.bar.tone == 0
+        ? @linear-gradient(180deg, #8a4f2a 0%, #6b3a1d 55%, #4a2510 100%)
+        : (root.bar.tone == 2
+            ? @linear-gradient(180deg, #3d3d3d 0%, #1c1c1c 55%, #070707 100%)
+            : @linear-gradient(180deg, #ffffff 0%, #f1ede4 50%, #d3cdbf 100%));
+    property <color> ink: root.bar.tone == 0 ? #e9cfb3 : (root.bar.tone == 2 ? #cfcfcf : #5a554c);
+    LqBadge { x: (parent.width - self.width) / 2; y: 2px; q: root.bar.q; }
+    // The slot, and the rod in it.
+    Rectangle {
+        x: (parent.width - 40px) / 2;
+        y: 30px;
+        width: 40px;
+        height: root.track;
+        border-radius: 4px;
+        background: #050505;
+        clip: true;
+        Rectangle {
+            x: 5px;
+            y: 0;
+            width: 30px;
+            height: root.shown * root.step + 8px;
+            background: @linear-gradient(90deg, #2a2a2a 0%, #3a3a3a 50%, #2a2a2a 100%);
+        }
+        for k in 8: Text {
+            visible: k + 1 <= root.shown;
+            x: 5px;
+            y: (root.shown - k - 1) * root.step + (root.step - 16px) / 2;
+            width: 30px;
+            height: 16px;
+            text: k + 1;
+            font-family: Type.face;
+            font-size: 13px;
+            font-weight: 700;
+            color: #d8d2c8;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    // The cap: a neck into a wide tab with a rounded bottom, the footage engraved in it.
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: 30px + root.shown * root.step;
+        width: min(100px, parent.width - 4px);
+        height: root.cap;
+        Rectangle {
+            x: (parent.width - 34px) / 2;
+            y: 0;
+            width: 34px;
+            height: 17px;
+            border-top-left-radius: 2px;
+            border-top-right-radius: 2px;
+            background: root.face;
+        }
+        Rectangle {
+            y: 16px;
+            height: 62px;
+            border-top-left-radius: 9px;
+            border-top-right-radius: 9px;
+            border-bottom-left-radius: 26px;
+            border-bottom-right-radius: 26px;
+            background: root.face;
+            drop-shadow-blur: 4px;
+            drop-shadow-offset-y: 2px;
+            drop-shadow-color: #00000066;
+            Text {
+                text: root.bar.label;
+                font-family: Type.face;
+                font-size: root.width < 96px ? 19px : 22px;
+                font-weight: 800;
+                color: root.ink;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+    Text {
+        y: 30px + root.track + 8px;
+        width: parent.width;
+        height: 26px;
+        text: root.shown;
+        font-family: Type.face;
+        font-size: 18px;
+        font-weight: 700;
+        color: #8f8f8f;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    area := TouchArea {
+        y: 30px;
+        height: root.track;
+        function at(y: length) -> int { return max(0, min(8, round((y - root.cap / 2) / root.step))); }
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down) {
+                root.drag = self.at(self.mouse-y);
+                root.set(root.bar.param, root.drag / 8);
+            }
+        }
+        moved => {
+            if (self.at(self.mouse-y) != root.drag) {
+                root.drag = self.at(self.mouse-y);
+                root.set(root.bar.param, root.drag / 8);
+            }
+        }
+    }
+}
+
+// A list row: a category (with its count) or a sound (with its size, and whether it is here).
+component RowButton inherits Pressable {
+    in property <S4Row> item;
+    in property <bool> tile;
+    border-radius: 6px;
+    background: Lq.key;
+    Rectangle {
+        y: parent.height - 3px;
+        height: 3px;
+        border-radius: 2px;
+        background: #000000;
+        opacity: 0.6;
+    }
+    Led {
+        x: 12px;
+        y: root.tile ? 17px : (parent.height - self.height) / 2;
+        on: root.item.on;
+    }
+    Text {
+        x: 30px;
+        y: root.tile ? 8px : 0;
+        width: parent.width - 44px - (root.tile ? 0 : 40px);
+        height: root.tile ? 28px : parent.height;
+        text: root.item.name;
+        font-family: Type.face;
+        font-size: root.tile ? 19px : 17px;
+        font-weight: root.item.on ? 800 : 600;
+        color: Lq.key-ink;
+        opacity: root.item.on ? 1.0 : 0.85;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    Text {
+        x: root.tile ? 30px : parent.width - 54px;
+        y: root.tile ? 36px : 0;
+        width: root.tile ? parent.width - 44px : 40px;
+        height: root.tile ? 22px : parent.height;
+        text: (root.tile ? (root.item.installed ? "● " : "↓ ") : "") + root.item.detail;
+        font-family: Type.face;
+        font-size: 14px;
+        color: root.item.installed || !root.tile ? Lq.lcd-ink : #8a8a8a;
+        horizontal-alignment: root.tile ? left : right;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+// A walnut end cheek.
+export component Cheek inherits Rectangle {
+    width: 12px;
+    background: Lq.walnut;
+    for g in 4: Rectangle {
+        x: 2px + g * 2.5px;
+        width: 1px;
+        background: g == 1 ? #4d2612 : Lq.walnut-grain;
+    }
+    Rectangle {
+        x: parent.width - 3px;
+        width: 3px;
+        background: #000000;
+        opacity: 0.35;
+    }
+}
+
+// A recessed area of the panel.
+export component Well inherits Rectangle {
+    border-radius: 10px;
+    background: Lq.well;
+    border-width: 1px;
+    border-color: Lq.well-edge;
+}
+
+// ---- The FX rack (the rack plugin's FX chain) in the same lacquer: used by the Sound page's chain view.
+
+// The rack's panel: red enamel between walnut cheeks.
+export component LqBack inherits Rectangle {
+    background: Lq.enamel;
+    border-radius: 6px;
+    clip: true;
+    Rectangle {
+        y: 0;
+        height: 1px;
+        background: #ffffff;
+        opacity: 0.14;
+    }
+    Cheek { x: 0; height: parent.height; }
+    Cheek { x: parent.width - self.width; height: parent.height; }
+}
+
+// A silkscreened line of text on the rack.
+export component LqCaption inherits Caption { }
+
+// A unit of the chain: a black key with its family's lamp and icon, its name, and a footswitch
+// with a red LED (on) under it. The white bar under it: the unit on the Q-Links now.
+export component LqPedal inherits Rectangle {
+    in property <string> name;
+    in property <string> icon;
+    in property <color> tone;
+    in property <bool> on;
+    in property <bool> selected;
+    callback pick();
+    callback bypass();
+    border-radius: 6px;
+    background: Lq.key;
+    border-width: root.selected ? 2px : 0px;
+    border-color: Lq.nav;
+    Rectangle {
+        x: 2px;
+        y: 1px;
+        width: parent.width - 4px;
+        height: 1px;
+        background: #ffffff;
+        opacity: 0.08;
+    }
+    // The family lamp along the top edge.
+    Rectangle {
+        x: 10px;
+        y: 6px;
+        width: parent.width - 20px;
+        height: 4px;
+        border-radius: 2px;
+        background: root.on ? root.tone : root.tone.darker(70%);
+    }
+    TouchArea { height: 66px; clicked => { root.pick(); } }
+    Icon {
+        x: (parent.width - 24px) / 2;
+        y: 15px;
+        width: 24px;
+        height: 24px;
+        stroke: 2.4px;
+        name: root.icon;
+        tint: root.on ? root.tone.brighter(50%) : #6a6a6a;
+    }
+    Text {
+        x: 3px;
+        y: 40px;
+        width: parent.width - 6px;
+        height: 28px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        text: root.name;
+        font-family: Type.face;
+        font-size: 13px;
+        font-weight: 700;
+        wrap: word-wrap;
+        color: Lq.key-ink;
+        opacity: root.on ? 1.0 : 0.55;
+        overflow: elide;
+    }
+    Led { x: 10px; y: 82px; on: root.on; }
+    Pressable {
+        x: parent.width - 44px;
+        y: 70px;
+        width: 34px;
+        height: 34px;
+        border-radius: 17px;
+        background: @linear-gradient(180deg, #3a3a3a 0%, #1c1c1c 100%);
+        border-width: 2px;
+        border-color: #050505;
+        clicked => { root.bypass(); }
+    }
+    if root.selected: Rectangle {
+        x: 8px;
+        y: parent.height + 6px;
+        width: parent.width - 16px;
+        height: 3px;
+        border-radius: 1.5px;
+        background: Lq.nav;
+    }
+}
+
+// Another unit: a recessed slot with a +.
+export component LqAdd inherits Rectangle {
+    in property <bool> empty;
+    callback add();
+    border-radius: 6px;
+    background: Lq.well;
+    border-width: 1px;
+    border-color: Lq.well-edge;
+    TouchArea { clicked => { root.add(); } }
+    Icon { x: (parent.width - 30px) / 2; y: root.empty ? 22px : 37px; width: 30px; height: 30px; name: "plus"; tint: Lq.print2; }
+    if root.empty: Caption {
+        y: 66px;
+        width: parent.width;
+        horizontal-alignment: center;
+        text: "ADD AN EFFECT";
+    }
+}
+
+// A plain black key, for − and + and the unit's moves.
+export component LqKey inherits Pressable {
+    in property <string> label;
+    in property <length> font-size: 28px;
+    border-radius: 6px;
+    background: Lq.key;
+    Rectangle {
+        y: parent.height - 3px;
+        height: 3px;
+        border-radius: 2px;
+        background: #000000;
+        opacity: 0.6;
+    }
+    Text {
+        width: parent.width;
+        height: parent.height;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        text: root.label;
+        font-family: Type.face;
+        font-size: root.font-size;
+        font-weight: 600;
+        color: root.enabled ? Lq.key-ink : #555555;
+    }
+}
+
+// A Q-Link of the rack: the knob of the FX panels (LED ring, knurled skirt, cap), its name, a
+// backlit readout, − and +, and QUICK / PERFORM with their lamps. Drag the knob to turn it.
+export component LqKnob inherits Rectangle {
+    in property <string> name;
+    in property <string> display;
+    in property <float> value;
+    in property <bool> touched;
+    in property <bool> quick-on;
+    in property <bool> pinned;
+    in property <bool> focused;
+    in property <int> number;
+    callback select();
+    callback turn(int);
+    callback pin();
+    callback quick();
+    // A double tap on the dial without turning it: its parameter back to its zero.
+    callback reset();
+    property <duration> last-tap: -10s;
+    property <bool> live: root.name != "";
+    property <length> cx: root.width / 2;
+    property <length> cy: 98px;
+    property <angle> turn-to: -135deg + root.value * 270deg;
+    property <length> start-x;
+    property <length> start-y;
+    property <int> sent;
+    border-radius: 10px;
+    background: Lq.well;
+    border-width: root.focused ? 2px : 1px;
+    border-color: root.focused ? Palette.edit : Lq.well-edge;
+    Caption {
+        x: 12px;
+        y: 10px;
+        width: parent.width - 60px;
+        text: root.live ? root.name.to-uppercase() : "–";
+        color: root.touched ? Lq.print : Lq.print2;
+    }
+    LqBadge { x: parent.width - self.width - 10px; y: 9px; q: root.live ? root.number : 0; }
+    // The LED ring, radius 56, lit up to the value.
+    for i in 11: Rectangle {
+        property <angle> a: -135deg + i * 27deg;
+        property <bool> lit: root.live && i <= round(root.value * 10);
+        x: root.cx + 56px * sin(self.a) - 4px;
+        y: root.cy - 56px * cos(self.a) - 4px;
+        width: 8px;
+        height: 8px;
+        Rectangle {
+            visible: parent.lit;
+            x: -4px;
+            y: -4px;
+            width: 16px;
+            height: 16px;
+            border-radius: 8px;
+            background: Lq.led;
+            opacity: 0.30;
+        }
+        Rectangle {
+            border-radius: 4px;
+            background: parent.lit ? Lq.led : Lq.led-off;
+        }
+    }
+    Rectangle {
+        x: root.cx - 42px;
+        y: root.cy - 42px;
+        width: 84px;
+        height: 84px;
+        border-radius: 42px;
+        background: @linear-gradient(180deg, #2a2a2a 0%, #0e0e0e 100%);
+        border-width: 3px;
+        border-color: #0a0a0a;
+        drop-shadow-blur: 8px;
+        drop-shadow-offset-y: 5px;
+        drop-shadow-color: #00000099;
+    }
+    for k in 24: Rectangle {
+        property <angle> a: k * 15deg;
+        x: root.cx + 36px * sin(self.a) - 1.5px;
+        y: root.cy - 36px * cos(self.a) - 1.5px;
+        width: 3px;
+        height: 3px;
+        border-radius: 1.5px;
+        background: #3c3c3c;
+    }
+    Rectangle {
+        x: root.cx - 25px;
+        y: root.cy - 25px;
+        width: 50px;
+        height: 50px;
+        border-radius: 25px;
+        background: @linear-gradient(180deg, #4a4a4a 0%, #262626 100%);
+        border-width: 1px;
+        border-color: #111111;
+    }
+    // The pointer, printed on the cap only (as on the Q-Link knobs).
+    if root.live: Rectangle {
+        Path {
+            x: root.cx - 25px;
+            y: root.cy - 25px + 1px;
+            width: 50px;
+            height: 50px;
+            viewbox-width: 50;
+            viewbox-height: 50;
+            commands: "M " + (25 + 7 * sin(root.turn-to)) + " " + (25 - 7 * cos(root.turn-to)) + " L " + (25 + 21 * sin(root.turn-to)) + " " + (25 - 21 * cos(root.turn-to));
+            stroke: #000000;
+            stroke-width: 4px;
+            stroke-line-cap: round;
+            opacity: 0.55;
+        }
+        Path {
+            x: root.cx - 25px;
+            y: root.cy - 25px + 0px;
+            width: 50px;
+            height: 50px;
+            viewbox-width: 50;
+            viewbox-height: 50;
+            commands: "M " + (25 + 7 * sin(root.turn-to)) + " " + (25 - 7 * cos(root.turn-to)) + " L " + (25 + 21 * sin(root.turn-to)) + " " + (25 - 21 * cos(root.turn-to));
+            stroke: #ece6da;
+            stroke-width: 3px;
+            stroke-line-cap: round;
+            opacity: 1;
+        }
+    }
+    // Drag up or right to turn it up: a tick per 6 px.
+    if root.live: TouchArea {
+        y: 34px;
+        height: 132px;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down) {
+                root.start-x = self.mouse-x;
+                root.start-y = self.mouse-y;
+                root.sent = 0;
+                root.select();
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                let steps = round(((root.start-y - self.mouse-y) + (self.mouse-x - root.start-x)) / 6px);
+                if (steps != root.sent) {
+                    root.turn(steps - root.sent);
+                    root.sent = steps;
+                    root.last-tap = -10s;
+                }
+            }
+        }
+        clicked => {
+            if (root.sent == 0 && animation-tick() - root.last-tap < 400ms) {
+                root.last-tap = -10s;
+                root.reset();
+            } else if (root.sent == 0) {
+                root.last-tap = animation-tick();
+            }
+        }
+    }
+    Rectangle {
+        x: 10px;
+        y: 172px;
+        width: parent.width - 20px;
+        height: 40px;
+        border-radius: 6px;
+        background: Lq.lcd;
+        Text {
+            x: 8px;
+            width: parent.width - 16px;
+            horizontal-alignment: center;
+            text: root.live ? root.display : "";
+            font-family: Type.face;
+            font-size: 21px;
+            font-weight: 700;
+            color: Lq.lcd-ink;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+    for d[j] in [-1, 1]: LqKey {
+        x: j == 0 ? 10px : parent.width / 2 + 3px;
+        y: 220px;
+        width: parent.width / 2 - 13px;
+        height: 46px;
+        enabled: root.live;
+        label: d < 0 ? "−" : "+";
+        clicked => { root.select(); root.turn(d * 10); }
+    }
+    // Lamp on top, name under it: two narrow keys keep the whole word.
+    for t[j] in [{ label: "QUICK", on: root.quick-on, c: Palette.edit }, { label: "PERFORM", on: root.pinned, c: Palette.amber }]: Pressable {
+        x: j == 0 ? 10px : parent.width / 2 + 3px;
+        y: 272px;
+        width: parent.width / 2 - 13px;
+        height: 44px;
+        enabled: root.live;
+        border-radius: 6px;
+        background: Lq.key;
+        clicked => {
+            if (j == 0) { root.quick(); } else { root.pin(); }
+        }
+        Led { x: (parent.width - self.width) / 2; y: 7px; on: t.on; tone: t.c; }
+        Text {
+            y: 20px;
+            width: parent.width;
+            height: 20px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            text: t.label;
+            font-family: Type.face;
+            font-size: 13px;
+            font-weight: t.on ? 800 : 600;
+            letter-spacing: 1px;
+            color: root.live ? Lq.key-ink : #555555;
+        }
+    }
+}
+
+// ---- The signal-flow panel (a synth): the map's tiles, the display, the picker's keys.
+
+// A tile of the map: a black key with the section's name, what it is set to and a small backlit
+// picture of it; the white lamp and edge when its section is open (and on the Q-Links).
+component FlowTile inherits Pressable {
+    in property <S4Tile> tile;
+    in property <bool> selected;
+    border-radius: 6px;
+    background: Lq.key;
+    border-width: root.selected ? 2px : 0px;
+    border-color: Lq.nav;
+    Rectangle {
+        y: parent.height - 3px;
+        height: 3px;
+        border-radius: 2px;
+        background: #000000;
+        opacity: 0.6;
+    }
+    Led { x: 11px; y: 13px; on: root.selected; tone: Lq.nav; }
+    Text {
+        x: 28px;
+        y: 5px;
+        width: 116px;
+        height: 26px;
+        text: root.tile.name;
+        font-family: Type.face;
+        font-size: 17px;
+        font-weight: 800;
+        letter-spacing: 1px;
+        color: Lq.key-ink;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    Text {
+        x: 11px;
+        y: 33px;
+        width: 133px;
+        height: 22px;
+        text: root.tile.value;
+        font-family: Type.face;
+        font-size: 14px;
+        font-weight: 600;
+        color: root.tile.dim ? #8a8a8a : Lq.print2;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    Rectangle {
+        x: 145px;
+        y: 12px;
+        width: 76px;
+        height: 40px;
+        border-radius: 4px;
+        background: Lq.lcd;
+        clip: true;
+        opacity: root.tile.dim ? 0.45 : 1.0;
+        Path {
+            width: 76px;
+            height: 40px;
+            viewbox-width: 76;
+            viewbox-height: 40;
+            commands: root.tile.fill;
+            fill: Lq.lcd-fill;
+        }
+        Path {
+            width: 76px;
+            height: 40px;
+            viewbox-width: 76;
+            viewbox-height: 40;
+            commands: root.tile.line;
+            stroke: Lq.lcd-ink;
+            stroke-width: 1.5px;
+        }
+    }
+}
+
+// A section's backlit display: its name, the drawing (a filled area, a faint second shape, a
+// marker line and the curve itself), texts on it, FM operators, and a line saying what it shows.
+component Scope inherits Rectangle {
+    in property <S4Sect> sect;
+    // The drawing's box inside the display (ui::s4 DRAW_W/H, OSC_W/H).
+    in property <length> draw-w;
+    in property <length> draw-h;
+    property <length> dx: 16px;
+    property <length> dy: 38px;
+    border-radius: 8px;
+    background: Lq.lcd;
+    border-width: 1px;
+    border-color: #000000;
+    clip: true;
+    // A faint grid: the middle line and quarters.
+    for k in 3: Rectangle {
+        x: root.dx + (k + 1) * root.draw-w / 4;
+        y: root.dy;
+        width: 1px;
+        height: root.draw-h;
+        background: Lq.lcd-grid;
+    }
+    Rectangle {
+        x: root.dx;
+        y: root.dy + root.draw-h / 2;
+        width: root.draw-w;
+        height: 1px;
+        background: Lq.lcd-grid;
+    }
+    Text {
+        x: 16px;
+        y: 8px;
+        width: parent.width - 32px;
+        height: 22px;
+        text: root.sect.title;
+        font-family: Type.face;
+        font-size: 15px;
+        font-weight: 700;
+        letter-spacing: 2px;
+        color: Lq.lcd-ink;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    Rectangle {
+        x: root.dx;
+        y: root.dy;
+        width: root.draw-w;
+        height: root.draw-h;
+        opacity: root.sect.dim ? 0.4 : 1.0;
+        Path {
+            width: root.draw-w;
+            height: root.draw-h;
+            viewbox-width: root.draw-w / 1px;
+            viewbox-height: root.draw-h / 1px;
+            commands: root.sect.fill;
+            fill: Lq.lcd-fill;
+        }
+        Path {
+            width: root.draw-w;
+            height: root.draw-h;
+            viewbox-width: root.draw-w / 1px;
+            viewbox-height: root.draw-h / 1px;
+            commands: root.sect.ghost;
+            stroke: Lq.lcd-dim;
+            stroke-width: 1.5px;
+        }
+        Path {
+            width: root.draw-w;
+            height: root.draw-h;
+            viewbox-width: root.draw-w / 1px;
+            viewbox-height: root.draw-h / 1px;
+            commands: root.sect.marker;
+            stroke: Lq.lcd-dim;
+            stroke-width: 1px;
+        }
+        Path {
+            width: root.draw-w;
+            height: root.draw-h;
+            viewbox-width: root.draw-w / 1px;
+            viewbox-height: root.draw-h / 1px;
+            commands: root.sect.line;
+            stroke: Lq.lcd-ink;
+            stroke-width: 2.5px;
+        }
+        for m in root.sect.marks: Text {
+            x: m.x * 1px;
+            y: m.y * 1px;
+            text: m.text;
+            font-family: Type.face;
+            font-size: 14px;
+            font-weight: 700;
+            color: Lq.lcd-dim;
+        }
+    }
+    // FM: the operators under the wave, modulators outlined, the carrier lit.
+    if root.sect.ops.length > 0: Rectangle {
+        x: root.dx;
+        y: root.dy + root.draw-h + 4px;
+        width: root.draw-w;
+        height: 96px;
+        Path {
+            width: root.draw-w;
+            height: 96px;
+            viewbox-width: root.draw-w / 1px;
+            viewbox-height: 96;
+            commands: root.sect.wires;
+            stroke: Lq.lcd-ink;
+            stroke-width: 2px;
+        }
+        for o in root.sect.ops: Rectangle {
+            x: o.x * 1px;
+            y: o.y * 1px;
+            width: o.size * 1px;
+            height: o.size * 1px;
+            border-radius: 4px;
+            border-width: 2px;
+            border-color: Lq.lcd-ink;
+            background: o.carrier ? Lq.lcd-ink : Lq.lcd;
+            Text {
+                text: o.label;
+                font-family: Type.face;
+                font-size: 15px;
+                font-weight: 800;
+                color: o.carrier ? Lq.lcd : Lq.lcd-ink;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        Text {
+            x: 0;
+            y: 0;
+            text: "OPERATORS";
+            font-family: Type.face;
+            font-size: 11px;
+            font-weight: 700;
+            letter-spacing: 2px;
+            color: Lq.lcd-dim;
+        }
+    }
+    Text {
+        x: 16px;
+        y: parent.height - 28px;
+        width: parent.width - 32px;
+        height: 20px;
+        text: root.sect.note;
+        font-family: Type.face;
+        font-size: 16px;
+        color: Lq.lcd-ink;
+        opacity: 0.75;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+// A key with its lamp on top and the name under it, for the oscillator's categories.
+component LedChip inherits Pressable {
+    in property <string> label;
+    in property <bool> on;
+    border-radius: 6px;
+    background: Lq.key;
+    Rectangle {
+        y: parent.height - 3px;
+        height: 3px;
+        border-radius: 2px;
+        background: #000000;
+        opacity: 0.6;
+    }
+    Led { x: (parent.width - self.width) / 2; y: 8px; on: root.on; }
+    Text {
+        x: 4px;
+        y: 22px;
+        width: parent.width - 8px;
+        height: parent.height - 26px;
+        text: root.label;
+        font-family: Type.face;
+        font-size: 15px;
+        font-weight: root.on ? 800 : 600;
+        color: Lq.key-ink;
+        opacity: root.on ? 1.0 : 0.82;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+// A wave key: its lamp, the wave drawn in a little backlit window, and its name.
+component WaveKey inherits Pressable {
+    in property <S4Opt> opt;
+    border-radius: 6px;
+    background: Lq.key;
+    Rectangle {
+        y: parent.height - 3px;
+        height: 3px;
+        border-radius: 2px;
+        background: #000000;
+        opacity: 0.6;
+    }
+    Led { x: 8px; y: 8px; on: root.opt.on; }
+    Rectangle {
+        x: (parent.width - 96px) / 2 + 6px;
+        y: 7px;
+        width: 96px;
+        height: 30px;
+        border-radius: 3px;
+        background: Lq.lcd;
+        clip: true;
+        Path {
+            width: 96px;
+            height: 30px;
+            viewbox-width: 96;
+            viewbox-height: 30;
+            commands: root.opt.path;
+            stroke: root.opt.on ? Lq.lcd-ink : #9a6a5c;
+            stroke-width: 1.5px;
+        }
+    }
+    Text {
+        x: 4px;
+        y: 40px;
+        width: parent.width - 8px;
+        height: parent.height - 44px;
+        text: root.opt.label;
+        font-family: Type.face;
+        font-size: 15px;
+        font-weight: root.opt.on ? 800 : 600;
+        color: Lq.key-ink;
+        opacity: root.opt.on ? 1.0 : 0.85;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+export component S4Panel inherits Rectangle {
+    // What the first tab shows beside its groups: "list", "drawbars" or "oscillator" (ui::s4 Layout.look).
+    in property <string> kind;
+    in property <string> title;
+    in property <string> playing;
+    in property <string> status;
+    in property <[S4Row]> cats;
+    in property <[S4Row]> items;
+    in property <[S4Group]> groups;
+    in property <[S4Bar]> bars;
+    in property <[S4Opt]> chips;
+    in property <[S4Opt]> osc-cats;
+    in property <[S4Opt]> waves;
+    in property <[S4Slider]> sliders;
+    // The tabs (the first is the kind's own page) and what the other tabs show, with each tab's
+    // height (index = tab).
+    in property <[string]> tabs;
+    in property <[S4Cell]> cells;
+    in property <[float]> page-heights;
+    in-out property <int> tab;
+    // A signal-flow panel ("flow"): the map, its wires (path commands, 1232 x 146), the sections,
+    // and the Q-Links row: what the four turn now, on page `page` of `pages`.
+    in property <[S4Tile]> tiles;
+    in property <string> wires;
+    in property <[S4Sect]> sects;
+    in property <[S4Slider]> knobs;
+    in property <int> page;
+    in property <int> pages;
+    callback page-flip();
+    callback set(int, float);
+    callback reset(int);
+    callback tab-chosen(string);
+    callback pick-cat(int);
+    callback pick(string);
+    callback done();
+    property <bool> flow: root.kind == "flow";
+    property <bool> samples: (root.kind == "oscillator" || root.flow) && root.cats.length > 0;
+    property <bool> main: root.tab == 0 && !root.flow;
+    property <bool> organ: root.kind == "drawbars";
+    // A signal-flow organ on its drawbars: the bars under the map, the tone display beside them.
+    property <bool> flow-bars: root.flow && root.tab == 0 && root.bars.length > 0;
+    // A signal-flow piano on its sounds (no oscillator chips): the lists fill the space under the map.
+    property <bool> flow-list: root.flow && root.tab == 0 && root.cats.length > 0 && root.chips.length == 0;
+    property <length> tab-w: 124px;
+    background: Lq.enamel;
+    TouchArea {}
+    Cheek { x: 0; height: parent.height; }
+    Cheek { x: parent.width - self.width; height: parent.height; }
+    if root.main && !root.organ && (root.cats.length > 0 || root.kind == "oscillator"): Well { x: 16px; y: 64px; width: 232px; height: root.height - 76px; }
+    if root.main && !root.organ: Well { x: 884px; y: 64px; width: 380px; height: root.height - 76px; }
+
+    // The header: which device and layer, the tabs, what it plays, a fetch in progress.
+    Rectangle {
+        height: 60px;
+        y: 0;
+        Text {
+            x: 24px;
+            width: 160px;
+            text: root.title;
+            font-family: Type.face;
+            font-size: 26px;
+            font-weight: 800;
+            font-italic: true;
+            letter-spacing: 1px;
+            color: Lq.print;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        for name[i] in root.tabs: LedKey {
+            visible: !root.flow;
+            x: 188px + i * root.tab-w;
+            y: 6px;
+            width: root.tab-w - 8px;
+            height: 48px;
+            label: name;
+            font-size: 16px;
+            on: i == root.tab;
+            lamp: Lq.nav;
+            clicked => {
+                root.tab = i;
+                // The organ's VOICING is a page of its own; every other tab after the first too.
+                root.tab-chosen(i == 0 ? "" : name);
+            }
+        }
+        Text {
+            x: root.flow ? 196px : 188px + root.tabs.length * root.tab-w + 8px;
+            width: max(0px, parent.width - 148px - self.x - 8px);
+            text: root.playing + (root.status != "" ? "   " + root.status : "");
+            font-family: Type.face;
+            font-size: 16px;
+            color: root.status != "" ? Lq.q : Lq.print2;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        LedKey {
+            x: parent.width - 140px;
+            y: 6px;
+            width: 120px;
+            height: 48px;
+            label: "Done";
+            lamp: Lq.nav;
+            clicked => { root.done(); }
+        }
+        Rectangle {
+            x: 16px;
+            y: parent.height - 1px;
+            width: parent.width - 32px;
+            height: 1px;
+            background: #000000;
+            opacity: 0.35;
+        }
+    }
+
+    // Piano (and the synth's samples): categories down the left, the category's sounds in the middle.
+    if root.main && root.cats.length > 0: Flickable {
+        x: 16px;
+        y: 64px;
+        width: 232px;
+        height: root.height - 76px;
+        content-height: root.cats.length * 58px + 16px;
+        for c[i] in root.cats: RowButton {
+            x: 10px;
+            y: 10px + i * 58px;
+            width: 212px;
+            height: 50px;
+            item: c;
+            clicked => { root.pick-cat(c.index); }
+        }
+    }
+    if root.main && root.cats.length > 0: Flickable {
+        x: 262px;
+        y: root.kind == "oscillator" ? 134px : 74px;
+        width: 608px;
+        height: root.height - (root.kind == "oscillator" ? 146px : 86px);
+        content-height: Math.ceil(root.items.length / 2) * 78px;
+        for it[i] in root.items: RowButton {
+            x: mod(i, 2) * 308px;
+            y: floor(i / 2) * 78px;
+            width: 298px;
+            height: 68px;
+            tile: true;
+            item: it;
+            clicked => { root.pick(it.id); }
+        }
+    }
+
+    // Organ: the nine drawbars across the whole page, in a black insert.
+    if root.main && root.organ: Rectangle {
+        x: 72px;
+        y: 76px;
+        width: 1136px;
+        height: 572px;
+        border-radius: 12px;
+        background: Lq.insert;
+    }
+    if root.main && root.organ: Rectangle {
+        y: 76px + 12px;
+        for b[i] in root.bars: Drawbar {
+            x: 96px + i * 120px + (i >= 2 ? 24px : 0px);
+            y: 0;
+            width: 104px;
+            height: 30px + 460px + 40px;
+            bar: b;
+            set(p, v) => { root.set(p, v); }
+        }
+    }
+
+    // Synth: the oscillator's type across the top, its categories down the left, the waves.
+    if root.main && root.kind == "oscillator": Rectangle {
+        x: 0;
+        y: 60px;
+        width: 880px;
+        height: root.height - 60px;
+        for c[i] in root.chips: LedKey {
+            x: 262px + i * 122px;
+            y: 12px;
+            width: 114px;
+            height: 54px;
+            label: c.label;
+            on: c.on;
+            clicked => { root.set(c.param, c.value); }
+        }
+        if !root.samples: Rectangle {
+            x: 16px;
+            width: 232px;
+            for c[i] in root.osc-cats: LedKey {
+                x: 10px;
+                y: 14px + i * 60px;
+                width: 212px;
+                height: 54px;
+                label: c.label;
+                on: c.on;
+                clicked => { root.set(c.param, c.value); }
+            }
+        }
+        if !root.samples: Rectangle {
+            x: 262px;
+            y: 80px;
+            width: 608px;
+            height: parent.height - 92px;
+            for w[i] in root.waves: LedKey {
+                x: mod(i, 3) * 204px;
+                y: floor(i / 3) * 66px;
+                width: 196px;
+                height: 58px;
+                label: w.label;
+                on: w.on;
+                clicked => { root.set(w.param, w.value); }
+            }
+        }
+    }
+
+    // The settings column on the right (not on the organ: its settings are on VOICING).
+    if root.main && !root.organ: Flickable {
+        x: 884px;
+        y: 64px;
+        width: 380px;
+        height: root.height - 76px;
+        content-height: col.preferred-height + 24px;
+        col := VerticalLayout {
+            x: 12px;
+            y: 12px;
+            width: 356px;
+            spacing: 14px;
+            alignment: start;
+            for s in root.sliders: KnobView {
+                s: s;
+                set(p, v) => { root.set(p, v); }
+                reset(p) => { root.reset(p); }
+            }
+            for g in root.groups: GroupView {
+                group: g;
+                set(p, v, p2, v2) => {
+                    root.set(p, v);
+                    if (p2 >= 0) { root.set(p2, v2); }
+                }
+            }
+        }
+    }
+
+    // Any other tab: its groups and knobs in three columns.
+    if !root.main && !root.flow: Flickable {
+        x: 0;
+        y: 60px;
+        width: root.width;
+        height: root.height - 60px;
+        content-height: (root.page-heights[root.tab] + 24) * 1px;
+        for c in root.cells: Rectangle {
+            visible: c.tab == root.tab;
+            x: 24px + c.col * 416px;
+            y: 12px + c.y * 1px;
+            width: 400px;
+            height: c.is-group ? gv.height : kv.height;
+            gv := GroupView {
+                visible: c.is-group;
+                width: parent.width;
+                group: c.group;
+                set(p, v, p2, v2) => {
+                    root.set(p, v);
+                    if (p2 >= 0) { root.set(p2, v2); }
+                }
+            }
+            kv := KnobView {
+                visible: !c.is-group;
+                width: parent.width;
+                s: c.slider;
+                set(p, v) => { root.set(p, v); }
+                reset(p) => { root.reset(p); }
+            }
+        }
+    }
+
+    // ---- Signal flow: the map, the open section, the Q-Links row.
+    if root.flow: Rectangle {
+        x: 24px;
+        y: 68px;
+        width: 1232px;
+        height: 146px;
+        Path {
+            width: 1232px;
+            height: 146px;
+            viewbox-width: 1232;
+            viewbox-height: 146;
+            commands: root.wires;
+            stroke: Lq.wire;
+            stroke-width: 2.5px;
+        }
+        for t in root.tiles: FlowTile {
+            x: t.col * 251px;
+            y: t.lane * 82px;
+            width: 227px;
+            height: 64px;
+            tile: t;
+            selected: t.tab == root.tab;
+            clicked => {
+                root.tab = t.tab;
+                root.tab-chosen(t.tab == 0 ? "" : t.name);
+            }
+        }
+    }
+    // The drawbars under the map, in a black insert (ui::s4 BARS_FLOW mirrors this for multi-touch).
+    if root.flow-bars: Rectangle {
+        x: 12px;
+        y: 226px;
+        width: 856px;
+        height: 430px;
+        border-radius: 10px;
+        background: Lq.insert;
+    }
+    // The drawbars under the map (ui::s4 BARS_FLOW mirrors this for multi-touch).
+    if root.flow-bars: Rectangle {
+        x: 0;
+        y: 228px;
+        for b[i] in root.bars: Drawbar {
+            x: 24px + i * 92px + (i >= 2 ? 12px : 0px);
+            y: 0;
+            width: 84px;
+            height: 30px + 350px + 40px;
+            track: 350px;
+            bar: b;
+            set(p, v) => { root.set(p, v); }
+        }
+    }
+    if root.flow-list: Flickable {
+        x: 24px;
+        y: 226px;
+        width: 232px;
+        height: 430px;
+        content-height: root.cats.length * 58px;
+        for c[i] in root.cats: RowButton {
+            x: 0;
+            y: i * 58px;
+            width: 232px;
+            height: 50px;
+            item: c;
+            clicked => { root.pick-cat(c.index); }
+        }
+    }
+    if root.flow-list: Flickable {
+        x: 268px;
+        y: 226px;
+        width: 988px;
+        height: 430px;
+        content-height: Math.ceil(root.items.length / 3) * 78px;
+        for it[i] in root.items: RowButton {
+            x: mod(i, 3) * 334px;
+            y: floor(i / 3) * 78px;
+            width: 320px;
+            height: 68px;
+            tile: true;
+            item: it;
+            clicked => { root.pick(it.id); }
+        }
+    }
+    for sc in root.sects: Rectangle {
+        visible: root.flow && sc.tab == root.tab && sc.kind != "list";
+        property <bool> bars: sc.kind == "drawbars";
+        // No keys beside the display (ui::s4 WIDE_W): it takes the whole width.
+        property <bool> wide: sc.kind != "osc" && !self.bars && sc.groups.length == 0;
+        Scope {
+            x: parent.bars ? 880px : 24px;
+            y: 226px;
+            width: sc.kind == "osc" ? 360px : (parent.bars ? 376px : (parent.wide ? 1232px : 540px));
+            height: parent.bars ? 196px : 290px;
+            sect: sc;
+            draw-w: sc.kind == "osc" ? 328px : (parent.bars ? 344px : (parent.wide ? 1200px : 508px));
+            draw-h: sc.kind == "osc" && sc.ops.length > 0 ? 132px : (parent.bars ? 120px : 220px);
+        }
+        // The section's keys.
+        if sc.kind != "osc": Flickable {
+            x: parent.bars ? 880px : 580px;
+            y: parent.bars ? 434px : 226px;
+            width: parent.bars ? 376px : 676px;
+            height: parent.bars ? 222px : 290px;
+            content-height: keys.preferred-height;
+            keys := VerticalLayout {
+                spacing: 12px;
+                alignment: start;
+                for g in sc.groups: GroupView {
+                    group: g;
+                    set(p, v, p2, v2) => {
+                        root.set(p, v);
+                        if (p2 >= 0) { root.set(p2, v2); }
+                    }
+                }
+            }
+        }
+        // The oscillator's picker: its type, its categories and their waves, each drawn; or,
+        // playing samples, their categories and the samples.
+        if sc.kind == "osc": Rectangle {
+            x: 400px;
+            y: 226px;
+            width: 856px;
+            height: 290px;
+            for c[i] in root.chips: LedKey {
+                x: i * (parent.width + 8px) / max(1, root.chips.length);
+                y: 0;
+                width: (parent.width + 8px) / max(1, root.chips.length) - 8px;
+                height: 56px;
+                label: c.label;
+                on: c.on;
+                clicked => { root.set(c.param, c.value); }
+            }
+            if !root.samples: Rectangle {
+                x: 0;
+                y: 64px;
+                height: 56px;
+                for c[i] in root.osc-cats: LedChip {
+                    x: i * (parent.width + 6px) / max(1, root.osc-cats.length);
+                    width: (parent.width + 6px) / max(1, root.osc-cats.length) - 6px;
+                    height: 56px;
+                    label: c.label;
+                    on: c.on;
+                    clicked => { root.set(c.param, c.value); }
+                }
+            }
+            if !root.samples: Flickable {
+                x: 0;
+                y: 132px;
+                height: 158px;
+                content-height: Math.ceil(root.waves.length / 6) * 82px;
+                for w[i] in root.waves: WaveKey {
+                    x: mod(i, 6) * (parent.width + 8px) / 6;
+                    y: floor(i / 6) * 82px;
+                    width: (parent.width + 8px) / 6 - 8px;
+                    height: 74px;
+                    opt: w;
+                    clicked => { root.set(w.param, w.value); }
+                }
+            }
+            if root.samples: Flickable {
+                x: 0;
+                y: 64px;
+                width: 220px;
+                height: 226px;
+                content-height: root.cats.length * 56px;
+                for c[i] in root.cats: RowButton {
+                    x: 0;
+                    y: i * 56px;
+                    width: 220px;
+                    height: 50px;
+                    item: c;
+                    clicked => { root.pick-cat(c.index); }
+                }
+            }
+            if root.samples: Flickable {
+                x: 232px;
+                y: 64px;
+                width: 624px;
+                height: 226px;
+                content-height: Math.ceil(root.items.length / 2) * 76px;
+                for it[i] in root.items: RowButton {
+                    x: mod(i, 2) * 316px;
+                    y: floor(i / 2) * 76px;
+                    width: 308px;
+                    height: 68px;
+                    tile: true;
+                    item: it;
+                    clicked => { root.pick(it.id); }
+                }
+            }
+        }
+    }
+    // The four Q-Links, in their order on the instrument; with a Page key when the section has
+    // more than four.
+    // On the drawbars the bars carry their Q badges: the Page key alone, under the model.
+    if root.flow-bars && root.pages > 1: Pressable {
+        x: 880px;
+        y: 600px;
+        width: 376px;
+        height: 56px;
+        border-radius: 6px;
+        background: Lq.key;
+        clicked => { root.page-flip(); }
+        Text {
+            x: 16px;
+            height: parent.height;
+            text: "Q-LINK PAGE";
+            font-family: Type.face;
+            font-size: 13px;
+            font-weight: 700;
+            letter-spacing: 2px;
+            color: Lq.print2;
+            vertical-alignment: center;
+        }
+        Text {
+            x: parent.width - 150px;
+            width: 70px;
+            height: parent.height;
+            text: (root.page + 1) + "/" + root.pages;
+            font-family: Type.face;
+            font-size: 24px;
+            font-weight: 800;
+            color: Lq.key-ink;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        for p[i] in root.pages: Led {
+            x: parent.width - 74px + i * 18px;
+            y: (parent.height - self.height) / 2;
+            on: i == root.page;
+            tone: Lq.nav;
+        }
+    }
+    if root.flow && !root.flow-bars && !root.flow-list: Rectangle {
+        x: 24px;
+        y: 528px;
+        width: 1232px;
+        height: 128px;
+        property <length> room: root.pages > 1 ? 1232px - 108px : 1232px;
+        for k[i] in root.knobs: KnobView {
+            x: i * (parent.room + 12px) / 4;
+            y: 0;
+            width: (parent.room + 12px) / 4 - 12px;
+            s: k;
+            set(p, v) => { root.set(p, v); }
+            reset(p) => { root.reset(p); }
+        }
+        if root.pages > 1: Pressable {
+            x: parent.width - 96px;
+            width: 96px;
+            height: 128px;
+            border-radius: 6px;
+            background: Lq.key;
+            clicked => { root.page-flip(); }
+            Text {
+                y: 14px;
+                width: parent.width;
+                height: 20px;
+                text: "PAGE";
+                font-family: Type.face;
+                font-size: 13px;
+                font-weight: 700;
+                letter-spacing: 2px;
+                color: Lq.print2;
+                horizontal-alignment: center;
+            }
+            Text {
+                y: 44px;
+                width: parent.width;
+                height: 40px;
+                text: (root.page + 1) + "/" + root.pages;
+                font-family: Type.face;
+                font-size: 30px;
+                font-weight: 800;
+                color: Lq.key-ink;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            for p[i] in root.pages: Led {
+                x: (parent.width - root.pages * 18px) / 2 + i * 18px + 4px;
+                y: 98px;
+                on: i == root.page;
+                tone: Lq.nav;
+            }
+        }
+    }
+}

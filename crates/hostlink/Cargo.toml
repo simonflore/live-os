@@ -1,0 +1,12 @@
+[package]
+name = "hostlink"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+libc = "0.2"
+vst2 = { path = "../vst2" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1"

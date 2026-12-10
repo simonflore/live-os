@@ -1,0 +1,10 @@
+[package]
+name = "livetile"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+description = "The \"Live OS\" page inside the stock MPC app: start the live system, and switch its start at power-on"
+
+[dependencies]
+resvg = { version = "0.49", default-features = false, features = ["text"] }

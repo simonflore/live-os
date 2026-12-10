@@ -1,0 +1,12 @@
+.DS_Store
+/target/
+/build/
+# Nothing of Akai's: firmware, dumps, images, binaries
+/dumps/
+/firmware/
+*.img
+*.ext4
+*.squashfs
+tools/hw/build/
+.claude/worktrees/
+dist/

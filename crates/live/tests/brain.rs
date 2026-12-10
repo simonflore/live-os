@@ -1,0 +1,3473 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Gigmeister
+//! The brain without hardware: fake hosts, a recorded output.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use engine::leds::Led;
+use hostlink::ctl::{Param, Req, Resp};
+use live::zone::Zone;
+use live::brain::{Brain, FromRender, Hosts, Out, Paths, SlotStatus, ToRender};
+use rig::proto::Cmd;
+use setlist::{EndRule, Entry, Position, Program, Set, Song, Step, Wire};
+use vst2::PluginState;
+
+#[derive(Default)]
+struct FakeHosts {
+    slots: HashMap<usize, (PathBuf, PluginState)>,
+    params: HashMap<usize, Vec<f32>>,
+    programs: HashMap<usize, i32>,
+    /// MB the system has with no sounds; each sound takes 500. None: memory unknown.
+    mem: Option<u64>,
+    /// Resident memory per slot, MB, as the tests set it.
+    rss: HashMap<usize, u64>,
+    restarts: Vec<usize>,
+    /// Slots told to take another sound in place (a device recalling a step's preset).
+    set_states: Vec<usize>,
+    /// The environment each slot's host was last started with.
+    envs: HashMap<usize, Vec<(String, String)>>,
+    /// Tempos told to each slot, in order.
+    tempos: Vec<(usize, f64)>,
+    /// Parameter names per slot where a test needs real ones ("P0"... otherwise).
+    names: HashMap<usize, Vec<String>>,
+    /// Devices' query answers (`rig::s4demo`), by slot.
+    demos: HashMap<usize, rig::s4demo::Demo>,
+    /// Where a test wants the order of host calls and renders: shared with `Rec::log`.
+    log: Option<Rc<RefCell<Vec<String>>>>,
+    /// Hosts start as a real one does, still loading (unreachable) until a test lets them in.
+    slow_start: bool,
+    loading: std::collections::HashSet<usize>,
+}
+
+impl Hosts for FakeHosts {
+    fn assign_with(&mut self, slot: usize, plugin: &Path, state: &PluginState, env: &[(String, String)]) {
+        self.envs.insert(slot, env.to_vec());
+        if let Some((_, k)) = env.iter().find(|(k, _)| k == "PLUGIN_DEVICE").filter(|(_, k)| k != "fx") {
+            self.demos.insert(slot, rig::s4demo::Demo::new(k, "A"));
+        }
+        self.assign(slot, plugin, state);
+    }
+    fn assign(&mut self, slot: usize, plugin: &Path, state: &PluginState) {
+        if self.slow_start {
+            self.loading.insert(slot);
+        }
+        self.slots.insert(slot, (plugin.to_path_buf(), state.clone()));
+        let p = if state.params.is_empty() { vec![0.5; 6] } else { state.params.iter().map(|&(_, v)| v).collect() };
+        self.params.insert(slot, p);
+        self.programs.insert(slot, state.program);
+    }
+    fn release(&mut self, slot: usize) {
+        self.slots.remove(&slot);
+    }
+    fn remember(&mut self, slot: usize, state: &PluginState) {
+        if let Some(e) = self.slots.get_mut(&slot) {
+            e.1 = state.clone(); // what a restart would load
+        }
+    }
+    fn status(&self, slot: usize) -> SlotStatus {
+        if self.loading.contains(&slot) {
+            SlotStatus::Loading
+        } else if self.slots.contains_key(&slot) {
+            SlotStatus::Ok
+        } else {
+            SlotStatus::Empty
+        }
+    }
+    fn rss_mb(&self, slot: usize) -> Option<u64> {
+        self.rss.get(&slot).copied()
+    }
+    fn restart(&mut self, slot: usize) {
+        self.restarts.push(slot);
+        let state = self.slots[&slot].1.clone();
+        self.programs.insert(slot, state.program); // comes back with what it was told to remember
+        self.rss.insert(slot, 600);
+    }
+    fn mem_free_mb(&self) -> Option<u64> {
+        self.mem.map(|m| m.saturating_sub(500 * self.slots.len() as u64))
+    }
+    fn call(&mut self, slot: usize, req: Req) -> Option<Resp> {
+        if let (Some(log), Req::GetState) = (&self.log, &req) {
+            log.borrow_mut().push(format!("get state {slot}"));
+        }
+        if self.loading.contains(&slot) {
+            return None; // its control socket is not up yet
+        }
+        let params = self.params.get_mut(&slot)?;
+        let names = self.names.get(&slot).cloned().unwrap_or_default();
+        let param = |i: usize, v: f32| {
+            let name = names.get(i).cloned().unwrap_or(format!("P{i}"));
+            let display = if name == "Rotary Speed" { ["Slow", "Fast", "Stop"][((v * 3.0) as usize).min(2)].to_string() } else { format!("{:.0}", v * 100.0) };
+            Param { index: i as i32, name, value: v, display, label: "%".into() }
+        };
+        if let Some(d) = self.demos.get_mut(&slot) {
+            match &req {
+                Req::Query { q } => return Some(Resp::Answer { json: d.answer(q) }),
+                Req::SetParam { index, value } if *index as usize >= params.len() => {
+                    d.set(*index, *value);
+                    return Some(Resp::Param { param: Param { index: *index, name: String::new(), value: *value, display: String::new(), label: String::new() } });
+                }
+                _ => {}
+            }
+        }
+        Some(match req {
+            Req::Info => Resp::Info { name: "Fake".into(), num_params: params.len() as i32, num_programs: 3, program: self.programs[&slot], program_name: format!("Preset {}", self.programs[&slot]) },
+            Req::Params { first, count } => Resp::Params { params: (first as usize..(first + count) as usize).filter(|&i| i < params.len()).map(|i| param(i, params[i])).collect() },
+            Req::Nudge { index, delta } => {
+                let v = &mut params[index as usize];
+                *v = (*v + delta).clamp(0.0, 1.0);
+                Resp::Param { param: param(index as usize, *v) }
+            }
+            Req::SetParam { index, value } => {
+                params[index as usize] = value;
+                Resp::Param { param: param(index as usize, value) }
+            }
+            Req::SetProgram { index } => {
+                self.programs.insert(slot, index);
+                Resp::Ok
+            }
+            Req::SetState { state } => {
+                self.programs.insert(slot, state.program);
+                if !state.params.is_empty() {
+                    *params = state.params.iter().map(|&(_, v)| v).collect();
+                }
+                self.set_states.push(slot);
+                Resp::Ok
+            }
+            Req::GetState => Resp::State { state: PluginState { program: self.programs[&slot], chunk: None, params: params.iter().enumerate().map(|(i, &v)| (i as i32, v)).collect() } },
+            Req::Programs => Resp::Programs { names: vec!["A".into(), "B".into(), "C".into()] },
+            Req::Tempo { bpm } => {
+                self.tempos.push((slot, bpm));
+                Resp::Ok
+            }
+            _ => Resp::Ok,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Rec {
+    render: Vec<ToRender>,
+    din: Vec<Vec<u8>>,
+    leds: Vec<Led>,
+    log: Option<Rc<RefCell<Vec<String>>>>,
+    /// Messages to USB MIDI devices (`Out::midi` past DIN): port and bytes.
+    usb: Vec<(u8, Vec<u8>)>,
+}
+
+impl Out for Rec {
+    fn render(&mut self, c: ToRender) {
+        if let (Some(log), ToRender::Current(m)) = (&self.log, &c) {
+            log.borrow_mut().push(format!("current {m:b}"));
+        }
+        self.render.push(c);
+    }
+    fn din(&mut self, b: &[u8]) {
+        self.din.push(b.to_vec());
+    }
+    fn led(&mut self, l: Led) {
+        self.leds.push(l);
+    }
+    fn midi(&mut self, port: u8, b: &[u8]) {
+        if port == live::zone::PORT_DIN {
+            self.din(b);
+        } else {
+            self.usb.push((port, b.to_vec()));
+        }
+    }
+}
+
+impl Rec {
+    fn last_current(&self) -> Option<u64> {
+        self.render.iter().rev().find_map(|c| if let ToRender::Current(m) = c { Some(*m) } else { None })
+    }
+}
+
+fn step(id: &str, name: &str, pc: u8) -> Step {
+    Step { step_id: id.into(), name: Some(name.into()), program: Some(Program { label: format!("A:{pc}"), wire: Some(Wire { channel: Some(2), msb: Some(0), lsb: Some(0), pc }) }) }
+}
+
+fn song(id: &str, steps: &[(&str, &str, u8)]) -> Song {
+    Song {
+        entry_id: format!("e-{id}"),
+        song_id: id.into(),
+        title: format!("Song {id}"),
+        key: None,
+        tempo: None,
+        meter: None,
+        count_in_bars: None,
+        end_rule: EndRule::Stop,
+        steps: steps.iter().map(|&(i, n, p)| step(i, n, p)).collect(),
+        step_sequence: steps.iter().map(|&(i, _, _)| i.to_string()).collect(),
+        program: None,
+        chords: None,
+        section_marker: None,
+        group: None,
+        medley_override: None,
+    }
+}
+
+fn set() -> Set {
+    Set {
+        format: 1,
+        setlist_id: "set".into(),
+        name: "Test".into(),
+        date: None,
+        synced_at: None,
+        medley_mode: false,
+        device: "Keys".into(),
+        entries: vec![
+            Entry::Song(song("s1", &[("v", "Verse", 10), ("c", "Chorus", 11)])),
+            Entry::Song(song("s2", &[("x", "Intro", 20)])),
+            Entry::Song(song("s3", &[("y", "Intro", 30)])),
+        ],
+    }
+}
+
+fn brain(dir: &Path) -> Brain {
+    let plugins = dir.join("plugins");
+    std::fs::create_dir_all(&plugins).unwrap();
+    Brain::new(Paths { sounds: dir.join("sounds"), plugins, set: dir.join("setlist.json") }, set(), Position::start())
+}
+
+fn tmp(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("live-brain-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+#[test]
+fn a_new_layer_plays_on_its_step_and_on_steps_without_their_own() {
+    let d = tmp("layer");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    assert_eq!(o.last_current(), Some(0), "nothing plays before a sound is added");
+    assert!(o.din.is_empty(), "the setlist's program changes are not sent: an outside instrument is a MIDI out layer now");
+
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    let m = o.last_current().unwrap();
+    assert_eq!(m.count_ones(), 1);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.layers.len(), 1);
+    assert_eq!(v.knobs.len(), 4, "the first page of four parameters");
+    assert_eq!(v.pages, 2);
+
+    // Chorus has no sounds of its own: it plays the verse's.
+    b.surface(FromRender::Next, &mut h, &mut o);
+    assert_eq!(o.last_current(), Some(m));
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.shared_from.as_deref(), Some("Verse"));
+}
+
+#[test]
+fn usb_pairs_follow_the_mixer_sounds_then_line_in_reverb_and_delay() {
+    use live::brain::{USB_DELAY, USB_LINE, USB_NONE, USB_REVERB};
+    let d = tmp("usb-strips");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Organ".into() }, &mut h, &mut o);
+    let m = o.last_current().unwrap();
+    let strips = o.render.iter().rev().find_map(|c| if let ToRender::UsbStrips(s) = c { Some(*s) } else { None }).expect("told");
+    let slots: Vec<u8> = (0..64).filter(|i| m & (1 << i) != 0).map(|i| i as u8).collect();
+    assert_eq!(slots.len(), 2);
+    let mut sounds = strips[..2].to_vec();
+    sounds.sort_unstable();
+    assert_eq!(sounds, slots, "the two sounds first");
+    assert_eq!(&strips[2..5], &[USB_LINE, USB_REVERB, USB_DELAY]);
+    assert!(strips[5..].iter().all(|&s| s == USB_NONE), "no racks in this rig: {strips:?}");
+}
+
+#[test]
+fn the_loading_message_goes_once_the_sound_is_in() {
+    let d = tmp("loading-msg");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.message.ends_with(" loading"), "{}", v.message);
+    b.poll_hosts(&mut h); // the fake host is in at once
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.message, "", "seen 9 Dec: \"Stage Organ loading\" stayed after the organ was in");
+}
+
+#[test]
+fn own_sounds_copies_and_edits_stay_on_that_step() {
+    let d = tmp("own");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    let verse = o.last_current().unwrap();
+    b.command(Cmd::Next, &mut h, &mut o);
+    b.command(Cmd::OwnSounds, &mut h, &mut o);
+    assert_eq!(o.last_current().unwrap(), verse, "the copy shares the verse's slot until its sound changes");
+    assert_eq!(h.slots.len(), 1);
+    b.command(Cmd::Level { delta_db: -3.0 }, &mut h, &mut o);
+    assert_eq!(h.slots.len(), 1, "a level is the step's own, not the plugin's: still shared");
+    b.command(Cmd::Screen { name: "sound".into() }, &mut h, &mut o);
+    b.surface(FromRender::Knob { knob: 1, delta: 10 }, &mut h, &mut o);
+    let chorus = o.last_current().unwrap();
+    assert_ne!(chorus, verse, "a knob turn gives the chorus its own slot");
+    assert_eq!(h.slots.len(), 2);
+    let cs = chorus.trailing_zeros() as usize;
+    let vs = verse.trailing_zeros() as usize;
+    assert!((h.params[&cs][0] - 0.55).abs() < 1e-4);
+    assert!((h.params[&vs][0] - 0.5).abs() < 1e-4, "the verse is untouched");
+}
+
+#[test]
+fn edits_are_saved_and_come_back() {
+    let d = tmp("save");
+    {
+        let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+        let mut b = brain(&d);
+        b.start(&mut h, &mut o);
+        b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+        b.command(Cmd::Screen { name: "sound".into() }, &mut h, &mut o);
+        b.surface(FromRender::Knob { knob: 2, delta: -20 }, &mut h, &mut o);
+        b.command(Cmd::Zone { lo: 48, hi: 60 }, &mut h, &mut o);
+        b.tick(&mut h, Instant::now() + Duration::from_secs(3));
+    }
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    let s = o.last_current().unwrap().trailing_zeros() as usize;
+    assert!((h.slots[&s].1.params[1].1 - 0.4).abs() < 1e-4, "the tweak is back");
+    assert!(o.render.contains(&ToRender::Zone { slot: s as u8, zone: Zone { lo: 48, hi: 60, ..Zone::default() } }));
+}
+
+#[test]
+fn a_restarted_host_comes_back_with_the_last_saved_sound() {
+    let d = tmp("remember");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::Screen { name: "sound".into() }, &mut h, &mut o);
+    b.surface(FromRender::Knob { knob: 1, delta: 20 }, &mut h, &mut o);
+    b.tick(&mut h, Instant::now() + Duration::from_secs(3));
+    let s = *h.slots.keys().next().unwrap();
+    assert!((h.slots[&s].1.params[0].1 - 0.6).abs() < 1e-4, "the host's restart state follows the autosave");
+}
+
+#[test]
+fn zone_learn_takes_the_next_two_keys() {
+    let d = tmp("learn");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Pad".into() }, &mut h, &mut o);
+    b.surface(FromRender::Button { button: engine::controls::Button::KeyRanges, down: true }, &mut h, &mut o);
+    b.surface(FromRender::Key(72), &mut h, &mut o);
+    b.surface(FromRender::Key(60), &mut h, &mut o);
+    let s = o.last_current().unwrap().trailing_zeros() as u8;
+    assert_eq!(o.render.iter().rev().find(|c| matches!(c, ToRender::Zone { .. })), Some(&ToRender::Zone { slot: s, zone: Zone { lo: 60, hi: 72, ..Zone::default() } }));
+    assert!(!b.take_view(&h, &[], 0.0, 0.0, true).unwrap().learning);
+}
+
+#[test]
+fn songs_out_of_reach_are_let_go() {
+    let d = tmp("letgo");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    assert_eq!(h.slots.len(), 1);
+    b.command(Cmd::Goto { song: 2, step: 0 }, &mut h, &mut o);
+    assert_eq!(h.slots.len(), 0, "song 1 is two songs back: its host is released");
+    b.command(Cmd::Goto { song: 0, step: 0 }, &mut h, &mut o);
+    assert_eq!(h.slots.len(), 1, "and comes back, from its saved file");
+}
+
+#[test]
+fn the_song_just_played_stays_warm_for_its_tail_and_going_back() {
+    let d = tmp("warm");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    assert_eq!(h.slots.len(), 1, "song 1 is one back: still loaded, so its tail rings out");
+    assert!(!o.render.iter().any(|c| matches!(c, ToRender::Silence { .. })), "and nothing cut it");
+}
+
+#[test]
+fn low_memory_lets_go_of_the_song_before() {
+    let d = tmp("lowmem");
+    let mut h = FakeHosts { mem: Some(650), ..Default::default() };
+    let mut o = Rec::default();
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    assert_eq!(h.slots.len(), 1, "kept at first");
+    b.tick(&mut h, Instant::now());
+    assert_eq!(h.slots.len(), 0, "150 MB free is too little: the song before goes");
+    b.command(Cmd::Goto { song: 0, step: 0 }, &mut h, &mut o);
+    assert_eq!(h.slots.len(), 1, "and comes back from its file");
+}
+
+#[test]
+fn a_sound_that_does_not_fit_is_refused_not_loaded() {
+    let d = tmp("nomem");
+    let mut h = FakeHosts { mem: Some(700), ..Default::default() };
+    let mut o = Rec::default();
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Organ".into() }, &mut h, &mut o);
+    assert_eq!(h.slots.len(), 1, "200 MB free: no second sound");
+}
+
+/// Seen 9 Dec: a MeowSynth (about 50 MB) was refused on the song being played with 395 MB
+/// free, under a flat 500 MB rule. A sound is refused only when what its plugin takes would
+/// leave too little.
+#[test]
+fn a_small_sound_fits_where_a_flat_rule_refused_it() {
+    let d = tmp("smallmem");
+    let mut h = FakeHosts { mem: Some(900), ..Default::default() };
+    let mut o = Rec::default();
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Synth".into() }, &mut h, &mut o);
+    let first = *h.slots.keys().next().unwrap();
+    h.rss.insert(first, 50);
+    assert_eq!(h.mem_free_mb(), Some(400));
+    b.command(Cmd::AddLayer { plugin: "Synth".into() }, &mut h, &mut o);
+    assert_eq!(h.slots.len(), 2, "400 MB free and a Synth takes 50: it fits");
+}
+
+#[test]
+fn untouched_songs_write_no_file() {
+    let d = tmp("untouched");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::Goto { song: 2, step: 0 }, &mut h, &mut o);
+    b.save_all(&mut h);
+    assert!(std::fs::read_dir(d.join("sounds")).map_or(true, |r| r.count() == 0));
+}
+
+#[test]
+fn pads_pick_sounds_only_on_the_sound_page() {
+    let d = tmp("pads");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "A".into() }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "B".into() }, &mut h, &mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().selected, 1);
+    b.surface(FromRender::Pad { pad: 1, velocity: 100 }, &mut h, &mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().selected, 1, "perform page: pads are left alone");
+    b.command(Cmd::Screen { name: "sound".into() }, &mut h, &mut o);
+    b.surface(FromRender::Pad { pad: 1, velocity: 100 }, &mut h, &mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().selected, 0);
+}
+
+#[test]
+fn qlinks_on_stage_reach_only_pinned_parameters() {
+    let d = tmp("pin");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "A".into() }, &mut h, &mut o);
+    let slot = *h.slots.keys().next().unwrap();
+    // Perform page, nothing pinned: a Q-Link turn changes nothing.
+    b.surface(FromRender::Knob { knob: 2, delta: 10 }, &mut h, &mut o);
+    assert_eq!(h.params[&slot][1], 0.5);
+    // Sound page: SHIFT + touch Q2 without turning pins parameter 1 to Perform Q2.
+    b.command(Cmd::Screen { name: "sound".into() }, &mut h, &mut o);
+    b.surface(FromRender::Button { button: engine::controls::Button::Shift, down: true }, &mut h, &mut o);
+    b.surface(FromRender::KnobTouch { knob: 2, down: true }, &mut h, &mut o);
+    b.surface(FromRender::KnobTouch { knob: 2, down: false }, &mut h, &mut o);
+    b.surface(FromRender::Button { button: engine::controls::Button::Shift, down: false }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.pinned, [false, true, false, false]);
+    assert_eq!(v.perform[1].display, "50 %");
+    // A fine turn with SHIFT held is not a pin.
+    b.surface(FromRender::Button { button: engine::controls::Button::Shift, down: true }, &mut h, &mut o);
+    b.surface(FromRender::KnobTouch { knob: 3, down: true }, &mut h, &mut o);
+    b.surface(FromRender::Knob { knob: 3, delta: 1 }, &mut h, &mut o);
+    b.surface(FromRender::KnobTouch { knob: 3, down: false }, &mut h, &mut o);
+    b.surface(FromRender::Button { button: engine::controls::Button::Shift, down: false }, &mut h, &mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().pinned, [false, true, false, false]);
+    // Back on stage: Q2 turns the pinned parameter, Q1 nothing.
+    b.command(Cmd::Screen { name: "perform".into() }, &mut h, &mut o);
+    b.surface(FromRender::Knob { knob: 2, delta: 10 }, &mut h, &mut o);
+    b.surface(FromRender::Knob { knob: 1, delta: 10 }, &mut h, &mut o);
+    assert!(h.params[&slot][1] > 0.5);
+    assert_eq!(h.params[&slot][0], 0.5);
+    // Saved with the song.
+    b.save_all(&mut h);
+    let file = std::fs::read_to_string(std::fs::read_dir(d.join("sounds")).unwrap().next().unwrap().unwrap().path()).unwrap();
+    assert!(file.contains("\"perform\""), "{file}");
+}
+
+#[test]
+fn on_stage_pads_pick_the_steps_of_the_song() {
+    let d = tmp("padsteps");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    // Pad 2 = step 2 (Chorus).
+    b.surface(FromRender::Pad { pad: 2, velocity: 90 }, &mut h, &mut o);
+    assert_eq!(b.position(), Position { song: 0, step: 1 });
+    // The pads show the steps: pad 2 bright, pad 1 dim, pad 3 (no step 3) dark.
+    let pad = |o: &Rec, i: u8| o.leds.iter().rev().find_map(|l| if let Led::Pad { index, rgb } = l { (*index == i).then_some(*rgb) } else { None }).unwrap();
+    let (p1, p2, p3) = (pad(&o, 0), pad(&o, 1), pad(&o, 2));
+    assert!(p2.iter().map(|&c| c as u32).sum::<u32>() > p1.iter().map(|&c| c as u32).sum::<u32>());
+    assert_ne!(p1, [0, 0, 0]);
+    assert_eq!(p3, [0, 0, 0]);
+    // A pad past the song's steps does nothing; a release does nothing.
+    b.surface(FromRender::Pad { pad: 5, velocity: 90 }, &mut h, &mut o);
+    b.surface(FromRender::Pad { pad: 1, velocity: 0 }, &mut h, &mut o);
+    assert_eq!(b.position(), Position { song: 0, step: 1 });
+    // On the Sound page the pads pick sounds again, and show them.
+    b.command(Cmd::Screen { name: "sound".into() }, &mut h, &mut o);
+    b.surface(FromRender::Pad { pad: 1, velocity: 90 }, &mut h, &mut o);
+    assert_eq!(b.position(), Position { song: 0, step: 1 });
+}
+
+#[test]
+fn the_global_layer_outlives_songs_and_restarts() {
+    let d = tmp("global");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    assert!(o.render.iter().any(|c| matches!(c, ToRender::Limiter(true))), "the limiter starts on");
+    b.command(Cmd::LineLevel { delta_db: -6.0 }, &mut h, &mut o);
+    b.command(Cmd::Limiter, &mut h, &mut o);
+    b.command(Cmd::Next, &mut h, &mut o);
+    b.command(Cmd::Next, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!((v.line_db, v.limiter), (-6.0, false));
+    // A restart comes back with them.
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    assert!(o.render.iter().any(|c| matches!(c, ToRender::Limiter(false))));
+    assert!(o.render.iter().any(|c| matches!(c, ToRender::LineGain(g) if (*g - 0.501).abs() < 0.01)));
+    b.set_limit_db(-4.5);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().limit_db, -4.5);
+}
+
+#[test]
+fn a_macro_qlink_moves_all_its_parameters_and_keep_carries_its_value() {
+    let d = tmp("macro");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "A".into() }, &mut h, &mut o);
+    b.command(Cmd::Screen { name: "sound".into() }, &mut h, &mut o);
+    let pin = |b: &mut Brain, h: &mut FakeHosts, o: &mut Rec, knob| {
+        b.surface(FromRender::Button { button: engine::controls::Button::Shift, down: true }, h, o);
+        b.surface(FromRender::KnobTouch { knob, down: true }, h, o);
+        b.surface(FromRender::KnobTouch { knob, down: false }, h, o);
+        b.surface(FromRender::Button { button: engine::controls::Button::Shift, down: false }, h, o);
+    };
+    // Q1 on page 1 (param 0), then Q1 on page 2 (param 4): both on Perform Q1.
+    pin(&mut b, &mut h, &mut o, 1);
+    b.command(Cmd::Page { delta: 1 }, &mut h, &mut o);
+    pin(&mut b, &mut h, &mut o, 1);
+    let slot = *h.slots.keys().next().unwrap();
+    b.command(Cmd::Screen { name: "perform".into() }, &mut h, &mut o);
+    b.surface(FromRender::Knob { knob: 1, delta: 10 }, &mut h, &mut o);
+    assert!(h.params[&slot][0] > 0.5 && h.params[&slot][4] > 0.5, "{:?}", h.params[&slot]);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.perform[0].name.ends_with("+1"), "{}", v.perform[0].name);
+    // Keep value: the next step (its own copy of the sound) starts where this one left Q1.
+    b.command(Cmd::KeepKnob { knob: 1 }, &mut h, &mut o);
+    assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().perform[0].keep);
+    let here = h.params[&slot][0];
+    b.command(Cmd::Next, &mut h, &mut o);
+    b.command(Cmd::OwnSounds, &mut h, &mut o);
+    b.surface(FromRender::Knob { knob: 1, delta: 20 }, &mut h, &mut o); // the chorus pushes further
+    let chorus = b.take_view(&h, &[], 0.0, 0.0, true).unwrap().perform[0].value;
+    assert!(chorus > here);
+    b.command(Cmd::Prev, &mut h, &mut o);
+    let verse = b.take_view(&h, &[], 0.0, 0.0, true).unwrap().perform[0].value;
+    assert!((verse - chorus).abs() < 1e-6, "kept {chorus}, got {verse}");
+}
+
+#[test]
+fn a_midi_out_layer_learns_its_instruments_knobs_and_sends_them_after_its_program() {
+    let d = tmp("learncc");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    // REC on a plugin's sound: nothing to learn into.
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::LearnCc, &mut h, &mut o);
+    assert!(!b.take_view(&h, &[], 0.0, 0.0, true).unwrap().learning_cc);
+    b.command(Cmd::AddMidiOut, &mut h, &mut o);
+    b.command(Cmd::MidiLayer { field: "program".into(), delta: 11 }, &mut h, &mut o);
+    // Not learning: MIDI IN's messages change nothing.
+    b.surface(FromRender::MidiIn([0xB1, 80, 10]), &mut h, &mut o);
+    b.command(Cmd::LearnCc, &mut h, &mut o);
+    assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().learning_cc);
+    o.din.clear();
+    b.surface(FromRender::MidiIn([0xB1, 80, 20]), &mut h, &mut o);
+    b.surface(FromRender::MidiIn([0xB1, 80, 64]), &mut h, &mut o); // the last value counts
+    b.surface(FromRender::MidiIn([0xB1, 7, 100]), &mut h, &mut o);
+    b.surface(FromRender::MidiIn([0xB1, 0, 3]), &mut h, &mut o); // bank select: the layer's own
+    b.surface(FromRender::MidiIn([0x91, 60, 100]), &mut h, &mut o); // a note: not a setting
+    assert!(!o.din.iter().any(|m| m[0] == 0xC0), "learning never sends the program again: {:?}", o.din);
+    b.command(Cmd::LearnCc, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(!v.learning_cc);
+    assert_eq!(v.layers[1].midi_out.as_ref().unwrap().send, 2);
+    // After a panic, back on this step: program first, then the learned settings.
+    b.command(Cmd::Panic, &mut h, &mut o);
+    o.din.clear();
+    b.command(Cmd::Next, &mut h, &mut o);
+    assert_eq!(o.din, vec![vec![0xC0, 10], vec![0xB1, 7, 100], vec![0xB1, 80, 64]]);
+    b.command(Cmd::ForgetCc, &mut h, &mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().layers[1].midi_out.as_ref().unwrap().send, 0);
+}
+
+#[test]
+fn songs_with_the_same_sound_share_one_instance() {
+    let d = tmp("sharesongs");
+    {
+        let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+        let mut b = brain(&d);
+        b.start(&mut h, &mut o);
+        b.command(Cmd::AddLayer { plugin: "Stage".into() }, &mut h, &mut o);
+        b.command(Cmd::Next, &mut h, &mut o);
+        b.command(Cmd::Next, &mut h, &mut o); // song 2
+        b.command(Cmd::AddLayer { plugin: "Stage".into() }, &mut h, &mut o);
+        b.save_all(&mut h);
+    }
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o); // songs 1 and 2 held, both with the same untouched Stage
+    assert_eq!(h.slots.len(), 1, "one instance for both");
+    let shared = *h.slots.keys().next().unwrap();
+    // Moving on to song 3 lets go of song 1, but song 2 still plays on the slot.
+    b.command(Cmd::Next, &mut h, &mut o);
+    b.command(Cmd::Next, &mut h, &mut o);
+    b.command(Cmd::Next, &mut h, &mut o);
+    assert_eq!(b.position(), Position { song: 2, step: 0 });
+    assert!(h.slots.contains_key(&shared));
+    assert!(!o.render.contains(&ToRender::Silence { slot: shared as u8 }));
+}
+
+#[test]
+fn a_learned_pedal_steps_on_tap_and_moves_songs_on_hold() {
+    let d = tmp("pedal");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::LearnPedal { action: "next_step".into() }, &mut h, &mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().pedal_learning.as_deref(), Some("Next step"));
+    let t0 = Instant::now();
+    b.pedal(FromRender::Pedal([0xB0, 20, 127]), &mut h, &mut o, t0); // learned, nothing moves
+    b.pedal(FromRender::Pedal([0xB0, 20, 0]), &mut h, &mut o, t0);
+    assert_eq!(b.position(), Position { song: 0, step: 0 });
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.pedal_learning, None);
+    assert_eq!(v.pedals, vec!["CC 20 · ch 1: Next step, hold: Next song".to_string()]);
+    // Tap: next step.
+    let t = t0 + Duration::from_secs(1);
+    b.pedal(FromRender::Pedal([0xB0, 20, 127]), &mut h, &mut o, t);
+    b.pedal(FromRender::Pedal([0xB0, 20, 0]), &mut h, &mut o, t + Duration::from_millis(100));
+    assert_eq!(b.position(), Position { song: 0, step: 1 });
+    // Hold: next song, at once.
+    let t = t0 + Duration::from_secs(2);
+    b.pedal(FromRender::Pedal([0xB0, 20, 127]), &mut h, &mut o, t);
+    b.pedal_tick(&mut h, &mut o, t + Duration::from_millis(800));
+    assert_eq!(b.position(), Position { song: 1, step: 0 });
+    // A pedal on MIDI IN learns the same way.
+    b.command(Cmd::LearnPedal { action: "prev_step".into() }, &mut h, &mut o);
+    b.pedal(FromRender::MidiIn([0xB1, 64, 127]), &mut h, &mut o, t0 + Duration::from_secs(4));
+    b.pedal(FromRender::MidiIn([0xB1, 64, 0]), &mut h, &mut o, t0 + Duration::from_secs(4));
+    b.pedal(FromRender::MidiIn([0xB1, 64, 127]), &mut h, &mut o, t0 + Duration::from_secs(5));
+    b.pedal(FromRender::MidiIn([0xB1, 64, 0]), &mut h, &mut o, t0 + Duration::from_millis(5100));
+    assert_eq!(b.position(), Position { song: 0, step: 0 }, "at a song's start a step back goes to the song before");
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    assert_eq!(b.position(), Position { song: 1, step: 0 });
+    b.pedal(FromRender::MidiIn([0xB1, 64, 127]), &mut h, &mut o, t0 + Duration::from_secs(6));
+    b.pedal_tick(&mut h, &mut o, t0 + Duration::from_millis(6800));
+    assert_eq!(b.position(), Position { song: 0, step: 0 }, "held: the song before, from its start");
+    // Kept in global.json.
+    let h = FakeHosts::default();
+    let mut b = brain(&d);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().pedals.len(), 2);
+}
+
+#[test]
+fn the_master_eq_is_global_and_kept() {
+    let d = tmp("eq");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::Eq { band: 0, delta_db: -3.0 }, &mut h, &mut o);
+    b.command(Cmd::Eq { band: 2, delta_db: 20.0 }, &mut h, &mut o);
+    assert_eq!(o.render.last(), Some(&ToRender::Eq([-3.0, 0.0, 12.0])), "clamped to ±12");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    assert!(o.render.contains(&ToRender::Eq([-3.0, 0.0, 12.0])));
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().eq, vec![-3.0, 0.0, 12.0]);
+}
+
+#[test]
+fn after_a_caught_fault_autosave_waits_for_a_save_by_hand() {
+    let d = tmp("faultsave");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.tick(&mut h, Instant::now() + Duration::from_secs(3));
+    // Every file under the test folder but the global settings, by path.
+    fn walk(p: &std::path::Path, out: &mut Vec<(std::path::PathBuf, Vec<u8>)>) {
+        for e in std::fs::read_dir(p).unwrap().flatten() {
+            if e.path().is_dir() {
+                walk(&e.path(), out);
+            } else if e.file_name() != "global.json" {
+                out.push((e.path(), std::fs::read(e.path()).unwrap()));
+            }
+        }
+    }
+    let files = || {
+        let mut v = Vec::new();
+        walk(&d, &mut v);
+        v.sort();
+        v
+    };
+    let before = files();
+    assert!(!before.is_empty(), "autosave wrote the song");
+    b.fault("test");
+    assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().message.contains("Autosave waits"));
+    b.command(Cmd::Zone { lo: 48, hi: 60 }, &mut h, &mut o);
+    b.tick(&mut h, Instant::now() + Duration::from_secs(6));
+    assert!(files() == before, "nothing written while faulted");
+    b.command(Cmd::Save, &mut h, &mut o);
+    assert!(files() != before, "a save by hand writes");
+    b.command(Cmd::Zone { lo: 40, hi: 60 }, &mut h, &mut o);
+    let saved = files();
+    b.tick(&mut h, Instant::now() + Duration::from_secs(9));
+    assert!(files() != saved, "and autosave is back");
+}
+
+#[test]
+fn a_dropout_shows_for_a_minute_and_the_count_stays() {
+    let d = tmp("health");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    let t = std::time::Instant::now();
+    b.set_health(0, 30, t);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!((v.dropouts, v.dropout_recent, v.load_pct), (0, false, 30));
+    b.set_health(2, 95, t + std::time::Duration::from_secs(1));
+    let v = b.take_view(&h, &[], 0.0, 0.0, false).expect("a dropout makes a view");
+    assert_eq!((v.dropouts, v.dropout_recent), (2, true));
+    b.set_health(2, 30, t + std::time::Duration::from_secs(62));
+    let v = b.take_view(&h, &[], 0.0, 0.0, false).expect("clearing makes a view");
+    assert_eq!((v.dropouts, v.dropout_recent), (2, false));
+}
+
+#[test]
+fn a_late_plugin_is_named_for_a_minute_and_the_count_stays() {
+    let d = tmp("late");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Maker - VST - Stage".into() }, &mut h, &mut o);
+    let s = *h.slots.keys().next().unwrap();
+    let t = std::time::Instant::now();
+    let mut missed = [0u64; live::brain::SLOTS];
+    b.set_late(&missed, t);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!((v.late, v.late_recent, v.late_who.as_str()), (0, false, ""));
+    missed[s] = 7;
+    b.set_late(&missed, t + std::time::Duration::from_secs(1));
+    let v = b.take_view(&h, &[], 0.0, 0.0, false).expect("a late plugin makes a view");
+    assert_eq!((v.late, v.late_recent, v.late_who.as_str()), (7, true, "Stage"));
+    // More of the same asks for no view of its own: the count rides with the meters.
+    missed[s] = 9;
+    b.set_late(&missed, t + std::time::Duration::from_secs(2));
+    assert!(b.take_view(&h, &[], 0.0, 0.0, false).is_none());
+    b.set_late(&missed, t + std::time::Duration::from_secs(63));
+    let v = b.take_view(&h, &[], 0.0, 0.0, false).expect("clearing makes a view");
+    assert_eq!((v.late, v.late_recent, v.late_who.as_str()), (9, false, ""));
+}
+
+#[test]
+fn a_sound_grown_by_browsing_is_restarted_lean_once_it_is_not_playing() {
+    let d = tmp("tidy");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Stage".into() }, &mut h, &mut o);
+    let s = *h.slots.keys().next().unwrap();
+    let t = Instant::now();
+    let secs = |n: u64| t + std::time::Duration::from_secs(n);
+    h.rss.insert(s, 600);
+    b.tick(&mut h, t); // its lean size
+    b.command(Cmd::Program { delta: 1 }, &mut h, &mut o);
+    b.command(Cmd::Program { delta: 1 }, &mut h, &mut o);
+    h.rss.insert(s, 1300); // the sample cache of every preset browsed
+    b.tick(&mut h, secs(30));
+    assert!(h.restarts.is_empty(), "never while it plays the current step");
+    b.command(Cmd::Next, &mut h, &mut o);
+    b.command(Cmd::Next, &mut h, &mut o); // song 2: song 1 stays warm
+    b.tick(&mut h, secs(36));
+    assert!(h.restarts.is_empty(), "its tail may still ring");
+    b.tick(&mut h, secs(60));
+    assert_eq!(h.restarts, vec![s]);
+    assert_eq!(h.programs[&s], 2, "back with the preset it had");
+    b.tick(&mut h, secs(120));
+    assert_eq!(h.restarts.len(), 1, "lean again: left alone");
+}
+
+#[test]
+fn a_plugin_that_is_simply_big_is_not_restarted_over_and_over() {
+    let d = tmp("tidybig");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Stage".into() }, &mut h, &mut o);
+    let s = *h.slots.keys().next().unwrap();
+    h.rss.insert(s, 1500);
+    let t = Instant::now();
+    b.tick(&mut h, t);
+    b.command(Cmd::Next, &mut h, &mut o);
+    b.command(Cmd::Next, &mut h, &mut o);
+    for n in 1..20 {
+        b.tick(&mut h, t + std::time::Duration::from_secs(n * 10));
+    }
+    assert!(h.restarts.is_empty());
+}
+
+/// The whole stage plugin's folder: the devices' shared plugin in `devices_json`.
+const WHOLE: &str = "Acme - VST - Stage";
+
+/// The device table of the unit (`rig::devices`): the stage plugin as three single-layer devices
+/// and an FX rack, each from its own plugin when installed, else from the whole stage plugin.
+fn write_devices(dir: &Path) {
+    let def = |name: &str, kind: &str| {
+        let panel = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../rig/panels/{kind}.json"));
+        serde_json::json!({"name": name, "kind": kind, "folder": format!("{WHOLE} {}", name.trim_start_matches("Stage ")),
+            "shared": {"folder": WHOLE, "env": {"PLUGIN_DEVICE": kind}}, "panel": panel})
+    };
+    let t = serde_json::json!({
+        "devices": [def("Stage Piano", "piano"), def("Stage Organ", "organ"), def("Stage Synth", "synth")],
+        "rack": def("Stage FX", "fx"),
+        "hidden": [WHOLE],
+    });
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join(rig::devices::DEVICES_FILE), t.to_string()).unwrap();
+}
+
+/// A brain whose global layer has three "Stage" devices (and the plugin installed).
+fn brain_with_devices(dir: &Path) -> Brain {
+    write_devices(dir);
+    let plug = dir.join("plugins").join(WHOLE);
+    std::fs::create_dir_all(&plug).unwrap();
+    std::fs::write(plug.join("stage.so"), b"").unwrap();
+    std::fs::create_dir_all(dir.join("sounds")).unwrap();
+    // No FX racks unless a test sets them (the default has two).
+    if !rig::sounds::Global::path(&dir.join("sounds")).exists() {
+        rig::sounds::Global { racks: Vec::new(), ..Default::default() }.save(&dir.join("sounds")).unwrap();
+    }
+    brain(dir)
+}
+
+/// `brain_with_devices` with the default global settings: two FX racks.
+fn brain_with_racks(dir: &Path) -> Brain {
+    std::fs::create_dir_all(dir.join("sounds")).unwrap();
+    if !rig::sounds::Global::path(&dir.join("sounds")).exists() {
+        rig::sounds::Global::default().save(&dir.join("sounds")).unwrap();
+    }
+    brain_with_devices(dir)
+}
+
+const PIANO: &str = "Stage Piano";
+
+fn kind(h: &FakeHosts, slot: usize) -> String {
+    h.envs[&slot].iter().find(|(k, _)| k == "PLUGIN_DEVICE").map(|(_, v)| v.clone()).unwrap_or_default()
+}
+
+#[test]
+fn the_show_starts_a_single_layer_piano_organ_and_synth_device() {
+    let d = tmp("devicekinds");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    assert_eq!(h.slots.len(), 3);
+    let mut kinds: Vec<String> = (0..3).map(|s| kind(&h, s)).collect();
+    kinds.sort();
+    assert_eq!(kinds, ["organ", "piano", "synth"]);
+    assert!(h.slots.values().all(|(p, _)| p.ends_with(WHOLE)), "all three are the stage plugin");
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    for name in ["Stage Piano", "Stage Organ", "Stage Synth"] {
+        assert!(v.plugins.iter().any(|p| p == name), "{name} in {:?}", v.plugins);
+    }
+    assert!(!v.plugins.iter().any(|p| p == WHOLE), "the whole multi-layer stage plugin is not offered");
+}
+
+#[test]
+fn devices_start_with_the_show_and_songs_recall_their_presets_on_them() {
+    let d = tmp("devices");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+    b.command(Cmd::SetProgram { index: 1 }, &mut h, &mut o);
+    let dev = o.last_current().unwrap().trailing_zeros() as usize;
+    assert_eq!(kind(&h, dev), "piano");
+    b.command(Cmd::Next, &mut h, &mut o);
+    b.command(Cmd::Next, &mut h, &mut o); // song 2
+    b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+    assert_eq!(o.last_current().unwrap().trailing_zeros() as usize, dev, "the same device, no new instance");
+    b.command(Cmd::SetProgram { index: 2 }, &mut h, &mut o);
+    assert_eq!(h.slots.len(), 3, "never more than the devices");
+    // Back to song 1: the device takes song 1's preset again, in place.
+    b.command(Cmd::Goto { song: 0, step: 0 }, &mut h, &mut o);
+    assert_eq!(h.programs[&dev], 1);
+    assert_eq!(h.set_states.last(), Some(&dev));
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    assert_eq!(h.programs[&dev], 2, "song 2 kept its own edit");
+    b.save_all(&mut h);
+    // After a restart, both songs still have their own presets.
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    assert_eq!(h.slots.len(), 3);
+    assert_eq!(h.programs[&dev], 1, "song 1 is where it starts");
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    assert_eq!(h.programs[&dev], 2);
+}
+
+/// Seen 2026-12-09: after a restart a song's synth device played slot A:11 (program 0) instead
+/// of its saved program 717. The devices start with an empty sound, and the step's sound was sent
+/// while their hosts were still loading, so it never arrived and was not sent again.
+#[test]
+fn a_device_still_loading_at_the_start_gets_its_sound_once_it_is_in() {
+    let d = tmp("devicesslow");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+    b.command(Cmd::SetProgram { index: 2 }, &mut h, &mut o);
+    let dev = o.last_current().unwrap().trailing_zeros() as usize;
+    b.save_all(&mut h);
+    // Power on: the hosts take seconds to load.
+    let (mut h, mut o) = (FakeHosts { slow_start: true, ..Default::default() }, Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    // Since 9 Dec a device starts with the sound it plays first (not an empty one that a Stage
+    // 4 loaded in full first), so it holds it while loading already.
+    assert_eq!(h.programs[&dev], 2, "started with the step's sound");
+    b.poll_hosts(&mut h);
+    assert_eq!(h.programs[&dev], 2);
+    h.loading.clear(); // in
+    b.poll_hosts(&mut h);
+    assert_eq!(h.programs[&dev], 2, "the step's sound once the host is in");
+    let n = h.set_states.len();
+    b.poll_hosts(&mut h);
+    assert_eq!(h.set_states.len(), n, "sent once");
+}
+
+#[test]
+fn a_step_can_play_two_pianos_and_the_second_device_stays_for_later_songs() {
+    let d = tmp("devicestwo");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+    b.command(Cmd::SetProgram { index: 1 }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+    b.command(Cmd::SetProgram { index: 2 }, &mut h, &mut o);
+    let mask = o.last_current().unwrap();
+    assert_eq!(mask.count_ones(), 2, "two pianos, each its own device");
+    assert_eq!(h.slots.len(), 4, "a second piano device was started");
+    let pianos: Vec<usize> = (0..64).filter(|s| mask & 1 << s != 0).collect();
+    assert!(pianos.iter().all(|&s| kind(&h, s) == "piano"));
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.layers.len(), 2);
+    assert_ne!(v.layers[0].name, v.layers[1].name, "named by their device");
+    // Song 2 uses the second piano too, and a third song step nothing new is started.
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+    assert_eq!(h.slots.len(), 4, "the second piano device is reused");
+    b.command(Cmd::Goto { song: 0, step: 0 }, &mut h, &mut o);
+    let back: Vec<i32> = pianos.iter().map(|s| h.programs[s]).collect();
+    assert_eq!(back, [1, 2], "song 1's two presets come back on the two devices");
+    b.save_all(&mut h);
+    // A fresh start finds song 1 needs two pianos and starts the second device for it.
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    assert_eq!(o.last_current().unwrap().count_ones(), 2);
+    assert_eq!(h.slots.len(), 4);
+}
+
+#[test]
+fn a_device_is_never_restarted_or_let_go_with_a_song() {
+    let d = tmp("devicesstay");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+    let dev = o.last_current().unwrap().trailing_zeros() as usize;
+    b.command(Cmd::RemoveLayer, &mut h, &mut o);
+    assert!(h.slots.contains_key(&dev), "removing the layer keeps the device");
+    let t = Instant::now();
+    h.rss.insert(dev, 400);
+    b.tick(&mut h, t);
+    h.rss.insert(dev, 1000);
+    b.tick(&mut h, t + std::time::Duration::from_secs(60));
+    assert!(h.restarts.is_empty());
+}
+
+#[test]
+fn another_plugin_for_a_device_layer_leaves_the_device_running() {
+    let d = tmp("devicesplugin");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+    b.command(Cmd::Zone { lo: 40, hi: 60 }, &mut h, &mut o);
+    b.command(Cmd::SetPlugin { plugin: "Piano".into() }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.layers.len(), 1);
+    assert_eq!((v.layers[0].plugin.as_str(), v.layers[0].lo, v.layers[0].hi), ("Piano", 40, 60));
+    assert_eq!(h.slots.len(), 4, "three devices and the piano");
+}
+
+#[test]
+fn a_sound_sends_to_the_fx_units_and_the_delay_follows_the_songs_tempo() {
+    let d = tmp("fx");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    let s = o.last_current().unwrap().trailing_zeros() as u8;
+    b.command(Cmd::Send { unit: 0, delta: 0.3 }, &mut h, &mut o);
+    b.command(Cmd::Send { unit: 1, delta: 2.0 }, &mut h, &mut o);
+    assert_eq!(o.render.iter().rev().find_map(|c| match c { ToRender::Sends { slot, sends } if *slot == s => Some(sends[..2].to_vec()), _ => None }), Some(vec![0.3, 1.0]));
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.layers[0].sends, vec![0.3, 1.0]);
+    // Song 1 has no tempo: 120 BPM, a quarter is 500 ms. Dotted eighth: 375 ms.
+    b.command(Cmd::Fx { unit: 1, param: "time".into(), delta: 1.0 }, &mut h, &mut o);
+    let fx = o.render.iter().rev().find_map(|c| match c { ToRender::Fx { delay_ms, .. } => Some(*delay_ms), _ => None });
+    assert_eq!(fx, Some(375.0));
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().delay_note, "1/8.");
+    b.command(Cmd::Fx { unit: 0, param: "level".into(), delta: -3.0 }, &mut h, &mut o);
+    b.save_all(&mut h);
+    // Kept: the sends with the song, the units in the global layer.
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.layers[0].sends, vec![0.3, 1.0]);
+    assert_eq!((v.reverb_db, v.delay_note.as_str()), (-9.0, "1/8."));
+    assert!(o.render.iter().any(|c| matches!(c, ToRender::Fx { .. })));
+}
+
+fn rack_slots(o: &Rec) -> Vec<(u8, u8)> {
+    o.render.iter().filter_map(|c| if let ToRender::Input { slot, bus: Some(b) } = c { Some((*slot, *b)) } else { None }).collect()
+}
+
+#[test]
+fn the_show_starts_two_fx_racks_that_take_their_own_buses() {
+    let d = tmp("racks");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_racks(&d);
+    b.start(&mut h, &mut o);
+    let racks = rack_slots(&o);
+    assert_eq!(racks.len(), 2);
+    assert_eq!(racks.iter().map(|r| r.1).collect::<Vec<_>>(), vec![2, 3], "after the reverb's and the delay's buses");
+    for &(s, _) in &racks {
+        assert!(h.slots[&(s as usize)].0.ends_with(WHOLE));
+        assert_eq!(h.envs[&(s as usize)], vec![("PLUGIN_DEVICE".to_string(), "fx".to_string())]);
+    }
+    // Moving through the set never lets a rack go.
+    for _ in 0..4 {
+        b.surface(FromRender::Next, &mut h, &mut o);
+    }
+    for &(s, _) in &racks {
+        assert!(h.slots.contains_key(&(s as usize)), "rack on slot {s} still runs");
+    }
+}
+
+#[test]
+fn a_sound_sends_to_a_rack_and_the_view_shows_it() {
+    let d = tmp("rack-send");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_racks(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    let s = o.last_current().unwrap().trailing_zeros() as u8;
+    b.command(Cmd::Send { unit: 3, delta: 0.5 }, &mut h, &mut o);
+    let sends = o.render.iter().rev().find_map(|c| match c { ToRender::Sends { slot, sends } if *slot == s => Some(*sends), _ => None }).unwrap();
+    assert_eq!(&sends[..4], &[0.0, 0.0, 0.0, 0.5], "the second rack, bus 3");
+    b.command(Cmd::Send { unit: 9, delta: 0.5 }, &mut h, &mut o); // no such rack: nothing
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.layers[0].sends, vec![0.0, 0.0, 0.0, 0.5]);
+    assert_eq!(v.racks.len(), 2);
+}
+
+#[test]
+fn editing_a_rack_turns_its_knobs_and_saves_it_with_the_step() {
+    let d = tmp("rack-edit");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_racks(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    let piano = o.last_current().unwrap().trailing_zeros() as usize;
+    let rack = rack_slots(&o)[0].0 as usize;
+    let before = h.params[&piano].clone();
+    b.command(Cmd::EditRack { rack: 0 }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.editing_rack, Some(0));
+    let was = h.params[&rack][0];
+    b.command(Cmd::Knob { knob: 1, delta: 10 }, &mut h, &mut o);
+    assert_eq!(h.params[&piano], before, "the sound is untouched");
+    assert!(h.params[&rack][0] > was, "the rack's first parameter moved");
+    // Written with the song, as this step's FX.
+    b.save_all(&mut h);
+    let saved = rig::sounds::load(&d.join("sounds"), "s1", "Song s1").unwrap();
+    let st = saved.steps.values().find(|st| !st.layers.is_empty()).unwrap();
+    assert!(st.fx.racks[0].params[0].1 > was, "saved: {:?}", st.fx.racks.first());
+    // Selecting the sound goes back to it.
+    b.command(Cmd::SelectLayer { layer: 0 }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.editing_rack, None);
+}
+
+fn last_fx(o: &Rec) -> (f32, f32) {
+    o.render.iter().rev().find_map(|c| match c { ToRender::Fx { reverb_gain, delay_gain, .. } => Some((*reverb_gain, *delay_gain)), _ => None }).unwrap()
+}
+
+#[test]
+fn a_step_starts_with_its_fx_off_and_keeps_its_own() {
+    let d = tmp("step-fx");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_racks(&d);
+    b.start(&mut h, &mut o);
+    assert_eq!(last_fx(&o), (0.0, 0.0), "a clean start: no reverb, no delay");
+    let rack = rack_slots(&o)[0].0 as usize;
+    assert_eq!(h.params[&rack].len(), 56);
+    assert!(h.params[&rack].iter().step_by(7).all(|&t| t == 0.0), "every rack unit off");
+
+    // The verse: a piano sending to the reverb switches the reverb on, for this step.
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::Send { unit: 0, delta: 0.3 }, &mut h, &mut o);
+    assert!(last_fx(&o).0 > 0.0, "the send turned the step's reverb on");
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.reverb_on && !v.delay_on);
+    // And a rack unit on it.
+    b.command(Cmd::EditRack { rack: 0 }, &mut h, &mut o);
+    h.params.get_mut(&rack).unwrap()[0] = 0.5;
+    b.command(Cmd::Knob { knob: 1, delta: 1 }, &mut h, &mut o);
+    let verse_rack = h.params[&rack].clone();
+    b.command(Cmd::SelectLayer { layer: 0 }, &mut h, &mut o);
+
+    // The chorus with sounds of its own starts clean again.
+    b.surface(FromRender::Next, &mut h, &mut o);
+    b.command(Cmd::OwnSounds, &mut h, &mut o);
+    b.command(Cmd::Fx { unit: 0, param: "on".into(), delta: 0.0 }, &mut h, &mut o);
+    b.command(Cmd::Fx { unit: 0, param: "on".into(), delta: 0.0 }, &mut h, &mut o);
+    // (its own copy of the verse's sounds took the verse's FX: switched on and off again here)
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.reverb_on, true, "a copy of the verse keeps the verse's FX");
+    b.command(Cmd::Fx { unit: 0, param: "on".into(), delta: 0.0 }, &mut h, &mut o);
+    assert_eq!(last_fx(&o).0, 0.0, "off on the chorus");
+
+    // Back on the verse: its reverb and rack come back.
+    b.surface(FromRender::Prev, &mut h, &mut o);
+    assert!(last_fx(&o).0 > 0.0);
+    assert_eq!(h.params[&rack], verse_rack);
+
+    // Another song starts clean.
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    assert_eq!(last_fx(&o), (0.0, 0.0));
+    assert!(h.params[&rack].iter().step_by(7).all(|&t| t == 0.0));
+}
+
+#[test]
+fn a_steps_fx_go_to_every_step_of_the_song() {
+    let d = tmp("fx-song");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_racks(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.surface(FromRender::Next, &mut h, &mut o);
+    b.command(Cmd::OwnSounds, &mut h, &mut o);
+    b.surface(FromRender::Prev, &mut h, &mut o);
+    b.command(Cmd::Fx { unit: 1, param: "level".into(), delta: -3.0 }, &mut h, &mut o);
+    assert!(last_fx(&o).1 > 0.0, "setting the delay turns it on");
+    b.command(Cmd::FxToSong, &mut h, &mut o);
+    b.surface(FromRender::Next, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.delay_on);
+    assert_eq!(v.delay_db, -9.0);
+}
+
+fn last_gain(o: &Rec, s: usize) -> Option<f32> {
+    o.render.iter().rev().find_map(|c| match c { ToRender::Gain { slot, gain } if *slot as usize == s => Some(*gain), _ => None })
+}
+
+fn last_sends(o: &Rec, s: usize) -> Option<[f32; 16]> {
+    o.render.iter().rev().find_map(|c| match c { ToRender::Sends { slot, sends } if *slot as usize == s => Some(*sends), _ => None })
+}
+
+#[test]
+fn a_sound_gets_its_own_chain_and_plays_through_it() {
+    let d = tmp("insert");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d); // no shared racks: the insert is the only rack
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    let piano = o.last_current().unwrap().trailing_zeros() as usize;
+    b.command(Cmd::Level { delta_db: -6.0 }, &mut h, &mut o);
+    b.command(Cmd::Send { unit: 0, delta: 0.5 }, &mut h, &mut o);
+    b.command(Cmd::Insert, &mut h, &mut o);
+    let (rack, bus) = rack_slots(&o)[0];
+    let rack = rack as usize;
+    assert_eq!(bus, 8, "after the reverb, the delay and the six rack buses");
+    assert_eq!(kind(&h, rack), "fx");
+    let g = 10f32.powf(-6.0 / 20.0);
+    assert_eq!(last_gain(&o, piano), Some(0.0), "the sound itself goes only into its chain");
+    assert!((last_sends(&o, piano).unwrap()[8] - g).abs() < 1e-6);
+    assert_eq!(last_gain(&o, rack), Some(1.0));
+    assert_eq!(last_sends(&o, rack).unwrap()[0], 0.5, "the chain's output has the sound's reverb send");
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.editing_insert);
+    assert_eq!(v.layers[0].insert.as_deref(), Some(""));
+    // Its knobs turn the chain, and the chain's units are the sound's.
+    let before = h.params[&piano].clone();
+    b.command(Cmd::Knob { knob: 1, delta: 10 }, &mut h, &mut o);
+    assert_eq!(h.params[&piano], before);
+    assert!(h.params[&rack][0] > 0.5);
+    b.save_all(&mut h);
+    let saved = rig::sounds::load(&d.join("sounds"), "s1", "Song s1").unwrap();
+    let ins = saved.steps.values().flat_map(|s| &s.layers).find_map(|l| l.insert.clone()).expect("the chain is saved with the sound");
+    assert!(ins.params[0].1 > 0.5);
+    // Without it the sound plays straight to the mix again.
+    b.command(Cmd::RemoveInsert, &mut h, &mut o);
+    assert!((last_gain(&o, piano).unwrap() - g).abs() < 1e-6);
+    assert_eq!(last_sends(&o, piano).unwrap()[8], 0.0);
+}
+
+#[test]
+fn a_device_takes_each_steps_own_chain() {
+    let d = tmp("insert-device");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+    let dev = o.last_current().unwrap().trailing_zeros() as usize;
+    b.command(Cmd::Insert, &mut h, &mut o);
+    let rack = rack_slots(&o)[0].0 as usize;
+    b.command(Cmd::Knob { knob: 1, delta: 20 }, &mut h, &mut o);
+    let song1 = h.params[&rack][0];
+    // Song 2 plays the same device without a chain.
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+    assert_eq!(o.last_current().unwrap().trailing_zeros() as usize, dev);
+    assert_eq!(last_gain(&o, dev), Some(1.0), "straight to the mix");
+    // Back in song 1 the device plays through its chain with song 1's units.
+    b.command(Cmd::Goto { song: 0, step: 0 }, &mut h, &mut o);
+    assert_eq!(last_gain(&o, dev), Some(0.0));
+    assert_eq!(h.params[&rack][0], song1);
+    assert_eq!(rack_slots(&o).len(), 1, "one chain for the device, not one per song");
+}
+
+/// The stage plugin build's separate plugins, each in its own folder as the MPC lists them.
+fn install_separate(dir: &Path) {
+    write_devices(dir);
+    for name in ["Stage Piano", "Stage Organ", "Stage Synth", "Stage FX"] {
+        let plug = dir.join("plugins").join(format!("Acme - VST - {name}"));
+        std::fs::create_dir_all(&plug).unwrap();
+        std::fs::write(plug.join("stage.so"), b"").unwrap();
+    }
+}
+
+#[test]
+fn the_separate_piano_organ_synth_and_fx_plugins_are_used_when_installed() {
+    let d = tmp("separate");
+    install_separate(&d);
+    std::fs::create_dir_all(d.join("sounds")).unwrap();
+    rig::sounds::Global::default().save(&d.join("sounds")).unwrap();
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    assert_eq!(h.slots.len(), 5, "three devices and two racks");
+    let mut folders: Vec<String> = h.slots.values().map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    folders.sort();
+    assert_eq!(folders, ["Acme - VST - Stage FX", "Acme - VST - Stage FX", "Acme - VST - Stage Organ", "Acme - VST - Stage Piano", "Acme - VST - Stage Synth"]);
+    assert!(h.envs.values().all(|e| e.is_empty()), "a separate plugin needs no variable");
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    let mut offered = v.plugins.clone();
+    offered.sort();
+    assert_eq!(offered, ["Stage Organ", "Stage Piano", "Stage Synth"], "the device names, not the folders, and no FX rack");
+}
+
+fn last_zone(o: &Rec, s: u8) -> live::zone::Zone {
+    o.render.iter().rev().find_map(|c| match c { ToRender::Zone { slot, zone } if *slot == s => Some(*zone), _ => None }).unwrap()
+}
+
+fn last_trim(o: &Rec, s: u8) -> Option<f32> {
+    o.render.iter().rev().find_map(|c| match c { ToRender::Trim { slot, gain } if *slot == s => Some(*gain), _ => None })
+}
+
+#[test]
+fn the_expression_pedal_swells_only_the_sounds_that_follow_it() {
+    let d = tmp("expression");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    let piano = o.last_current().unwrap().trailing_zeros() as u8;
+    b.command(Cmd::AddLayer { plugin: "Pad".into() }, &mut h, &mut o);
+    let pad = (o.last_current().unwrap() & !(1 << piano)).trailing_zeros() as u8;
+    assert!(pad < 64 && pad != piano);
+    b.command(Cmd::Expression, &mut h, &mut o); // the pad (selected) follows, heel -30 dB
+    assert_eq!(last_trim(&o, pad), Some(1.0), "at the toe until the pedal moves");
+    let now = std::time::Instant::now();
+    b.pedal(FromRender::Pedal([0xB0, 11, 0]), &mut h, &mut o, now);
+    let heel = last_trim(&o, pad).unwrap();
+    assert!((heel - 10f32.powf(-1.5)).abs() < 1e-4, "{heel}");
+    assert_ne!(last_trim(&o, piano), Some(heel), "the piano stays");
+    b.pedal(FromRender::Pedal([0xB3, 11, 127]), &mut h, &mut o, now);
+    assert_eq!(last_trim(&o, pad), Some(1.0), "any channel");
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.layers[1].expression, Some(-30.0));
+    assert_eq!(v.expression_cc, 11);
+    // Learned to another controller, 11 is a plain controller again.
+    b.command(Cmd::LearnExpression, &mut h, &mut o);
+    b.pedal(FromRender::Pedal([0xB0, 4, 30]), &mut h, &mut o, now);
+    b.pedal(FromRender::Pedal([0xB0, 4, 0]), &mut h, &mut o, now);
+    assert!(last_trim(&o, pad).unwrap() < 0.1);
+    assert_eq!(rig::sounds::Global::load(&d.join("sounds")).expression_cc, 4, "kept");
+}
+
+#[test]
+fn sustain_split_fade_and_song_key_reach_the_keys() {
+    let d = tmp("touch-more");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    let s = o.last_current().unwrap().trailing_zeros() as u8;
+    b.command(Cmd::Sustain, &mut h, &mut o);
+    b.command(Cmd::Fade { delta: 3 }, &mut h, &mut o);
+    b.command(Cmd::Fade { delta: 30 }, &mut h, &mut o);
+    let z = last_zone(&o, s);
+    assert!(!z.sustain);
+    assert_eq!(z.fade, rig::sounds::MAX_FADE);
+    b.command(Cmd::SongTranspose { delta: -2 }, &mut h, &mut o);
+    assert_eq!(last_zone(&o, s).transpose, -2);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.song_transpose, -2);
+    assert!(!v.layers[0].sustain);
+}
+
+#[test]
+fn every_sound_gets_the_songs_tempo() {
+    let d = tmp("tempo");
+    std::fs::create_dir_all(d.join("plugins")).unwrap();
+    let mut set = set();
+    if let Entry::Song(s) = &mut set.entries[1] {
+        s.tempo = Some(92.0);
+    }
+    let mut b = Brain::new(Paths { sounds: d.join("sounds"), plugins: d.join("plugins"), set: d.join("setlist.json") }, set, Position::start());
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    let s = o.last_current().unwrap().trailing_zeros() as usize;
+    assert_eq!(h.tempos.last(), Some(&(s, 120.0)), "a song without a tempo plays at 120");
+    let told = h.tempos.len();
+    b.command(Cmd::Show { name: "perform".into() }, &mut h, &mut o);
+    assert_eq!(h.tempos.len(), told, "told once");
+    for _ in 0..2 {
+        b.command(Cmd::Next, &mut h, &mut o); // to song 2, whose tempo is 92
+    }
+    assert!(h.tempos.contains(&(s, 92.0)), "{:?}", h.tempos);
+}
+
+#[test]
+fn a_morph_sweeps_a_perform_q_link_from_its_start_to_its_end_with_the_wheel() {
+    let d = tmp("morph");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    let s = o.last_current().unwrap().trailing_zeros() as usize;
+    b.command(Cmd::PinKnob { knob: 1 }, &mut h, &mut o);
+    let before = h.params[&s].clone();
+    b.command(Cmd::MorphSource { knob: 1 }, &mut h, &mut o);
+    b.command(Cmd::PerformKnob { knob: 1, delta: 40 }, &mut h, &mut o);
+    let param = (0..before.len()).find(|&i| h.params[&s][i] != before[i]).expect("the Q-Link moved a parameter");
+    let (start, end) = (before[param], h.params[&s][param]);
+    assert!(end > start + 0.1, "{start} {end}");
+    b.command(Cmd::MorphEnd { knob: 1 }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.perform[0].source, "wheel");
+    let now = Instant::now();
+    for (wheel, want) in [(0u8, start), (127, end), (0, start)] {
+        b.surface(FromRender::Control([0xB0, 1, wheel]), &mut h, &mut o);
+        b.tick(&mut h, now);
+        assert!((h.params[&s][param] - want).abs() < 1e-4, "wheel {wheel}: {} != {want}", h.params[&s][param]);
+    }
+    b.surface(FromRender::Control([0xD0, 127, 0]), &mut h, &mut o);
+    b.tick(&mut h, now);
+    assert!((h.params[&s][param] - start).abs() < 1e-4, "aftertouch is another source");
+    for _ in 0..3 {
+        b.command(Cmd::MorphSource { knob: 1 }, &mut h, &mut o); // aftertouch, pedal, none
+    }
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.perform[0].source, "");
+}
+
+/// Moves the wheel (CC 1) to `v` and lets the brain apply it.
+fn wheel(b: &mut Brain, h: &mut FakeHosts, o: &mut Rec, v: u8) {
+    b.surface(FromRender::Control([0xB0, 1, v]), h, o);
+    b.tick(h, Instant::now());
+}
+
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 1e-4
+}
+
+#[test]
+fn learned_morphs_sweep_many_parameters_of_a_sound_each_by_its_own_range() {
+    let d = tmp("morph-learn");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    let s = o.last_current().unwrap().trailing_zeros() as usize;
+    b.command(Cmd::Screen { name: "sound".into() }, &mut h, &mut o);
+    b.command(Cmd::MorphLearn { source: "wheel".into() }, &mut h, &mut o);
+    b.surface(FromRender::Knob { knob: 1, delta: 40 }, &mut h, &mut o); // 0.5 -> 0.7
+    b.surface(FromRender::Knob { knob: 2, delta: -60 }, &mut h, &mut o); // 0.5 -> 0.2
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.morph_learn, "wheel");
+    b.command(Cmd::MorphLearn { source: String::new() }, &mut h, &mut o);
+    assert!(near(h.params[&s][0], 0.5) && near(h.params[&s][1], 0.5), "done: back where the wheel is (at rest)");
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.morphs.len(), 2, "{:?}", v.morphs);
+    assert_eq!(v.morphs[0].source, "wheel");
+    assert_eq!(v.morphs[0].name, "P0");
+    assert_eq!(v.layers[0].morphs, "wheel");
+    wheel(&mut b, &mut h, &mut o, 127);
+    assert!(near(h.params[&s][0], 0.7) && near(h.params[&s][1], 0.2), "{:?}", h.params[&s]);
+    wheel(&mut b, &mut h, &mut o, 0);
+    assert!(near(h.params[&s][0], 0.5) && near(h.params[&s][1], 0.5));
+    // Aftertouch is another source: it leaves the wheel's morphs alone.
+    b.surface(FromRender::Control([0xD0, 127, 0]), &mut h, &mut o);
+    b.tick(&mut h, Instant::now());
+    assert!(near(h.params[&s][0], 0.5));
+    // A plain edit moves a morphed parameter's start and end together, as a stage piano's knob does.
+    b.surface(FromRender::Knob { knob: 1, delta: -20 }, &mut h, &mut o); // 0.5 -> 0.4
+    wheel(&mut b, &mut h, &mut o, 127);
+    assert!(near(h.params[&s][0], 0.6), "{}", h.params[&s][0]);
+    // Taken away, the parameter rests where the wheel at rest put it.
+    b.command(Cmd::MorphRemove { index: 0 }, &mut h, &mut o);
+    assert!(near(h.params[&s][0], 0.4));
+    wheel(&mut b, &mut h, &mut o, 0);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.morphs.len(), 1);
+    // Kept in the song's file.
+    b.tick(&mut h, Instant::now() + Duration::from_secs(3));
+    let song = rig::sounds::load(&d.join("sounds"), "s1", "").unwrap();
+    let st = song.steps.values().next().unwrap();
+    assert_eq!(st.layers[0].morphs.len(), 1);
+    assert_eq!(st.layers[0].morphs[0].source, rig::sounds::MorphSource::Wheel);
+}
+
+#[test]
+fn the_pedal_crossfades_two_sounds_and_a_free_q_link_turns_its_own_morphs() {
+    let d = tmp("morph-pedal");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Pad".into() }, &mut h, &mut o);
+    let slots: Vec<usize> = (0..32).filter(|i| o.last_current().unwrap() & (1 << i) != 0).collect();
+    assert_eq!(slots.len(), 2);
+    b.command(Cmd::Screen { name: "sound".into() }, &mut h, &mut o);
+    // The pedal: the piano's P0 down, the pad's P0 up.
+    b.command(Cmd::MorphLearn { source: "pedal".into() }, &mut h, &mut o);
+    b.command(Cmd::SelectLayer { layer: 0 }, &mut h, &mut o);
+    b.surface(FromRender::Knob { knob: 1, delta: -100 }, &mut h, &mut o);
+    b.command(Cmd::SelectLayer { layer: 1 }, &mut h, &mut o);
+    b.surface(FromRender::Knob { knob: 1, delta: 100 }, &mut h, &mut o);
+    // Q3 on Perform: the pad's P1.
+    b.command(Cmd::MorphLearn { source: "q3".into() }, &mut h, &mut o);
+    b.surface(FromRender::Knob { knob: 2, delta: 80 }, &mut h, &mut o);
+    b.command(Cmd::MorphLearn { source: String::new() }, &mut h, &mut o);
+    let (piano, pad) = (slots[0].min(slots[1]), slots[0].max(slots[1]));
+    let now = Instant::now();
+    b.pedal(FromRender::Pedal([0xB0, 11, 0]), &mut h, &mut o, now);
+    b.tick(&mut h, now);
+    assert!(near(h.params[&piano][0], 0.5) && near(h.params[&pad][0], 0.5), "heel: the starts");
+    b.pedal(FromRender::Pedal([0xB0, 11, 127]), &mut h, &mut o, now);
+    b.tick(&mut h, now);
+    assert!(near(h.params[&piano][0], 0.0) && near(h.params[&pad][0], 1.0), "toe: {} {}", h.params[&piano][0], h.params[&pad][0]);
+    b.command(Cmd::Screen { name: "perform".into() }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.perform[2].name, "Morph");
+    assert!(near(h.params[&pad][1], 0.5));
+    b.surface(FromRender::Knob { knob: 3, delta: 50 }, &mut h, &mut o); // halfway
+    assert!(near(h.params[&pad][1], 0.7), "{}", h.params[&pad][1]);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(near(v.perform[2].value, 0.5));
+}
+
+#[test]
+fn a_step_starts_from_where_the_wheel_is_now() {
+    let d = tmp("morph-step");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Organ".into() }, &mut h, &mut o);
+    let organ = o.last_current().unwrap().trailing_zeros() as usize;
+    b.command(Cmd::Screen { name: "sound".into() }, &mut h, &mut o);
+    b.command(Cmd::MorphLearn { source: "wheel".into() }, &mut h, &mut o);
+    b.surface(FromRender::Knob { knob: 1, delta: 100 }, &mut h, &mut o);
+    b.command(Cmd::MorphLearn { source: String::new() }, &mut h, &mut o);
+    b.command(Cmd::Next, &mut h, &mut o); // two songs on, where the organ does not play
+    b.command(Cmd::Next, &mut h, &mut o);
+    assert_eq!(o.last_current(), Some(0));
+    b.surface(FromRender::Control([0xB0, 1, 127]), &mut h, &mut o); // the wheel up, no sound of it here
+    b.command(Cmd::Prev, &mut h, &mut o);
+    b.command(Cmd::Prev, &mut h, &mut o);
+    assert!(near(h.params[&organ][0], 1.0), "the organ comes back with the wheel up: {}", h.params[&organ][0]);
+}
+
+#[test]
+fn a_usb_midi_controller_becomes_a_morph_source_when_moved_while_learning() {
+    let d = tmp("morph-cc");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Synth".into() }, &mut h, &mut o);
+    let s = o.last_current().unwrap().trailing_zeros() as usize;
+    b.command(Cmd::Screen { name: "sound".into() }, &mut h, &mut o);
+    b.command(Cmd::MorphLearn { source: "midi".into() }, &mut h, &mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().morph_learn, "midi", "waiting for a controller");
+    b.surface(FromRender::PortCc { port: 2, msg: [0xB3, 74, 90] }, &mut h, &mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().morph_learn, "cc2.74");
+    b.surface(FromRender::Knob { knob: 1, delta: 60 }, &mut h, &mut o); // 0.5 -> 0.8
+    b.command(Cmd::MorphLearn { source: String::new() }, &mut h, &mut o);
+    let now = Instant::now();
+    for (v, want) in [(0u8, 0.5f32), (127, 0.8)] {
+        b.surface(FromRender::PortCc { port: 2, msg: [0xB0, 74, v] }, &mut h, &mut o);
+        b.tick(&mut h, now);
+        assert!(near(h.params[&s][0], want), "cc {v}: {}", h.params[&s][0]);
+    }
+    b.surface(FromRender::PortCc { port: 3, msg: [0xB0, 74, 0] }, &mut h, &mut o);
+    b.tick(&mut h, now);
+    assert!(near(h.params[&s][0], 0.8), "another device's CC 74 is another source");
+}
+
+#[test]
+fn the_wheel_and_the_pedal_on_one_parameter_add_up_and_an_unmoved_pedal_is_at_rest() {
+    let d = tmp("morph-sum");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Synth".into() }, &mut h, &mut o);
+    let s = o.last_current().unwrap().trailing_zeros() as usize;
+    b.command(Cmd::Screen { name: "sound".into() }, &mut h, &mut o);
+    for src in ["wheel", "pedal"] {
+        b.command(Cmd::MorphLearn { source: src.into() }, &mut h, &mut o);
+        b.surface(FromRender::Knob { knob: 1, delta: -40 }, &mut h, &mut o); // 0.5 -> 0.3
+        b.command(Cmd::MorphLearn { source: String::new() }, &mut h, &mut o);
+    }
+    assert!(near(h.params[&s][0], 0.5), "nothing moved yet, the pedal included: {}", h.params[&s][0]);
+    let now = Instant::now();
+    wheel(&mut b, &mut h, &mut o, 127);
+    assert!(near(h.params[&s][0], 0.3));
+    b.pedal(FromRender::Pedal([0xB0, 11, 127]), &mut h, &mut o, now);
+    b.tick(&mut h, now);
+    assert!(near(h.params[&s][0], 0.1), "both at full: twice the distance: {}", h.params[&s][0]);
+    wheel(&mut b, &mut h, &mut o, 0);
+    assert!(near(h.params[&s][0], 0.3), "the pedal's share stays: {}", h.params[&s][0]);
+}
+
+#[test]
+fn a_q_link_holding_a_parameter_is_not_a_morph_source() {
+    let d = tmp("morph-pinned");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::PinKnob { knob: 1 }, &mut h, &mut o);
+    b.command(Cmd::MorphLearn { source: "q1".into() }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.morph_learn, "");
+}
+
+#[test]
+fn the_rotary_pedal_switches_every_organ_device_between_slow_and_fast() {
+    let d = tmp("rotary");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    let organ = (0..3).find(|&s| kind(&h, s) == "organ").unwrap();
+    let mut names: Vec<String> = (0..6).map(|i| format!("P{i}")).collect();
+    names[4] = "Rotary Speed".into();
+    h.names.insert(organ, names);
+    h.params.get_mut(&organ).unwrap()[4] = 0.0;
+    b.command(Cmd::Rotary, &mut h, &mut o);
+    let v = h.params[&organ][4];
+    assert!((0.34..0.67).contains(&v), "fast: {v}");
+    assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().rotary_fast);
+    b.command(Cmd::Rotary, &mut h, &mut o);
+    assert!(h.params[&organ][4] < 0.34, "slow again");
+    assert_eq!(rig::pedals::Action::parse("rotary"), Some(rig::pedals::Action::Rotary));
+}
+
+#[test]
+fn note_repeat_is_always_the_rotary_button_and_lights_while_fast() {
+    // Ours (2026-12-08): one hardware button always for rotary fast/slow, on any page.
+    use engine::controls::Button;
+    let d = tmp("rotary-latch");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    let organ = (0..3).find(|&s| kind(&h, s) == "organ").unwrap();
+    let mut names: Vec<String> = (0..6).map(|i| format!("P{i}")).collect();
+    names[4] = "Rotary Speed".into();
+    h.names.insert(organ, names);
+    h.params.get_mut(&organ).unwrap()[4] = 0.0;
+    let lit = |o: &Rec| o.leds.iter().rev().find_map(|l| if let Led::Button { note, value } = l { (*note == Button::NoteRepeat.note()).then_some(*value) } else { None });
+    for page in ["perform", "sound"] {
+        b.command(Cmd::Screen { name: page.into() }, &mut h, &mut o);
+        b.surface(FromRender::Button { button: Button::NoteRepeat, down: true }, &mut h, &mut o);
+        b.surface(FromRender::Button { button: Button::NoteRepeat, down: false }, &mut h, &mut o);
+        assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().rotary_fast, "fast on {page}");
+        assert_eq!(lit(&o), Some(3), "bright while fast");
+        b.surface(FromRender::Button { button: Button::NoteRepeat, down: true }, &mut h, &mut o);
+        assert!(!b.take_view(&h, &[], 0.0, 0.0, true).unwrap().rotary_fast);
+        assert_eq!(lit(&o), Some(1), "dim while slow");
+    }
+}
+
+#[test]
+fn a_sound_opens_on_its_quick_page_of_four_chosen_qlinks() {
+    let d = tmp("quick");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    let s = o.last_current().unwrap().trailing_zeros() as usize;
+    b.command(Cmd::Screen { name: "sound".into() }, &mut h, &mut o);
+    // P2 on quick Q3 from page 1, P5 on quick Q2 from page 2.
+    b.command(Cmd::QuickKnob { knob: 3 }, &mut h, &mut o);
+    b.command(Cmd::Page { delta: 1 }, &mut h, &mut o);
+    b.command(Cmd::QuickKnob { knob: 2 }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.quick, [false, true, false, false], "this page's Q2 is on the quick page");
+    assert_ne!(v.sections[v.section], "Quick", "setting one leaves the page where it was");
+    // Picking the sound again opens its quick page.
+    b.command(Cmd::AddLayer { plugin: "Organ".into() }, &mut h, &mut o);
+    b.command(Cmd::SelectLayer { layer: 0 }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!((v.sections[0].as_str(), v.section), ("Quick", 0));
+    let names: Vec<&str> = v.knobs.iter().map(|k| k.name.as_str()).collect();
+    assert_eq!(names, ["", "P5", "P2", ""]);
+    assert_eq!(v.quick, [false, true, true, false]);
+    // Its Q-Links turn those, and they can be pinned on stage from here.
+    let before = h.params[&s][5];
+    b.command(Cmd::Knob { knob: 2, delta: 10 }, &mut h, &mut o);
+    assert!(h.params[&s][5] > before);
+    b.command(Cmd::Knob { knob: 1, delta: 10 }, &mut h, &mut o); // an empty one does nothing
+    b.command(Cmd::PinKnob { knob: 3 }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.pinned, [false, false, true, false]);
+    assert_eq!(v.perform[2].name, "P2");
+    // Saved with the sound.
+    b.save_all(&mut h);
+    let file = std::fs::read_to_string(std::fs::read_dir(d.join("sounds")).unwrap().next().unwrap().unwrap().path()).unwrap();
+    assert!(file.contains("\"quick\""), "{file}");
+    // Taking both off leaves no quick page.
+    b.command(Cmd::QuickKnob { knob: 2 }, &mut h, &mut o);
+    b.command(Cmd::QuickKnob { knob: 3 }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.sections.iter().all(|s| s != "Quick"), "{:?}", v.sections);
+    assert_eq!(v.section, 0);
+}
+
+#[test]
+fn the_buttons_do_what_their_labels_say() {
+    use engine::controls::Button as B;
+    let d = tmp("labels");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    let press = |b: &mut Brain, h: &mut FakeHosts, o: &mut Rec, button: B| {
+        b.surface(FromRender::Button { button, down: true }, h, o);
+        b.surface(FromRender::Button { button, down: false }, h, o);
+    };
+    let at = |b: &mut Brain, h: &FakeHosts| {
+        let v = b.take_view(h, &[], 0.0, 0.0, true).unwrap();
+        (v.song, v.step)
+    };
+    // + and - step through the song, SHIFT moves songs, PLAY START goes to the song's start.
+    press(&mut b, &mut h, &mut o, B::Plus);
+    assert_eq!(at(&mut b, &h), (0, 1));
+    b.surface(FromRender::Button { button: B::Shift, down: true }, &mut h, &mut o);
+    press(&mut b, &mut h, &mut o, B::Plus);
+    b.surface(FromRender::Button { button: B::Shift, down: false }, &mut h, &mut o);
+    assert_eq!(at(&mut b, &h), (1, 0));
+    b.surface(FromRender::Button { button: B::Shift, down: true }, &mut h, &mut o);
+    press(&mut b, &mut h, &mut o, B::Minus);
+    b.surface(FromRender::Button { button: B::Shift, down: false }, &mut h, &mut o);
+    assert_eq!(at(&mut b, &h), (0, 0));
+    press(&mut b, &mut h, &mut o, B::Plus);
+    press(&mut b, &mut h, &mut o, B::Minus);
+    assert_eq!(at(&mut b, &h), (0, 0));
+    press(&mut b, &mut h, &mut o, B::Plus);
+    press(&mut b, &mut h, &mut o, B::PlayStart);
+    assert_eq!(at(&mut b, &h), (0, 0));
+    // STOP is the panic.
+    press(&mut b, &mut h, &mut o, B::Stop);
+    assert!(matches!(o.render.last(), Some(ToRender::Panic)));
+    // MIXER brings up the Mixer page, MENU Global, TRACK EDIT the sound's Touch sheet.
+    press(&mut b, &mut h, &mut o, B::Mixer);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().screen, "mixer");
+    press(&mut b, &mut h, &mut o, B::Menu);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().screen, "global");
+    press(&mut b, &mut h, &mut o, B::TrackEdit);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().screen, "touch");
+    // FULL LEVEL steps the curve, ERASE removes the sound only on a second press.
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    press(&mut b, &mut h, &mut o, B::FullLevel);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().layers[0].curve, "hard");
+    press(&mut b, &mut h, &mut o, B::Erase);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().layers.len(), 1, "asks first");
+    press(&mut b, &mut h, &mut o, B::Erase);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().layers.len(), 0);
+    // TAP TEMPO: the plugins get the tapped tempo.
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    let s = o.last_current().unwrap().trailing_zeros() as usize;
+    let t0 = Instant::now();
+    for i in 0..4u64 {
+        b.tap_tempo(t0 + Duration::from_millis(500 * i));
+    }
+    b.tick(&mut h, t0 + Duration::from_secs(3));
+    assert_eq!(h.tempos.last(), Some(&(s, 120.0)));
+    for i in 0..4u64 {
+        b.tap_tempo(t0 + Duration::from_secs(10) + Duration::from_millis(600 * i));
+    }
+    b.tick(&mut h, t0 + Duration::from_secs(14));
+    assert_eq!(h.tempos.last(), Some(&(s, 100.0)));
+    // Every button that does something is lit.
+    let lit = |o: &Rec, n: u8| o.leds.iter().rev().find_map(|l| if let Led::Button { note, value } = l { (*note == n).then_some(*value) } else { None });
+    for button in [B::Plus, B::Minus, B::PlayStart, B::Stop, B::Mixer, B::TrackEdit, B::TapTempo, B::QLink] {
+        assert!(lit(&o, button.note()).unwrap_or(0) > 0, "{button:?}");
+    }
+}
+
+/// A plugin folder with a two-page MPC skin: page 1 a knob on P2 and a slider on P4, page 2 a knob
+/// on P5; its Q-Links put P2 and P4 on page 1's first bank, P5 on page 2's.
+fn install_skin(plugins: &Path, name: &str) {
+    let skins = plugins.join(name).join("Plugin Skins");
+    std::fs::create_dir_all(&skins).unwrap();
+    let ent = |kind: &str, data: serde_json::Value, bounds: &str, p: i32| serde_json::json!({
+        "version": 2, "componentData": {"version": 1, "name": "", "type": kind, "data": data},
+        "handle remapping": {"version": 1, "map": [{"key": "Data", "value": format!("Parameter {p}")}]},
+        "bounds": {"version": 2, "showWhenDataModelInvalid": "Hide", "whenVisible": "Always", "boundsType": "Absolute", "bounds": bounds}
+    });
+    let knob = |p| ent("Knob", serde_json::json!({"knobType": "GenericLegacy", "handleName": "Data"}), "100 100 80 80", p);
+    let tab = |name: &str, fnkey: u32, items: Vec<serde_json::Value>| serde_json::json!({"version": 1, "tabName": name, "fnKeyIndex": fnkey, "fnKeySubIndex": 0, "componentDefinition": {"version": 2, "componentsData": items}});
+    let tui = serde_json::json!({"pageData": {"version": 1, "componentDefinitions": {"localComponentDefinitions": []}, "tabs": [
+        tab("ONE", 0, vec![knob(2), ent("Slider", serde_json::json!({"sliderType": "ColourBar", "handleName": "Data"}), "300 100 40 200", 4)]),
+        tab("TWO", 1, vec![knob(5)]),
+    ]}});
+    let ql = |tab: u32, q13: i32, q9: i32| {
+        let mut m = serde_json::Map::new();
+        for n in 1..=16 {
+            m.insert(format!("Q-Link {n}"), serde_json::json!(match n { 13 => q13, 9 => q9, _ => -1 }));
+        }
+        serde_json::json!({"Tab": tab, "SubTab": 1, "Bank Direction": "Column", "Q-Links": m})
+    };
+    let qlinks = serde_json::json!({"version": 4, "Screen Mode Q-Links": {"version": 4, "map": [ql(1, 2, 4), ql(2, 5, -1)]}});
+    std::fs::write(skins.join("TUI.json"), tui.to_string()).unwrap();
+    std::fs::write(skins.join("Q-Links.json"), qlinks.to_string()).unwrap();
+}
+
+#[test]
+fn touching_a_panel_control_brings_its_bank_to_the_qlinks() {
+    // A page with more controls than four Q-Links: P2 in the first bank, P4 in the second.
+    let d = tmp("panel-focus");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    install_skin(&d.join("plugins"), "Piano");
+    let mut m = serde_json::Map::new();
+    for n in 1..=16 {
+        m.insert(format!("Q-Link {n}"), serde_json::json!(match n { 13 => 2, 14 => 4, _ => -1 }));
+    }
+    let ql = serde_json::json!({"version": 4, "Screen Mode Q-Links": {"version": 4, "map": [{"Tab": 1, "SubTab": 1, "Bank Direction": "Column", "Q-Links": m}]}});
+    std::fs::write(d.join("plugins/Piano/Plugin Skins/Q-Links.json"), ql.to_string()).unwrap();
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::Panel { tab: Some(0) }, &mut h, &mut o);
+    let names = |b: &mut Brain, h: &FakeHosts| b.take_view(h, &[], 0.0, 0.0, true).unwrap().knobs.iter().map(|k| k.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&mut b, &h)[0], "P2");
+    b.command(serde_json::from_str(r#"{"cmd":"panel_focus","param":4}"#).unwrap(), &mut h, &mut o);
+    assert_eq!(names(&mut b, &h)[0], "P4", "a touch, no change: the Q-Links take its bank");
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().panel.unwrap().bank, 1);
+    b.command(Cmd::PanelFocus { param: 2 }, &mut h, &mut o);
+    assert_eq!(names(&mut b, &h)[0], "P2");
+    b.command(Cmd::PanelFocus { param: 99 }, &mut h, &mut o);
+    assert_eq!(names(&mut b, &h)[0], "P2", "a control on no Q-Link leaves them");
+}
+
+#[test]
+fn a_sound_with_an_mpc_skin_shows_its_own_panel_and_the_qlinks_follow_it() {
+    let d = tmp("panel");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    install_skin(&d.join("plugins"), "Piano");
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Organ".into() }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::SelectLayer { layer: 1 }, &mut h, &mut o);
+    let s = h.slots.iter().find(|(_, (p, _))| p.ends_with("Piano")).map(|(&s, _)| s).unwrap();
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.layers.iter().map(|l| l.panel).collect::<Vec<_>>(), [false, true], "only the plugin with a skin has a panel");
+    assert!(v.panel.is_none());
+    assert!(v.plugins_dir.ends_with("plugins"));
+
+    b.command(Cmd::Panel { tab: Some(0) }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    let p = v.panel.clone().unwrap();
+    assert!(p.folder.ends_with("Piano"), "{}", p.folder);
+    assert_eq!(p.tab, 0);
+    assert_eq!(p.params.iter().map(|p| p.index).collect::<Vec<_>>(), [2, 4], "the values the page shows");
+    assert_eq!(v.knobs.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["P2", "P4", "", ""], "the Q-Links turn the page's bank");
+
+    let before = h.params[&s][2];
+    b.command(Cmd::Knob { knob: 1, delta: 10 }, &mut h, &mut o);
+    assert!(h.params[&s][2] > before);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.panel.unwrap().params[0].value, h.params[&s][2], "the panel shows the knob's new value");
+
+    b.command(Cmd::PanelSet { param: 4, value: 0.9 }, &mut h, &mut o);
+    assert_eq!(h.params[&s][4], 0.9);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.panel.unwrap().params[1].display, "90 %");
+
+    b.command(Cmd::Panel { tab: Some(1) }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.knobs[0].name, "P5");
+    assert_eq!(v.panel.unwrap().tab, 1);
+
+    // Picking the sound without a skin closes the panel; its Q-Links are its sections again.
+    b.command(Cmd::SelectLayer { layer: 0 }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.panel.is_none());
+    b.command(Cmd::Panel { tab: Some(0) }, &mut h, &mut o);
+    assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().panel.is_none());
+
+    b.command(Cmd::SelectLayer { layer: 1 }, &mut h, &mut o);
+    b.command(Cmd::Panel { tab: Some(0) }, &mut h, &mut o);
+    b.command(Cmd::Panel { tab: None }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.panel.is_none());
+    assert_eq!(v.knobs[0].name, "P0");
+}
+
+#[test]
+fn a_device_opens_its_own_panel_with_pianos_by_category() {
+    let d = tmp("s4panel");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+    b.command(Cmd::Panel { tab: Some(0) }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.panel.is_none(), "not the generic skin");
+    let p = v.s4.clone().expect("the native panel");
+    assert_eq!((p.kind.as_str(), p.layer.as_str()), ("piano", "A"));
+    assert_eq!(p.cats.first().map(|c| c.name.as_str()), Some("Grand Piano"));
+    assert_eq!(p.cat, 0, "the current piano's category");
+    assert!(p.items.iter().any(|i| i.current && i.name == "White Grand"));
+    assert_eq!(p.playing, "White Grand · XL 6.3");
+    assert!(p.params.iter().any(|q| q.field == "Timbre" && q.index == 53));
+    assert_eq!(v.knobs.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["Volume", "Timbre", "KB Touch", "Dyn Comp"]);
+
+    // Another category, then a pick there.
+    b.command(Cmd::S4Cat { index: 4 }, &mut h, &mut o);
+    let p = b.take_view(&h, &[], 0.0, 0.0, true).unwrap().s4.unwrap();
+    assert_eq!((p.cat, p.items[0].name.as_str()), (4, "Clavinet D6"));
+    b.command(Cmd::S4Pick { id: p.items[0].id.clone() }, &mut h, &mut o);
+    let p = b.take_view(&h, &[], 0.0, 0.0, true).unwrap().s4.unwrap();
+    assert_eq!(p.playing, "Clavinet D6 · 6.0");
+    assert!(p.items[0].current);
+
+    // A tap on Timbre sets the plugin's parameter.
+    let timbre = p.params.iter().find(|q| q.field == "Timbre").unwrap().clone();
+    b.command(Cmd::PanelSet { param: timbre.index, value: timbre.value_for(3.0) }, &mut h, &mut o);
+    let p = b.take_view(&h, &[], 0.0, 0.0, true).unwrap().s4.unwrap();
+    assert_eq!(p.params.iter().find(|q| q.field == "Timbre").unwrap().display, "Bright");
+
+    b.command(Cmd::Panel { tab: None }, &mut h, &mut o);
+    assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().s4.is_none());
+}
+
+#[test]
+fn a_device_without_a_panel_file_has_no_own_panel_and_a_broken_one_says_so() {
+    let d = tmp("s4nopanel");
+    let mut b = brain_with_devices(&d);
+    let mut t: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d.join(rig::devices::DEVICES_FILE)).unwrap()).unwrap();
+    t["devices"][0].as_object_mut().unwrap().remove("panel");
+    t["devices"][1]["panel"] = "panels/missing.json".into();
+    std::fs::write(d.join(rig::devices::DEVICES_FILE), t.to_string()).unwrap();
+    drop(b);
+    let mut b = brain(&d);
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+    b.command(Cmd::Panel { tab: Some(0) }, &mut h, &mut o);
+    assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().s4.is_none(), "no panel file: no own panel");
+    b.command(Cmd::Panel { tab: None }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Stage Organ".into() }, &mut h, &mut o);
+    b.command(Cmd::Panel { tab: Some(0) }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.s4.is_none());
+    assert!(v.message.contains("missing.json"), "{}", v.message);
+}
+
+#[test]
+fn a_synth_devices_panel_lists_only_its_categorys_waves() {
+    let d = tmp("s4synth");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Stage Synth".into() }, &mut h, &mut o);
+    b.command(Cmd::Panel { tab: Some(0) }, &mut h, &mut o);
+    let p = b.take_view(&h, &[], 0.0, 0.0, true).unwrap().s4.unwrap();
+    assert_eq!(p.kind, "synth");
+    assert_eq!(p.osc_cats[1].name, "Sub Osc");
+    assert_eq!(p.waves, ["Square Saw", "Pulse Saw", "Sine Saw"], "category 1 of Analog");
+    assert!(p.cats.is_empty(), "no sample list unless the oscillator plays samples");
+    let ty = p.params.iter().find(|q| q.field == "Osc Type").unwrap().clone();
+    b.command(Cmd::PanelSet { param: ty.index, value: ty.value_for(4.0) }, &mut h, &mut o);
+    let p = b.take_view(&h, &[], 0.0, 0.0, true).unwrap().s4.unwrap();
+    assert_eq!(p.cats.first().map(|c| c.name.as_str()), Some("Strings Ensemble"), "samples by the plugin's categories");
+}
+
+#[test]
+fn an_installed_plugin_shows_up_after_a_rescan() {
+    let d = tmp("rescan");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    let before = b.take_view(&h, &[], 0.0, 0.0, true).unwrap().plugins;
+    let folder = d.join("plugins").join("Maker - VST - New");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("new.so"), b"").unwrap();
+    b.command(Cmd::Rescan, &mut h, &mut o);
+    let after = b.take_view(&h, &[], 0.0, 0.0, true).unwrap().plugins;
+    assert_eq!(after.len(), before.len() + 1);
+    assert!(after.iter().any(|p| p == "Maker - VST - New"));
+}
+
+#[test]
+fn the_mixer_sets_any_sounds_level_and_mute_without_selecting_it() {
+    let d = tmp("mixer");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Synth".into() }, &mut h, &mut o);
+    b.command(Cmd::SelectLayer { layer: 1 }, &mut h, &mut o);
+    b.command(Cmd::LayerLevel { layer: 0, delta_db: -4.5 }, &mut h, &mut o);
+    b.command(Cmd::LayerMute { layer: 0 }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.selected, 1, "the selection stays where it was");
+    assert_eq!((v.layers[0].level_db, v.layers[0].mute), (-4.5, true));
+    assert_eq!((v.layers[1].level_db, v.layers[1].mute), (0.0, false));
+    // Past the last sound nothing happens.
+    b.command(Cmd::LayerLevel { layer: 7, delta_db: 3.0 }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.layers[1].level_db, 0.0);
+}
+
+#[test]
+fn the_view_carries_the_mixers_meters() {
+    let d = tmp("meters");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.set_meters(live::brain::MixMeters { mix_peak: 1.2, fx_peaks: [0.25, 0.5], spectrum: vec![-30.0; 32] });
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.mix_peak, 1.2);
+    assert_eq!(v.fx_peaks, vec![0.25, 0.5]);
+    assert_eq!(v.spectrum.len(), 32);
+}
+
+#[test]
+fn the_light_screen_is_a_global_setting_that_survives_a_restart() {
+    let d = tmp("light");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    assert!(!b.take_view(&h, &[], 0.0, 0.0, true).unwrap().light, "dark by default");
+    b.command(Cmd::Look { light: true }, &mut h, &mut o);
+    assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().light);
+    let mut again = brain(&d);
+    again.start(&mut h, &mut o);
+    assert!(again.take_view(&h, &[], 0.0, 0.0, true).unwrap().light, "kept with the global settings");
+}
+
+#[test]
+fn a_tapped_value_follows_the_big_wheel_on_any_page() {
+    // Ours (2026-12-08): tap a value on the screen, then turn the big knob as well as the Q-Links.
+    let d = tmp("wheel-focus");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::Screen { name: "perform".into() }, &mut h, &mut o);
+    b.command(Cmd::Wheel { run: r#"{"cmd":"layer_level","layer":0,"delta_db":%D}"#.into(), step: 0.5 }, &mut h, &mut o);
+    b.surface(FromRender::Wheel(3), &mut h, &mut o);
+    b.surface(FromRender::Wheel(-1), &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.layers[0].level_db, 1.0);
+    // Integer commands get whole numbers.
+    b.command(Cmd::Wheel { run: r#"{"cmd":"song_transpose","delta":%D}"#.into(), step: 1.0 }, &mut h, &mut o);
+    b.surface(FromRender::Wheel(2), &mut h, &mut o);
+    // Another page lets go of it: the wheel does what it did before.
+    b.command(Cmd::Screen { name: "setlist".into() }, &mut h, &mut o);
+    b.surface(FromRender::Wheel(4), &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.layers[0].level_db, 1.0);
+    assert_eq!(v.song_transpose, 2);
+}
+
+#[test]
+fn scene_ii_flips_which_sounds_play_and_every_step_starts_on_scene_i() {
+    let d = tmp("scene");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Organ".into() }, &mut h, &mut o);
+    b.command(Cmd::Scenes { on: true }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.scene, 0, "no scene II yet");
+    let slots: Vec<usize> = (0..64).filter(|s| o.last_current().unwrap() & (1 << s) != 0).collect();
+    assert_eq!(slots.len(), 2);
+
+    // To scene II (a copy of I), mute the organ there, back to I: the organ plays again.
+    b.command(Cmd::Scene, &mut h, &mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().scene, 2);
+    b.command(Cmd::LayerMute { layer: 1 }, &mut h, &mut o);
+    let organ = slots[1];
+    assert_eq!(last_gain(&o, organ), Some(0.0));
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.layers[1].mute && !v.layers[0].mute);
+    b.surface(FromRender::Button { button: engine::controls::Button::TcOnOff, down: true }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.scene, 1);
+    assert!(!v.layers[1].mute, "scene I keeps its own mutes");
+    assert_eq!(last_gain(&o, organ), Some(1.0));
+
+    // A step change starts on scene I; coming back too.
+    b.command(Cmd::Scene, &mut h, &mut o);
+    assert_eq!(last_gain(&o, organ), Some(0.0));
+    b.command(Cmd::Next, &mut h, &mut o);
+    b.command(Cmd::Prev, &mut h, &mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().scene, 1);
+    assert_eq!(last_gain(&o, organ), Some(1.0));
+
+    // Saved with the song; ForgetScene takes it away.
+    b.tick(&mut h, Instant::now() + Duration::from_secs(3));
+    let file = std::fs::read_dir(d.join("sounds")).unwrap().next().unwrap().unwrap().path();
+    assert!(std::fs::read_to_string(&file).unwrap().contains("mute_ii"));
+    b.command(Cmd::ForgetScene, &mut h, &mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().scene, 0);
+}
+
+#[test]
+fn tap_tempo_shows_on_screen_and_times_the_delay() {
+    // Ours (2026-12-08): tap tempo didn't change the tempo: the plugins got it, the screen and
+    // the delay did not.
+    use engine::controls::Button;
+    let d = tmp("tap-screen");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().tempo_tapped, None);
+    let t0 = Instant::now();
+    for i in 0..4u64 {
+        b.tap_tempo(t0 + Duration::from_millis(600 * i));
+    }
+    b.surface(FromRender::Button { button: Button::Shift, down: false }, &mut h, &mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().tempo_tapped, Some(100.0));
+    // A quarter at 100 BPM is 600 ms.
+    let fx = o.render.iter().rev().find_map(|c| match c { ToRender::Fx { delay_ms, .. } => Some(*delay_ms), _ => None });
+    assert_eq!(fx, Some(600.0));
+    // The next song has its own tempo again.
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().tempo_tapped, None);
+}
+
+#[test]
+fn scenes_are_a_setting_and_each_sound_joins_scene_ii_from_the_mixer() {
+    // Ours (2026-12-08): toggle a sound for scene II only from the mixer, one button per
+    // plugin strip; and scenes only when switched on in Settings.
+    use engine::controls::Button;
+    let d = tmp("scene-mixer");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Organ".into() }, &mut h, &mut o);
+    let organ = (0..64).filter(|s| o.last_current().unwrap() & (1 << s) != 0).nth(1).unwrap();
+    // Off (the default): nothing happens, not even from TC ON/OFF.
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(!v.scenes);
+    b.command(Cmd::SceneLayer { layer: 1 }, &mut h, &mut o);
+    b.surface(FromRender::Button { button: Button::TcOnOff, down: true }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.scene, 0);
+    assert!(v.layers.iter().all(|l| l.in_ii), "no scene II: every sound counts as in it");
+    // On: the organ's button goes from I+II to I only; the step has a scene II now, and still
+    // plays scene I. Ours (2026-12-08): three ways, I, II or I+II.
+    b.command(Cmd::Scenes { on: true }, &mut h, &mut o);
+    b.command(Cmd::SceneLayer { layer: 1 }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.scenes);
+    assert_eq!(v.scene, 1);
+    assert!(v.layers[0].in_ii && !v.layers[1].in_ii && v.layers[1].in_i);
+    assert!(!v.layers[1].mute, "scene I still plays the organ");
+    b.surface(FromRender::Button { button: Button::TcOnOff, down: true }, &mut h, &mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().scene, 2);
+    assert_eq!(last_gain(&o, organ), Some(0.0));
+    // Next: II only. It plays here on scene II, and not on scene I.
+    b.command(Cmd::SceneLayer { layer: 1 }, &mut h, &mut o);
+    assert_eq!(last_gain(&o, organ), Some(1.0));
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.layers[1].in_ii && !v.layers[1].in_i);
+    b.surface(FromRender::Button { button: Button::TcOnOff, down: true }, &mut h, &mut o);
+    assert_eq!(last_gain(&o, organ), Some(0.0), "not on scene I");
+    // Next: I+II again.
+    b.command(Cmd::SceneLayer { layer: 1 }, &mut h, &mut o);
+    assert_eq!(last_gain(&o, organ), Some(1.0));
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.layers[1].in_ii && v.layers[1].in_i);
+    // The setting is kept with the global settings.
+    let h2 = FakeHosts::default();
+    let mut b2 = brain(&d);
+    assert!(b2.take_view(&h2, &[], 0.0, 0.0, true).unwrap().scenes);
+}
+
+#[test]
+fn a_solo_plays_only_the_soloed_sounds_until_the_step_changes() {
+    // Ours (2026-12-08): solo buttons in the mixer, to test sounds alone. Not saved.
+    let d = tmp("solo");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Organ".into() }, &mut h, &mut o);
+    let slots: Vec<usize> = (0..64).filter(|s| o.last_current().unwrap() & (1 << s) != 0).collect();
+    let (piano, organ) = (slots[0], slots[1]);
+    b.command(Cmd::LayerSolo { layer: 1 }, &mut h, &mut o);
+    assert_eq!(last_gain(&o, piano), Some(0.0));
+    assert_eq!(last_gain(&o, organ), Some(1.0));
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(!v.layers[0].solo && v.layers[1].solo);
+    assert!(!v.layers[0].mute, "a solo is not a mute: nothing saved");
+    // Both soloed: both play.
+    b.command(Cmd::LayerSolo { layer: 0 }, &mut h, &mut o);
+    assert_eq!(last_gain(&o, piano), Some(1.0));
+    b.command(Cmd::LayerSolo { layer: 0 }, &mut h, &mut o);
+    b.command(Cmd::LayerSolo { layer: 1 }, &mut h, &mut o);
+    assert_eq!(last_gain(&o, piano), Some(1.0), "no solo left: all play");
+    // A solo ends with the step.
+    b.command(Cmd::LayerSolo { layer: 1 }, &mut h, &mut o);
+    b.command(Cmd::Goto { song: 0, step: 1 }, &mut h, &mut o);
+    b.command(Cmd::Goto { song: 0, step: 0 }, &mut h, &mut o);
+    assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().layers.iter().all(|l| !l.solo));
+    assert_eq!(last_gain(&o, piano), Some(1.0));
+}
+
+#[test]
+fn a_sound_takes_a_midi_channel_for_an_external_keyboard_and_keeps_it() {
+    // Ours (2026-12-08): a MIDI input channel per sound, for external keyboards (Aux KB).
+    let d = tmp("channel");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().layers[0].channel, 0);
+    b.command(Cmd::Channel { delta: 2 }, &mut h, &mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().layers[0].channel, 2);
+    assert!(o.render.iter().any(|c| matches!(c, ToRender::Zone { zone, .. } if zone.channel == 2)), "the render thread was told");
+    b.command(Cmd::Channel { delta: -3 }, &mut h, &mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().layers[0].channel, 16, "round from the MPC's keys to 16");
+    b.command(Cmd::Save, &mut h, &mut o);
+    let h2 = FakeHosts::default();
+    let mut o2 = Rec::default();
+    let mut b2 = brain(&d);
+    b2.start(&mut FakeHosts::default(), &mut o2);
+    assert_eq!(b2.take_view(&h2, &[], 0.0, 0.0, true).unwrap().layers[0].channel, 16);
+}
+
+fn clocks(o: &Rec) -> Vec<ToRender> {
+    o.render.iter().filter(|c| matches!(c, ToRender::Clock { .. } | ToRender::ClockStop)).copied().collect()
+}
+
+#[test]
+fn the_midi_clock_starts_with_each_song_follows_a_tapped_tempo_and_can_be_turned_off() {
+    let d = tmp("clock");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    // Song 1 has no tempo: Start at 120.
+    assert_eq!(clocks(&o), vec![ToRender::Clock { bpm: 120.0, start: true }]);
+    // The next step of the same song: no restart.
+    b.command(Cmd::Next, &mut h, &mut o);
+    assert_eq!(clocks(&o).len(), 1);
+    // The next song: Start again.
+    b.command(Cmd::Next, &mut h, &mut o);
+    assert_eq!(clocks(&o)[1..], [ToRender::Clock { bpm: 120.0, start: true }]);
+    // Taps 0.4 s apart: 150 BPM, a new tempo without a restart (sent with the next surface event).
+    let t0 = Instant::now();
+    for k in 0..4 {
+        b.tap_tempo(t0 + Duration::from_millis(400 * k));
+    }
+    b.surface(FromRender::Wheel(0), &mut h, &mut o);
+    assert_eq!(clocks(&o)[2..], [ToRender::Clock { bpm: 150.0, start: false }]);
+    // Off: Stop, and kept off for the next run.
+    b.set_clock_out(false, &mut o);
+    assert_eq!(clocks(&o)[3..], [ToRender::ClockStop]);
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    assert!(clocks(&o).is_empty());
+    b.set_clock_out(true, &mut o);
+    assert_eq!(clocks(&o), vec![ToRender::Clock { bpm: 120.0, start: true }]);
+}
+
+#[test]
+fn a_step_plays_the_same_sounds_as_a_step_set_up_earlier() {
+    // Ours (2026-12-08): some steps play the sounds of a step configured earlier.
+    let d = tmp("sameas");
+    let plugins = d.join("plugins");
+    std::fs::create_dir_all(&plugins).unwrap();
+    let mut s = set();
+    s.entries[0] = Entry::Song(song("s1", &[("v", "Verse", 10), ("c", "Chorus", 11), ("v2", "Verse 2", 12), ("c2", "Chorus 2", 13)]));
+    let paths = || Paths { sounds: d.join("sounds"), plugins: plugins.clone(), set: d.join("setlist.json") };
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = Brain::new(paths(), s.clone(), Position::start());
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::Goto { song: 0, step: 1 }, &mut h, &mut o);
+    b.command(Cmd::OwnSounds, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Organ".into() }, &mut h, &mut o);
+    b.command(Cmd::Goto { song: 0, step: 2 }, &mut h, &mut o);
+    b.command(Cmd::OwnSounds, &mut h, &mut o);
+    b.command(Cmd::RemoveLayer, &mut h, &mut o);
+    // Chorus 2 plays Verse 2's, the nearest earlier; set it to play the chorus's.
+    b.command(Cmd::Goto { song: 0, step: 3 }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.shared_from.as_deref(), Some("Verse 2"));
+    let names: Vec<&str> = v.sound_steps.iter().map(|(_, n)| n.as_str()).collect();
+    assert_eq!(names, ["Verse", "Chorus", "Verse 2"], "the steps with their own sounds");
+    b.command(Cmd::SameAs { step: Some(1) }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.shared_from.as_deref(), Some("Chorus"));
+    assert!(v.same_as);
+    assert_eq!(v.layers.len(), 2);
+    // Kept with the song.
+    b.command(Cmd::Save, &mut h, &mut o);
+    let mut b2 = Brain::new(paths(), s.clone(), Position { song: 0, step: 3 });
+    let (mut h2, mut o2) = (FakeHosts::default(), Rec::default());
+    b2.start(&mut h2, &mut o2);
+    let v = b2.take_view(&h2, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.shared_from.as_deref(), Some("Chorus"));
+    // Undone: the nearest earlier again.
+    b2.command(Cmd::SameAs { step: None }, &mut h2, &mut o2);
+    let v = b2.take_view(&h2, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.shared_from.as_deref(), Some("Verse 2"));
+    assert!(!v.same_as);
+}
+
+/// An FX rack plugin's parameter names, as the plugin gives them for `knobs` per unit.
+fn rack_names(knobs: &[&[&str]]) -> Vec<String> {
+    let mut out = Vec::new();
+    for u in 0..8 {
+        out.push(format!("Unit {} Type", u + 1));
+        let k = knobs.get(u).copied().unwrap_or(&[]);
+        for i in 0..6 {
+            out.push(k.get(i).map_or(format!("Unit {} Knob {}", u + 1, i + 1), |n| format!("Unit {} {n}", u + 1)));
+        }
+    }
+    out
+}
+
+#[test]
+fn the_fx_picker_sets_a_units_type_and_its_pedal_bypasses_and_moves_it() {
+    use rig::fxunits::{by_name, type_value};
+    let d = tmp("fx-picker");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_racks(&d);
+    b.start(&mut h, &mut o);
+    let rack = rack_slots(&o)[0].0 as usize;
+    h.params.insert(rack, vec![0.0; 56]);
+    h.names.insert(rack, rack_names(&[&["Drive", "Bass", "Mid", "Treble", "Mid Freq"], &["Rate", "Amount"]]));
+    b.command(Cmd::EditRack { rack: 0 }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.units.len(), 8, "the rack's units are in the view");
+    assert!(v.units.iter().all(|u| u.kind == 0));
+    // The Q-Links turn a unit's own knobs, never its Type.
+    assert_eq!(v.sections.len(), 8);
+
+    let twin = by_name("Amp Twin Type I").unwrap();
+    b.command(Cmd::FxType { unit: 0, kind: twin }, &mut h, &mut o);
+    assert_eq!(h.params[&rack][0], type_value(twin));
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!((v.units[0].kind as usize, v.units[0].on), (twin, true));
+    assert_eq!(v.section, 0);
+    assert_eq!(v.knobs[0].name, "Drive", "the first knob is the amp's Drive: {:?}", v.knobs);
+    b.command(Cmd::Knob { knob: 1, delta: 10 }, &mut h, &mut o);
+    assert_eq!(h.params[&rack][0], type_value(twin), "turning Q1 leaves the type alone");
+    assert!(h.params[&rack][1] > 0.0, "it turns Drive");
+
+    // The wheel on the picker stays in the family.
+    b.command(Cmd::FxStep { unit: 0, delta: 1 }, &mut h, &mut o);
+    assert_eq!(rig::fxunits::type_of(h.params[&rack][0]), by_name("Amp Twin Type II").unwrap());
+    b.command(Cmd::FxType { unit: 0, kind: twin }, &mut h, &mut o);
+
+    // Bypassed: Off in the rack, its type kept, saved with the global settings.
+    b.command(Cmd::FxBypass { unit: 0 }, &mut h, &mut o);
+    assert_eq!(h.params[&rack][0], 0.0);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!((v.units[0].kind as usize, v.units[0].on), (twin, false));
+    b.save_all(&mut h);
+    let saved = rig::sounds::load(&d.join("sounds"), "s1", "Song s1").unwrap();
+    let kept: Vec<Vec<u16>> = saved.steps.values().map(|st| st.fx.rack_kept.clone()).find(|k| !k.is_empty()).unwrap_or_default();
+    assert_eq!(kept, vec![vec![twin as u16, 0, 0, 0, 0, 0, 0, 0]], "kept with the step");
+    b.command(Cmd::FxBypass { unit: 0 }, &mut h, &mut o);
+    assert_eq!(h.params[&rack][0], type_value(twin), "on again as it was");
+
+    // A chorus after it, then moved in front of it.
+    let chorus = by_name("Mod2 Chorus").unwrap();
+    b.command(Cmd::FxType { unit: 1, kind: chorus }, &mut h, &mut o);
+    h.params.get_mut(&rack).unwrap()[8] = 0.9; // the chorus's Rate
+    b.command(Cmd::FxMove { unit: 1, delta: -1 }, &mut h, &mut o);
+    assert_eq!(h.params[&rack][0], type_value(chorus));
+    assert_eq!(h.params[&rack][1], 0.9, "its knobs came along");
+    assert_eq!(h.params[&rack][7], type_value(twin));
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.section, 0, "the moved unit stays on the Q-Links");
+    b.command(Cmd::FxMove { unit: 0, delta: -1 }, &mut h, &mut o); // already first: nothing
+    assert_eq!(h.params[&rack][0], type_value(chorus));
+
+    // Removed.
+    b.command(Cmd::FxType { unit: 0, kind: 0 }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.units[0].kind, 0);
+}
+
+#[test]
+fn an_own_chains_bypassed_unit_is_kept_with_the_sound() {
+    use rig::fxunits::{by_name, type_value};
+    let d = tmp("fx-own-bypass");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::Insert, &mut h, &mut o);
+    let rack = rack_slots(&o)[0].0 as usize;
+    h.params.insert(rack, vec![0.0; 56]);
+    h.names.insert(rack, rack_names(&[&["Amount"]]));
+    let comp = by_name("Comp Normal").unwrap();
+    b.command(Cmd::FxType { unit: 0, kind: comp }, &mut h, &mut o);
+    b.command(Cmd::FxBypass { unit: 0 }, &mut h, &mut o);
+    assert_eq!(h.params[&rack][0], 0.0);
+    b.save_all(&mut h);
+    let saved = rig::sounds::load(&d.join("sounds"), "s1", "Song s1").unwrap();
+    let l = saved.steps.values().flat_map(|s| &s.layers).find(|l| l.insert.is_some()).unwrap();
+    assert_eq!(l.insert_kept.first().copied(), Some(comp as u16));
+    b.command(Cmd::FxBypass { unit: 0 }, &mut h, &mut o);
+    assert_eq!(h.params[&rack][0], type_value(comp));
+}
+
+#[test]
+fn the_clock_to_midi_out_is_a_setting_shown_and_kept() {
+    let d = tmp("clockout");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().clock_out, "on unless switched off");
+    b.command(Cmd::ClockOut { on: false }, &mut h, &mut o);
+    assert!(!b.take_view(&h, &[], 0.0, 0.0, true).unwrap().clock_out);
+    let mut b2 = brain(&d);
+    assert!(!b2.take_view(&FakeHosts::default(), &[], 0.0, 0.0, true).unwrap().clock_out);
+}
+
+fn vocoder_dir(name: &str) -> std::path::PathBuf {
+    let d = tmp(name);
+    let voc = d.join("plugins").join("Live OS - VST - Voxcoder Keys");
+    std::fs::create_dir_all(voc.join("VST")).unwrap();
+    std::fs::write(voc.join("plugin.json"), r#"{"kind": "instrument", "numInputs": 2, "file64": "VST/v.so"}"#).unwrap();
+    std::fs::write(voc.join("VST").join("v.so"), b"").unwrap();
+    std::fs::write(voc.join("v.so"), b"").unwrap();
+    d
+}
+
+#[test]
+fn a_vocoder_sings_with_the_usb_mic_on_auto_while_one_is_plugged_in() {
+    let (line, usb) = (Some(engine::LINE_IN_BUS as u8), Some(engine::USB_IN_BUS as u8));
+    let d = vocoder_dir("voice-auto");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Live OS - VST - Voxcoder Keys".into() }, &mut h, &mut o);
+    let voc = o.last_current().unwrap().trailing_zeros() as u8;
+    assert_eq!((last_input(&o, voc), last_line_direct(&o)), (Some(line), Some(false)), "no USB mic: the line in, not heard dry");
+    b.set_usb_audio(Some("K670 · 44.1 kHz stereo".into()), &mut h, &mut o);
+    assert_eq!((last_input(&o, voc), last_line_direct(&o)), (Some(usb), Some(true)), "plugged in: the USB mic, and the line in back in the mix");
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!((v.layers[0].takes_audio, v.layers[0].audio_in.as_str()), (true, ""), "follows the default");
+    // This sound on the line in, whatever is plugged in.
+    b.command(serde_json::from_str(r#"{"cmd":"audio_in","source":"line"}"#).unwrap(), &mut h, &mut o);
+    assert_eq!((last_input(&o, voc), last_line_direct(&o)), (Some(line), Some(false)));
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().layers[0].audio_in, "line");
+    b.command(Cmd::AudioIn { source: "default".into() }, &mut h, &mut o);
+    assert_eq!(last_input(&o, voc), Some(usb), "back to the default (Auto, mic plugged in)");
+    // The default moved to the line in, in Settings, and kept.
+    b.command(Cmd::VoiceIn { source: "line".into() }, &mut h, &mut o);
+    assert_eq!(last_input(&o, voc), Some(line));
+    b.set_usb_audio(None, &mut h, &mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().message, "USB audio in unplugged");
+    let mut b2 = brain(&d);
+    assert_eq!(b2.take_view(&FakeHosts::default(), &[], 0.0, 0.0, true).unwrap().voice_in, "line");
+    // A plain instrument has no audio in to choose.
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::AudioIn { source: "usb".into() }, &mut h, &mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().message, "This sound takes no audio");
+}
+
+#[test]
+fn the_usb_mic_level_shows_once_per_view() {
+    let d = tmp("usb-peak");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.set_usb_audio(Some("Yeti · 48 kHz mono".into()), &mut h, &mut o);
+    b.set_usb_peak(0.3);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!((v.usb_audio.as_deref(), v.usb_peak, v.voice_in.as_str()), (Some("Yeti · 48 kHz mono"), 0.3, "auto"));
+    assert_eq!(v.message, "USB audio in: Yeti · 48 kHz mono");
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().usb_peak, 0.0);
+}
+
+fn last_line_direct(o: &Rec) -> Option<bool> {
+    o.render.iter().rev().find_map(|c| if let ToRender::LineDirect(on) = c { Some(*on) } else { None })
+}
+
+fn last_input(o: &Rec, slot: u8) -> Option<Option<u8>> {
+    o.render.iter().rev().find_map(|c| match c {
+        ToRender::Input { slot: s, bus } if *s == slot => Some(*bus),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_vocoder_sound_takes_the_line_in_and_the_mic_is_not_heard_dry() {
+    let d = tmp("vocoder");
+    let voc = d.join("plugins").join("Live OS - VST - Voxcoder Keys");
+    std::fs::create_dir_all(voc.join("VST")).unwrap();
+    std::fs::write(voc.join("plugin.json"), r#"{"kind": "instrument", "numInputs": 2, "file64": "VST/v.so"}"#).unwrap();
+    std::fs::write(voc.join("VST").join("v.so"), b"").unwrap();
+    std::fs::write(voc.join("v.so"), b"").unwrap();
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    assert_eq!(last_line_direct(&o), Some(true), "no vocoder: the line in goes to the mix");
+
+    b.command(Cmd::AddLayer { plugin: "Live OS - VST - Voxcoder Keys".into() }, &mut h, &mut o);
+    let voc_slot = o.last_current().unwrap().trailing_zeros() as u8;
+    assert_eq!(last_input(&o, voc_slot), Some(Some(engine::LINE_IN_BUS as u8)), "the vocoder hears the line in");
+    assert_eq!(last_line_direct(&o), Some(false), "and the mic is not heard dry");
+
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    let piano_slot = (o.last_current().unwrap() & !(1 << voc_slot)).trailing_zeros() as u8;
+    assert_eq!(last_input(&o, piano_slot), Some(None), "a plain instrument takes no audio in");
+    assert_eq!(last_input(&o, voc_slot), Some(Some(engine::LINE_IN_BUS as u8)));
+}
+
+#[test]
+fn the_octave_buttons_move_the_keybed_and_light_while_moved() {
+    // Ours (2026-12-08): sounds reach past the 37 keys; the octave buttons move the keybed and
+    // light to show it, brighter the further it moved (as the MPC app does), off when not moved. SHIFT + octave moves the selected sound an octave instead.
+    use engine::controls::Button;
+    let d = tmp("keybed-octave");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Pad".into() }, &mut h, &mut o);
+    let lit = |o: &Rec, n: u8| o.leds.iter().rev().find_map(|l| if let Led::Button { note, value } = l { (*note == n).then_some(*value) } else { None });
+    let press = |b: &mut Brain, h: &mut FakeHosts, o: &mut Rec, button: Button| {
+        b.surface(FromRender::Button { button, down: true }, h, o);
+        b.surface(FromRender::Button { button, down: false }, h, o);
+    };
+    press(&mut b, &mut h, &mut o, Button::OctUp);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!((v.keybed_octave, v.layers[0].transpose), (1, 0), "the keybed moved, not the sound");
+    assert_eq!(o.render.iter().rev().find(|c| matches!(c, ToRender::KeybedOctave(_))), Some(&ToRender::KeybedOctave(1)));
+    assert_eq!((lit(&o, Button::OctUp.note()), lit(&o, Button::OctDown.note())), (Some(1), Some(0)));
+    press(&mut b, &mut h, &mut o, Button::OctDown);
+    press(&mut b, &mut h, &mut o, Button::OctDown);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().keybed_octave, -1);
+    assert_eq!((lit(&o, Button::OctUp.note()), lit(&o, Button::OctDown.note())), (Some(0), Some(1)));
+    press(&mut b, &mut h, &mut o, Button::OctDown);
+    assert_eq!(lit(&o, Button::OctDown.note()), Some(2), "two octaves down is brighter");
+    for _ in 0..10 {
+        press(&mut b, &mut h, &mut o, Button::OctUp);
+    }
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().keybed_octave, 3, "C6 + 3 octaves stays under 127");
+    assert_eq!((lit(&o, Button::OctUp.note()), lit(&o, Button::OctDown.note())), (Some(3), Some(0)));
+    b.surface(FromRender::Button { button: Button::Shift, down: true }, &mut h, &mut o);
+    press(&mut b, &mut h, &mut o, Button::OctUp);
+    b.surface(FromRender::Button { button: Button::Shift, down: false }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!((v.keybed_octave, v.layers[0].transpose), (3, 12));
+}
+
+/// The kits a test's brain sent, taken back so they are freed.
+fn kits(o: &Rec) -> Vec<Box<engine::sampler::Kit>> {
+    o.render.iter().filter_map(|c| if let ToRender::Kit(a) = c { Some(unsafe { live::pads::kit_from_addr(*a) }) } else { None }).collect()
+}
+
+#[test]
+fn slices_sent_to_pads_play_on_stage_and_shift_keeps_steps() {
+    use rig::samples::{ChopMode, Dest, SampleOp};
+    let d = tmp("pads");
+    // A sample in the library: two hits.
+    let mut m = vec![0.0f32; 44100];
+    for i in 0..2000 {
+        m[i] = 0.5;
+        m[22050 + i] = 0.5;
+    }
+    let lib = samples::Library::new(d.join("samples"));
+    let id = lib.add("Two hits", "", &samples::Audio::new(44100, vec![m]), None).unwrap();
+
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    assert!(!o.render.contains(&ToRender::Pads(1)), "no pads yet: they pick steps");
+
+    b.command(Cmd::Screen { name: "chop".into() }, &mut h, &mut o);
+    b.command(Cmd::Samples { op: SampleOp::Edit { id: id.clone() } }, &mut h, &mut o);
+    assert!(o.render.contains(&ToRender::Pads(2)), "the Chop screen takes the pads");
+    b.command(Cmd::Samples { op: SampleOp::Mode { mode: ChopMode::Even } }, &mut h, &mut o);
+    b.command(Cmd::Samples { op: SampleOp::Setting { delta: -2 } }, &mut h, &mut o); // 2 parts
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.samples.unwrap().edit.unwrap().slices.len(), 2);
+    assert!(v.wave.is_some());
+
+    // A pad hit on Chop, not playing: hear that slice.
+    o.render.clear();
+    b.surface(FromRender::Tap { pad: 2, velocity: 100, at: None }, &mut h, &mut o);
+    assert!(o.render.contains(&ToRender::PadHit { pad: 1, velocity: 100 }));
+
+    b.command(Cmd::Samples { op: SampleOp::Send { dest: Dest::Pads, pad: 0, song: true } }, &mut h, &mut o);
+    o.render.clear();
+    b.command(Cmd::Screen { name: "perform".into() }, &mut h, &mut o);
+    assert!(o.render.contains(&ToRender::Pads(1)), "back on stage the pads play samples");
+    let ks = kits(&o);
+    let k = ks.last().expect("the song's kit");
+    assert!(k.pads[0].buf.is_some() && k.pads[1].buf.is_some() && k.pads[2].buf.is_none());
+    assert_eq!(k.pads[0].buf.as_ref().unwrap().frames(), 22050);
+
+    // The pads belong to the song: they still play on the chorus, and are saved.
+    o.render.clear();
+    b.surface(FromRender::Next, &mut h, &mut o);
+    assert!(!o.render.iter().any(|c| matches!(c, ToRender::Pads(0))));
+    b.save_all(&mut h);
+    let saved = rig::sounds::load(&d.join("sounds"), "s1", "").unwrap();
+    assert_eq!(saved.pads.len(), 2);
+    assert_eq!(saved.pads[1].sample, id);
+
+    // A step change to a song without pads gives the pads back to the steps.
+    o.render.clear();
+    b.surface(FromRender::Next, &mut h, &mut o);
+    assert!(o.render.contains(&ToRender::Pads(0)));
+    drop(kits(&o));
+}
+
+#[test]
+fn q_links_and_the_wheel_edit_slices_on_chop_and_clean() {
+    use engine::controls::Button;
+    use rig::samples::{ChopMode, SampleOp};
+    let d = tmp("qlinks");
+    let lib = samples::Library::new(d.join("samples"));
+    let id = lib.add("Tone", "", &samples::Audio::new(44100, vec![vec![0.25f32; 44100]]), None).unwrap();
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::Screen { name: "chop".into() }, &mut h, &mut o);
+    b.command(Cmd::Samples { op: SampleOp::Edit { id } }, &mut h, &mut o);
+    b.command(Cmd::Samples { op: SampleOp::Mode { mode: ChopMode::Even } }, &mut h, &mut o);
+    let edit = |b: &mut live::brain::Brain, h: &mut FakeHosts| {
+        b.command(Cmd::Hello, h, &mut Rec::default());
+        b.take_view(h, &[], 0.0, 0.0, true).unwrap().samples.unwrap().edit.unwrap()
+    };
+    let parts = edit(&mut b, &mut h).slices.len();
+    b.command(Cmd::Samples { op: SampleOp::Select { slice: 1 } }, &mut h, &mut o);
+    let start = edit(&mut b, &mut h).slices[1].0;
+
+    // Q3: the mode's setting (parts).
+    b.surface(FromRender::Knob { knob: 3, delta: 1 }, &mut h, &mut o);
+    assert!(edit(&mut b, &mut h).slices.len() > parts, "more parts");
+    b.surface(FromRender::Knob { knob: 3, delta: -1 }, &mut h, &mut o);
+    b.command(Cmd::Samples { op: SampleOp::Select { slice: 1 } }, &mut h, &mut o);
+    // Q1: the start, 10 ms a detent; the wheel: 1 ms.
+    b.surface(FromRender::Knob { knob: 1, delta: 2 }, &mut h, &mut o);
+    assert_eq!(edit(&mut b, &mut h).slices[1].0, start + 882);
+    b.surface(FromRender::Wheel(-3), &mut h, &mut o);
+    assert_eq!(edit(&mut b, &mut h).slices[1].0, start + 882 - 132);
+    // Q4: zoom in.
+    let w = edit(&mut b, &mut h).window;
+    b.surface(FromRender::Knob { knob: 4, delta: 1 }, &mut h, &mut o);
+    let w2 = edit(&mut b, &mut h).window;
+    assert!(w2.1 - w2.0 < w.1 - w.0, "zoomed in: {w:?} -> {w2:?}");
+    // The wheel's push on Chop snaps, it does not save the song.
+    b.surface(FromRender::Button { button: Button::WheelPush, down: true }, &mut h, &mut o);
+
+    // Clean: Q1 is gain.
+    b.command(Cmd::Screen { name: "clean".into() }, &mut h, &mut o);
+    b.command(Cmd::Samples { op: SampleOp::Whole { whole: true } }, &mut h, &mut o);
+    b.surface(FromRender::Knob { knob: 1, delta: 3 }, &mut h, &mut o);
+    assert_eq!(edit(&mut b, &mut h).clean.gain_db, 1.5);
+    b.surface(FromRender::Knob { knob: 3, delta: 2 }, &mut h, &mut o);
+    assert_eq!(edit(&mut b, &mut h).clean.fade_out_ms, 20);
+}
+
+#[test]
+fn the_q_links_follow_the_device_panels_tab_and_page() {
+    let d = tmp("s4qlink");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    b.command(
+        Cmd::AddLayer {
+            plugin: "Stage Synth".into(),
+        },
+        &mut h,
+        &mut o,
+    );
+    b.command(Cmd::Panel { tab: Some(0) }, &mut h, &mut o);
+    let names = |b: &mut Brain, h: &FakeHosts| -> Vec<String> {
+        b.take_view(h, &[], 0.0, 0.0, true)
+            .unwrap()
+            .knobs
+            .iter()
+            .map(|k| k.name.clone())
+            .collect()
+    };
+    assert_eq!(names(&mut b, &h), ["Osc Ctrl", "Pitch", "Fine", "Unison"], "the oscillator's section");
+    b.command(Cmd::S4Tab { tab: "AMP".into() }, &mut h, &mut o);
+    assert_eq!(names(&mut b, &h), ["Amp Attack", "Amp Decay", "Amp Release", "Amp Velocity"]);
+    b.command(Cmd::S4Tab { tab: "KEYS".into() }, &mut h, &mut o);
+    b.command(Cmd::Page { delta: 1 }, &mut h, &mut o);
+    assert_eq!(names(&mut b, &h), ["Octave", "Bend Range", "Voice Mode", "Vibrato"], "page 2 of the keys");
+    b.command(Cmd::Page { delta: 0 }, &mut h, &mut o);
+    assert_eq!(names(&mut b, &h)[0], "Octave", "a refresh keeps the page");
+    b.command(Cmd::S4Tab { tab: "".into() }, &mut h, &mut o);
+    assert_eq!(names(&mut b, &h)[0], "Osc Ctrl", "back on the first tab, its first page");
+}
+
+#[test]
+fn a_q_link_on_an_organ_drawbar_moves_it_one_step_per_few_ticks() {
+    let d = tmp("s4bars");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    b.command(
+        Cmd::AddLayer {
+            plugin: "Stage Organ".into(),
+        },
+        &mut h,
+        &mut o,
+    );
+    b.command(Cmd::Panel { tab: Some(0) }, &mut h, &mut o);
+    let bar = |b: &mut Brain, h: &FakeHosts, f: &str| -> f32 {
+        let v = b.take_view(h, &[], 0.0, 0.0, true).unwrap();
+        v.s4.unwrap()
+            .params
+            .iter()
+            .find(|q| q.field == f)
+            .unwrap()
+            .plain
+    };
+    let before = bar(&mut b, &h, "4'");
+    b.command(Cmd::Knob { knob: 4, delta: 2 }, &mut h, &mut o);
+    assert_eq!(bar(&mut b, &h, "4'"), before, "half a step: not yet");
+    b.command(Cmd::Knob { knob: 4, delta: 2 }, &mut h, &mut o);
+    assert_eq!(
+        bar(&mut b, &h, "4'"),
+        before + 1.0,
+        "four ticks: one drawbar step"
+    );
+    b.command(
+        Cmd::Knob {
+            knob: 4,
+            delta: 400,
+        },
+        &mut h,
+        &mut o,
+    );
+    assert_eq!(bar(&mut b, &h, "4'"), 8.0, "stops at 8");
+}
+
+#[test]
+fn a_sound_that_cannot_start_keeps_the_others_on_their_own_slots() {
+    let d = tmp("nostart");
+    {
+        let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+        let mut b = brain(&d);
+        b.start(&mut h, &mut o);
+        for p in ["Piano", "Organ", "Synth"] {
+            b.command(Cmd::AddLayer { plugin: p.into() }, &mut h, &mut o);
+        }
+        b.command(Cmd::Save, &mut h, &mut o);
+    }
+    // Room for one sound only: the Organ and the Synth cannot start.
+    let mut h = FakeHosts { mem: Some(600), ..Default::default() };
+    let mut o = Rec::default();
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    assert_eq!(h.slots.len(), 1);
+    let piano = *h.slots.keys().next().unwrap();
+    // A level on the Organ must not reach the Piano's slot.
+    b.command(Cmd::SelectLayer { layer: 1 }, &mut h, &mut o);
+    o.render.clear();
+    b.command(Cmd::Level { delta_db: -6.0 }, &mut h, &mut o);
+    assert!(!o.render.iter().any(|c| matches!(c, ToRender::Gain { slot, .. } if *slot as usize == piano)), "{:?}", o.render);
+    // Removing the last sound does not panic, and the Piano keeps playing.
+    b.command(Cmd::SelectLayer { layer: 2 }, &mut h, &mut o);
+    b.command(Cmd::RemoveLayer, &mut h, &mut o);
+    b.command(Cmd::Save, &mut h, &mut o);
+    assert_eq!(h.slots.len(), 1, "the Piano still runs");
+    let saved = std::fs::read_to_string(std::fs::read_dir(d.join("sounds")).unwrap().flatten().find(|e| e.path().extension().is_some_and(|x| x == "json") && !e.file_name().to_string_lossy().starts_with("global")).unwrap().path()).unwrap();
+    assert!(saved.contains("Piano") && saved.contains("Organ") && !saved.contains("Synth"), "{saved}");
+}
+
+#[test]
+fn two_pianos_on_one_step_are_two_instances_so_a_split_works() {
+    let d = tmp("split");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::Zone { lo: 0, hi: 59 }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::Zone { lo: 60, hi: 127 }, &mut h, &mut o);
+    let m = o.last_current().unwrap();
+    assert_eq!(m.count_ones(), 2, "two slots, one zone each");
+    let zones: Vec<(u8, Zone)> = o.render.iter().filter_map(|c| if let ToRender::Zone { slot, zone } = c { Some((*slot, *zone)) } else { None }).collect();
+    let low = zones.iter().rev().find(|(s, _)| m & (1 << s) != 0 && zones.iter().rev().find(|(t, _)| t == s).unwrap().1.hi == 59);
+    assert!(low.is_some(), "the left hand keeps its zone: {zones:?}");
+}
+
+#[test]
+fn a_level_change_in_a_transposed_song_keeps_the_held_notes() {
+    let d = tmp("transposed-level");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::SongTranspose { delta: -2 }, &mut h, &mut o);
+    o.render.clear();
+    b.command(Cmd::LayerLevel { layer: 0, delta_db: -3.0 }, &mut h, &mut o);
+    assert!(!o.render.iter().any(|c| matches!(c, ToRender::Silence { .. })), "{:?}", o.render);
+    b.command(Cmd::Zone { lo: 40, hi: 80 }, &mut h, &mut o);
+    assert!(o.render.iter().any(|c| matches!(c, ToRender::Silence { .. })), "a new zone still lets go of what is held");
+}
+
+#[test]
+fn a_set_reload_stays_on_the_same_song_when_one_is_added_above_it() {
+    let d = tmp("reload-same-song");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::Next, &mut h, &mut o);
+    b.command(Cmd::Next, &mut h, &mut o);
+    assert_eq!(b.position().song, 1, "on s2");
+    let mut s = set();
+    s.entries.insert(0, Entry::Song(song("s0", &[("x1", "Intro", 30)])));
+    setlist::Cache::new(&d.join("setlist.json")).save(&s).unwrap();
+    b.command(Cmd::ReloadSet, &mut h, &mut o);
+    assert_eq!(b.position().song, 2, "still on s2, one further down now");
+}
+
+#[test]
+fn a_song_change_plays_the_new_song_before_writing_the_one_that_leaves() {
+    let d = tmp("current-first");
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut h = FakeHosts { log: Some(log.clone()), ..Default::default() };
+    let mut o = Rec { log: Some(log.clone()), ..Default::default() };
+    let mut s = set();
+    s.entries.push(Entry::Song(song("s4", &[("z", "Intro", 40)])));
+    let plugins = d.join("plugins");
+    std::fs::create_dir_all(&plugins).unwrap();
+    let mut b = Brain::new(Paths { sounds: d.join("sounds"), plugins, set: d.join("setlist.json") }, s, Position::start());
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::Next, &mut h, &mut o); // chorus
+    b.command(Cmd::Next, &mut h, &mut o); // s2: s1 stays warm
+    log.borrow_mut().clear();
+    b.command(Cmd::Next, &mut h, &mut o); // s3: s1 leaves, its edit is written
+    let log = log.borrow();
+    let current = log.iter().position(|e| e.starts_with("current")).expect("a Current");
+    let written = log.iter().position(|e| e.starts_with("get state")).expect("s1's sound read back to be written");
+    assert!(current < written, "{log:?}");
+}
+
+#[test]
+fn autosave_writes_an_edit_made_just_before_moving_on() {
+    let d = tmp("autosave-moved-on");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::Next, &mut h, &mut o);
+    b.command(Cmd::Next, &mut h, &mut o); // s2; s1 is still held, warm
+    b.tick(&mut h, Instant::now() + Duration::from_secs(3));
+    let written = std::fs::read_dir(d.join("sounds")).map(|r| r.flatten().any(|e| std::fs::read_to_string(e.path()).is_ok_and(|t| t.contains("\"s1\"")))).unwrap_or(false);
+    assert!(written, "s1's new sound is on disk");
+}
+
+#[test]
+fn a_sounds_file_that_cannot_be_read_is_never_saved_over() {
+    let d = tmp("unreadable");
+    let sounds = d.join("sounds");
+    std::fs::create_dir_all(&sounds).unwrap();
+    let f = rig::sounds::path(&sounds, "s1");
+    std::fs::write(&f, b"{ \"format\": 1, \"song_id\": \"s1\", half a file").unwrap();
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.tick(&mut h, Instant::now() + Duration::from_secs(3));
+    b.command(Cmd::Save, &mut h, &mut o);
+    assert!(std::fs::read_to_string(&f).unwrap().contains("half a file"), "the damaged file is kept for rescue");
+}
+
+#[test]
+fn a_global_file_that_cannot_be_read_is_never_saved_over() {
+    let d = tmp("global-unreadable");
+    let g = rig::sounds::Global::path(&d.join("sounds"));
+    std::fs::write(&g, b"{ \"pedals\": [ broken").unwrap();
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::Limiter, &mut h, &mut o);
+    assert!(std::fs::read_to_string(&g).unwrap().contains("broken"));
+}
+
+#[test]
+fn an_empty_set_plays_without_panicking() {
+    let d = tmp("empty-set");
+    let plugins = d.join("plugins");
+    std::fs::create_dir_all(&plugins).unwrap();
+    let mut b = Brain::new(Paths { sounds: d.join("sounds"), plugins, set: d.join("setlist.json") }, Set::empty("No setlist"), Position::start());
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    b.start(&mut h, &mut o);
+    b.say("No setlist: missing");
+    for c in [Cmd::Next, Cmd::Prev, Cmd::AddLayer { plugin: "Piano".into() }, Cmd::RemoveLayer, Cmd::Save, Cmd::ReloadSet, Cmd::OwnSounds, Cmd::Panic] {
+        b.command(c, &mut h, &mut o);
+    }
+    b.surface(FromRender::Next, &mut h, &mut o);
+    b.tick(&mut h, Instant::now() + Duration::from_secs(3));
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.message.contains("No setlist") || !v.message.is_empty(), "{}", v.message);
+}
+
+#[test]
+fn a_sound_heard_only_through_a_rack_plays_dry_when_no_rack_runs() {
+    let d = tmp("racks-only-no-rack");
+    let sounds = d.join("sounds");
+    let mut s = rig::sounds::SongSounds::new("s1", "Song s1");
+    let mut l = rig::sounds::Layer::new("Piano");
+    l.racks_only = true;
+    l.rack_sends = vec![1.0];
+    s.steps.entry("v".into()).or_default().layers.push(l);
+    rig::sounds::save(&sounds, &s).unwrap();
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d); // no racks
+    b.start(&mut h, &mut o);
+    let slot = o.last_current().unwrap().trailing_zeros() as u8;
+    let gain = o.render.iter().rev().find_map(|c| match c { ToRender::Gain { slot: s, gain } if *s == slot => Some(*gain), _ => None });
+    assert!(gain.is_some_and(|g| g > 0.0), "{gain:?}");
+}
+
+#[test]
+fn the_long_lists_go_to_the_screen_only_when_they_change_or_it_says_hello() {
+    let d = tmp("lists-once");
+    let f = d.join("plugins").join("Maker - VST - Piano");
+    std::fs::create_dir_all(&f).unwrap();
+    std::fs::write(f.join("p.so"), b"").unwrap();
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(!v.lists_same && !v.plugins.is_empty());
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.lists_same && v.plugins.is_empty(), "as before: not sent again");
+    b.command(Cmd::Hello, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(!v.lists_same && !v.plugins.is_empty(), "a new screen gets them");
+}
+
+// --- MIDI layers (rig::midi, docs/midi.md) ---
+
+fn zone_at(o: &Rec, slot: u8) -> Option<Zone> {
+    o.render.iter().rev().find_map(|c| match c {
+        ToRender::Zone { slot: s, zone } if *s == slot => Some(*zone),
+        _ => None,
+    })
+}
+
+fn last_out(o: &Rec, k: u8) -> Option<Option<live::midiout::OutTarget>> {
+    o.render.iter().rev().find_map(|c| match c {
+        ToRender::Out { k: x, target } if *x == k => Some(*target),
+        _ => None,
+    })
+}
+
+fn usb_ports() -> Vec<live::ports::PortInfo> {
+    let mut t = live::ports::PortTable::new(true, true);
+    t.update(&[live::ports::Found { name: "KB".into(), dev: "hw:3,0".into(), input: true, output: false }, live::ports::Found { name: "Synth".into(), dev: "hw:4,0".into(), input: false, output: true }]);
+    t.ports
+}
+
+const OUT0: usize = live::brain::SLOTS;
+
+#[test]
+fn a_midi_out_layer_plays_its_device_and_channel_with_its_program_sent_once() {
+    let d = tmp("midiout");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddMidiOut, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.layers.len(), 1);
+    assert_eq!(v.layers[0].status, "midi");
+    let m = v.layers[0].midi_out.clone().expect("a MIDI out layer");
+    assert_eq!((m.device.as_str(), m.channel, m.program), ("MIDI", 1, None));
+    assert!(h.slots.is_empty(), "no plugin started for it");
+    let t = last_out(&o, 0).flatten().expect("out slot 0 has a target");
+    assert_eq!((t.port, t.channel), (live::zone::PORT_DIN, 1));
+    assert!(zone_at(&o, OUT0 as u8).is_some(), "its zone");
+    assert_eq!(o.last_current().unwrap() & (1 << OUT0), 1 << OUT0, "the keys reach it");
+    assert!(!o.din.iter().any(|m| m[0] == 0xC0), "no program until one is set");
+    o.din.clear();
+    b.command(Cmd::MidiLayer { field: "program".into(), delta: 5 }, &mut h, &mut o);
+    assert_eq!(o.din, vec![vec![0xC0, 4]], "program 5 on channel 1");
+    b.command(Cmd::MidiLayer { field: "msb".into(), delta: 1 }, &mut h, &mut o);
+    assert_eq!(o.din[1..], [vec![0xB0, 0, 0], vec![0xC0, 4]], "a bank select goes before its program");
+    o.din.clear();
+    // The next step plays the same sounds: the same program, so nothing is sent again.
+    b.command(Cmd::Next, &mut h, &mut o);
+    assert!(!o.din.iter().any(|m| m[0] == 0xC0), "no program again on channel 1: {:?}", o.din);
+    // Another channel: the layer moves, and that channel gets the program.
+    o.din.clear();
+    b.command(Cmd::Prev, &mut h, &mut o);
+    b.command(Cmd::MidiLayer { field: "channel".into(), delta: 1 }, &mut h, &mut o);
+    assert!(matches!(o.render.iter().rev().find(|c| matches!(c, ToRender::Out { .. })), Some(ToRender::Out { target: Some(t), .. }) if t.channel == 2));
+    assert!(o.din.contains(&vec![0xC1, 4]), "{:?}", o.din);
+    // A panic: the next time the step is applied its program goes out again.
+    b.command(Cmd::Panic, &mut h, &mut o);
+    o.din.clear();
+    b.command(Cmd::Next, &mut h, &mut o);
+    assert!(o.din.contains(&vec![0xC1, 4]), "{:?}", o.din);
+}
+
+#[test]
+fn a_midi_out_layer_filters_and_volume_and_survives_a_restart() {
+    let d = tmp("midiout-save");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddMidiOut, &mut h, &mut o);
+    b.command(Cmd::MidiLayer { field: "pass:sustain".into(), delta: 1 }, &mut h, &mut o);
+    let t = last_out(&o, 0).flatten().unwrap();
+    assert!(!rig::midi::Pass::from_bits(t.pass).sustain);
+    b.command(Cmd::MidiLayer { field: "volume".into(), delta: 1 }, &mut h, &mut o);
+    assert_eq!(o.din.last(), Some(&vec![0xB0, 7, 127]), "its level as volume");
+    b.command(Cmd::Level { delta_db: -12.0 }, &mut h, &mut o);
+    assert_eq!(o.din.last(), Some(&vec![0xB0, 7, 64]));
+    b.command(Cmd::Mute, &mut h, &mut o);
+    assert_eq!(o.last_current().unwrap() & (1 << OUT0), 0, "muted: the keys no longer reach it");
+    b.command(Cmd::Mute, &mut h, &mut o);
+    b.command(Cmd::Save, &mut h, &mut o);
+    let (mut h2, mut o2) = (FakeHosts::default(), Rec::default());
+    let mut b2 = brain(&d);
+    b2.start(&mut h2, &mut o2);
+    let v = b2.take_view(&h2, &[], 0.0, 0.0, true).unwrap();
+    let m = v.layers[0].midi_out.clone().unwrap();
+    assert!(m.volume && !m.pass[1] && m.pass[0]);
+    assert_eq!(o2.din.iter().filter(|m| m[..2] == [0xB0, 7]).count(), 1, "its volume when its step plays");
+}
+
+#[test]
+fn a_midi_out_layer_can_play_a_usb_device_and_shows_its_activity() {
+    let d = tmp("midiout-usb");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.set_ports(usb_ports(), &mut o);
+    b.command(Cmd::AddMidiOut, &mut h, &mut o);
+    let t = last_out(&o, 0).flatten().unwrap();
+    assert_eq!(t.port, 3, "the synth just plugged in is the likely one");
+    b.command(Cmd::MidiLayer { field: "program".into(), delta: 1 }, &mut h, &mut o);
+    assert_eq!(o.usb, vec![(3, vec![0xC0, 0])]);
+    b.command(Cmd::MidiLayer { field: "device".into(), delta: 1 }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.layers[0].midi_out.as_ref().unwrap().device, "MIDI", "round to MIDI OUT");
+    assert_eq!(v.layers[0].name, "MIDI out", "named after its device");
+    let mut peaks = vec![0.0; OUT0 + 8];
+    peaks[OUT0..].fill(1.0);
+    let v = b.take_view(&h, &peaks, 0.0, 0.0, true).unwrap();
+    assert_eq!(v.layers[0].peak, 1.0, "its activity light");
+    assert!(v.midi_devices.iter().any(|d| d.name == "Synth" && d.output && d.present));
+}
+
+#[test]
+fn a_sound_listens_to_one_device_and_waits_for_it_to_be_plugged_in() {
+    let d = tmp("input");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    assert_eq!(zone_at(&o, 0).unwrap().port, Some(live::zone::PORT_KEYS));
+    b.command(Cmd::MidiLayer { field: "input".into(), delta: 1 }, &mut h, &mut o);
+    let z = zone_at(&o, 0).unwrap();
+    assert_eq!((z.port, z.channel), (Some(live::zone::PORT_DIN), 1), "MIDI IN, on channel 1");
+    b.command(Cmd::MidiLayer { field: "input".into(), delta: 1 }, &mut h, &mut o);
+    let z = zone_at(&o, 0).unwrap();
+    assert_eq!(z.port, None, "round to any input");
+    // A keyboard not plugged in yet: nothing plays the sound until it is.
+    b.set_ports(usb_ports(), &mut o);
+    b.command(Cmd::MidiLayer { field: "input".into(), delta: 2 }, &mut h, &mut o);
+    assert_eq!(zone_at(&o, 0).unwrap().port, Some(2), "KB");
+    b.set_ports(live::ports::PortTable::new(true, true).ports, &mut o);
+    assert_eq!(zone_at(&o, 0).unwrap().port, Some(live::zone::PORT_NONE), "KB gone from the list");
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.layers[0].played_by, "KB ch 1");
+}
+
+#[test]
+fn an_aux_sound_can_be_played_by_the_mpc_keys_on_its_own() {
+    let d = tmp("aux");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Organ".into() }, &mut h, &mut o);
+    b.command(Cmd::MidiLayer { field: "aux".into(), delta: 1 }, &mut h, &mut o);
+    let (keys, aux) = (zone_at(&o, 0).unwrap(), zone_at(&o, 1).unwrap());
+    assert_eq!(keys.port, Some(live::zone::PORT_KEYS));
+    assert_eq!((aux.port, aux.channel), (Some(live::zone::PORT_DIN), 1), "the aux keyboard: MIDI IN channel 1");
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.has_aux && !v.keys_as_aux && v.layers[1].aux && v.layers[1].played_by == "Aux");
+    // Keys → Aux on this sound only (per layer, not per step): the keys play it, and
+    // their own sound keeps playing.
+    b.command(Cmd::MidiLayer { field: "aux_keys".into(), delta: 1 }, &mut h, &mut o);
+    let (keys, aux) = (zone_at(&o, 0).unwrap(), zone_at(&o, 1).unwrap());
+    assert_eq!(keys.port, Some(live::zone::PORT_KEYS), "the keys' own sound still plays");
+    assert_eq!((aux.port, aux.channel), (Some(live::zone::PORT_KEYS), 0), "the MPC keys play the aux sound");
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.keys_as_aux && v.layers[1].aux_keys && v.layers[1].played_by == "Keys → Aux");
+    // Saved with the sound: it is still there after a restart.
+    b.command(Cmd::Save, &mut h, &mut o);
+    let mut b2 = brain(&d);
+    let mut o2 = Rec::default();
+    b2.start(&mut FakeHosts::default(), &mut o2);
+    assert!(b2.take_view(&FakeHosts::default(), &[], 0.0, 0.0, true).unwrap().layers[1].aux_keys);
+    // Turning Aux off takes Keys → Aux with it.
+    b.command(Cmd::MidiLayer { field: "aux".into(), delta: 1 }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(!v.layers[1].aux && !v.layers[1].aux_keys);
+    // The aux keyboard is a global setting, saved.
+    b.command(Cmd::AuxKeyboard { field: "channel".into(), delta: 1 }, &mut h, &mut o);
+    assert_eq!(rig::sounds::Global::load(&d.join("sounds")).aux_channel, 2);
+}
+
+fn roles_of(o: &Rec, port: u8) -> Option<(bool, bool, bool, bool)> {
+    o.render.iter().rev().find_map(|c| match c {
+        ToRender::PortRoles { port: p, keys, pedals, controller, clock } if *p == port => Some((*keys, *pedals, *controller, *clock)),
+        _ => None,
+    })
+}
+
+#[test]
+fn devices_get_roles_saved_by_name_and_the_aux_keyboard_is_one_of_them() {
+    let d = tmp("roles");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.set_ports(usb_ports(), &mut o);
+    let kb = usb_ports().iter().find(|p| p.name == "KB").unwrap().id;
+    assert_eq!(roles_of(&o, kb), Some((false, false, true, false)), "a USB keyboard starts as a controller");
+    assert_eq!(roles_of(&o, live::zone::PORT_DIN), Some((false, false, false, true)), "DIN gets the clock");
+    let dev = |v: &rig::proto::View, n: &str| v.midi_devices.iter().find(|x| x.name == n).unwrap().roles.clone();
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(dev(&v, "MIDI"), vec!["aux", "sound", "clock"]);
+    assert_eq!(dev(&v, "Synth"), vec!["sound"]);
+    // The keyboard plays what the MPC keys play; a pedal box is never both.
+    b.command(Cmd::MidiRole { device: "KB".into(), role: "keys".into() }, &mut h, &mut o);
+    assert_eq!(roles_of(&o, kb), Some((true, false, true, false)));
+    b.command(Cmd::MidiRole { device: "KB".into(), role: "pedals".into() }, &mut h, &mut o);
+    assert_eq!(roles_of(&o, kb), Some((false, true, true, false)));
+    // Aux moves the aux keyboard to that device.
+    b.command(Cmd::MidiRole { device: "KB".into(), role: "aux".into() }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(dev(&v, "KB"), vec!["aux", "pedals", "controller"]);
+    assert_eq!(dev(&v, "MIDI"), vec!["sound", "clock"]);
+    assert_eq!(v.aux_device, "KB");
+    // Saved: a new start knows them before the device is seen again.
+    let g = rig::sounds::Global::load(&d.join("sounds"));
+    assert_eq!(g.aux_device, "KB");
+    assert!(g.midi_roles.iter().any(|r| r.name == "KB" && r.roles.contains(&rig::midi::Role::Pedals)));
+    // An output role on a device with only an input does nothing.
+    b.command(Cmd::MidiRole { device: "KB".into(), role: "clock".into() }, &mut h, &mut o);
+    assert_eq!(roles_of(&o, kb).unwrap().3, false);
+}
+
+#[test]
+fn the_rig_shows_activity_and_what_a_step_misses_and_a_device_can_be_silenced() {
+    let d = tmp("rigpage");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.set_ports(usb_ports(), &mut o);
+    let kb = usb_ports().iter().find(|p| p.name == "KB").unwrap().id as usize;
+    let mut rx = [0u32; live::midiout::MAX_PORTS];
+    rx[kb] = (0xB0 << 16 | 64 << 8 | 127) + 1;
+    b.set_port_activity(&rx, &[false; live::midiout::MAX_PORTS]);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    let k = v.midi_devices.iter().find(|x| x.name == "KB").unwrap();
+    assert!(k.rx && !k.tx && k.last == "CC 64 = 127 · ch 1");
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    let k = v.midi_devices.iter().find(|x| x.name == "KB").unwrap();
+    assert!(!k.rx && k.last == "CC 64 = 127 · ch 1", "the lamp goes out, the last message stays");
+    // A sound on a device that is not plugged in shows on the status bar.
+    b.command(Cmd::AddMidiOut, &mut h, &mut o);
+    assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().midi_missing.is_empty(), "added on Synth, which is plugged in");
+    b.set_ports(live::ports::PortTable::new(true, true).ports, &mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().midi_missing, vec!["Synth".to_string()]);
+    b.set_ports(usb_ports(), &mut o);
+    // Panic on one device: notes off on its 16 channels, nowhere else.
+    o.usb.clear();
+    b.command(Cmd::MidiPanic { device: "Synth".into() }, &mut h, &mut o);
+    let synth = usb_ports().iter().find(|p| p.name == "Synth").unwrap().id;
+    assert_eq!(o.usb.len(), 48);
+    assert!(o.usb.iter().all(|(p, m)| *p == synth && m[0] & 0xF0 == 0xB0));
+}
+
+#[test]
+fn a_careful_qlink_tick_is_finer_than_a_quick_one() {
+    let d = tmp("accel");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "A".into() }, &mut h, &mut o);
+    let s = *h.slots.keys().next().unwrap();
+    b.command(Cmd::Screen { name: "sound".into() }, &mut h, &mut o);
+    // The first tick after a rest is a careful one: a fifth of a step.
+    b.surface(FromRender::Knob { knob: 1, delta: 1 }, &mut h, &mut o);
+    assert!((h.params[&s][0] - 0.501).abs() < 1e-5, "{}", h.params[&s][0]);
+    // The next straight after is quick: a whole step.
+    b.surface(FromRender::Knob { knob: 1, delta: 1 }, &mut h, &mut o);
+    assert!((h.params[&s][0] - 0.506).abs() < 1e-5, "{}", h.params[&s][0]);
+    // The surface's own fast counts move a whole step a tick, as before.
+    b.surface(FromRender::Knob { knob: 1, delta: 10 }, &mut h, &mut o);
+    assert!((h.params[&s][0] - 0.556).abs() < 1e-5, "{}", h.params[&s][0]);
+    // SHIFT: a twentieth of a step, however fast.
+    b.surface(FromRender::Button { button: engine::controls::Button::Shift, down: true }, &mut h, &mut o);
+    b.surface(FromRender::Knob { knob: 2, delta: 4 }, &mut h, &mut o);
+    b.surface(FromRender::Button { button: engine::controls::Button::Shift, down: false }, &mut h, &mut o);
+    assert!((h.params[&s][1] - 0.501).abs() < 1e-5, "{}", h.params[&s][1]);
+    // A turn from the screen is not timed: a whole step a tick.
+    b.command(Cmd::Knob { knob: 3, delta: 1 }, &mut h, &mut o);
+    assert!((h.params[&s][2] - 0.505).abs() < 1e-5, "{}", h.params[&s][2]);
+}
+
+#[test]
+fn a_double_tap_brings_a_centred_parameter_back() {
+    let d = tmp("reset");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "A".into() }, &mut h, &mut o);
+    let s = *h.slots.keys().next().unwrap();
+    let mut names: Vec<String> = (0..6).map(|i| format!("P{i}")).collect();
+    names[0] = "Pan".into();
+    names[1] = "Cutoff".into();
+    h.names.insert(s, names);
+    b.command(Cmd::Screen { name: "sound".into() }, &mut h, &mut o);
+    b.surface(FromRender::Knob { knob: 1, delta: 60 }, &mut h, &mut o);
+    b.surface(FromRender::Knob { knob: 2, delta: 60 }, &mut h, &mut o);
+    assert!((h.params[&s][0] - 0.8).abs() < 1e-4);
+    // Q1's dial tapped twice: the pan is in the middle again.
+    b.command(Cmd::ResetKnob { knob: 1 }, &mut h, &mut o);
+    assert_eq!(h.params[&s][0], 0.5);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.message, "Pan back to centre");
+    // A cutoff has no middle to go back to: it stays, and says so.
+    b.command(Cmd::ResetKnob { knob: 2 }, &mut h, &mut o);
+    assert!((h.params[&s][1] - 0.8).abs() < 1e-4);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.message, "Cutoff has no centre to go back to");
+    // By its index, as a panel's knob sends it.
+    b.surface(FromRender::Knob { knob: 1, delta: -40 }, &mut h, &mut o);
+    b.command(Cmd::ResetParam { param: 0 }, &mut h, &mut o);
+    assert_eq!(h.params[&s][0], 0.5);
+    // A tap on a Q-Link that has nothing: nothing happens.
+    b.command(Cmd::ResetKnob { knob: 9 }, &mut h, &mut o);
+}
+
+#[test]
+fn arp_tap_adds_an_arp_hold_turns_its_rate_and_the_screen_edits_it() {
+    use engine::controls::Button;
+    let d = tmp("arp");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    let last_arp = |o: &Rec| o.render.iter().rev().find_map(|c| if let ToRender::Arp { arp, .. } = c { Some(*arp) } else { None });
+    assert!(last_arp(&o).flatten().is_none(), "no arp until asked");
+    // A tap: the selected sound gets an arp, on.
+    b.surface(FromRender::Button { button: Button::Arp, down: true }, &mut h, &mut o);
+    b.surface(FromRender::Button { button: Button::Arp, down: false }, &mut h, &mut o);
+    let s = last_arp(&o).flatten().expect("arp sent to the render thread");
+    assert!(s.on);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.layers[0].arp.as_ref().map(|a| a.rate), Some(rig::arp::Rate::Sixteenth));
+    // Held, Q1 is the rate; letting go after a turn leaves it on.
+    b.surface(FromRender::Button { button: Button::Arp, down: true }, &mut h, &mut o);
+    assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().arp_held);
+    b.surface(FromRender::Knob { knob: 1, delta: -3 }, &mut h, &mut o);
+    b.surface(FromRender::Button { button: Button::Arp, down: false }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    let a = v.layers[0].arp.clone().unwrap();
+    assert!(a.on && !v.arp_held);
+    assert_eq!(a.rate, rig::arp::Rate::EighthT);
+    // The screen: mode, a lane step, then gone again.
+    b.command(Cmd::ArpEdit { field: "mode".into(), delta: 1 }, &mut h, &mut o);
+    b.command(Cmd::ArpEdit { field: "step:2:kind".into(), delta: 1 }, &mut h, &mut o);
+    let a = b.take_view(&h, &[], 0.0, 0.0, true).unwrap().layers[0].arp.clone().unwrap();
+    assert_eq!((a.mode, a.lane[2].kind), (rig::arp::Mode::Down, rig::arp::Kind::Rest));
+    b.command(Cmd::ArpEdit { field: "remove".into(), delta: 1 }, &mut h, &mut o);
+    assert!(last_arp(&o).flatten().is_none());
+    assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().layers[0].arp.is_none());
+}
+
+#[test]
+fn an_arp_pattern_and_a_midi_figure_fill_the_lane() {
+    let d = tmp("arp-lib");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    // A pattern on a sound without an arp gives it one.
+    let gate = rig::arp_lib::PATTERNS.iter().position(|p| p.name == "Trance gate").unwrap();
+    b.command(Cmd::ArpEdit { field: "pattern".into(), delta: gate as i32 }, &mut h, &mut o);
+    let a = b.take_view(&h, &[], 0.0, 0.0, true).unwrap().layers[0].arp.clone().unwrap();
+    assert_eq!(a.mode, rig::arp::Mode::Chord);
+    // A MIDI file in the midi folder: drums on one track, a 1-3-2-4 figure on the other.
+    let midi = d.join("sounds").parent().unwrap().join("midi");
+    std::fs::create_dir_all(&midi).unwrap();
+    let note = |track, key, start| rig::smf::Note { track, channel: 0, key, vel: 100, start, len: 12 };
+    let mut notes: Vec<_> = [60u8, 67, 64, 72].iter().enumerate().map(|(i, &k)| note(0, k, i as u32 * 24)).collect();
+    notes.sort_by_key(|n| n.start);
+    std::fs::write(midi.join("figure.mid"), rig::smf::write(96, 125.0, &notes)).unwrap();
+    b.command(Cmd::ArpEdit { field: "midi_list".into(), delta: 0 }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.arp_midi.files, vec!["figure.mid".to_string()]);
+    // One track: picking the file makes the lane at once.
+    b.command(Cmd::ArpEdit { field: "midi_file".into(), delta: 0 }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    let a = v.layers[0].arp.clone().unwrap();
+    assert_eq!(a.rate, rig::arp::Rate::Sixteenth);
+    assert_eq!(a.lane.len(), 16);
+    assert_eq!(a.lane[1].pick, rig::arp::Pick::Held(3));
+    assert_eq!(a.lane[3].octave, 1);
+    assert_eq!(v.arp_midi.file, Some(0));
+}
+
+/// The render messages of the sequencer since `from`.
+fn seq_msgs(o: &Rec, from: usize) -> Vec<ToRender> {
+    o.render[from..].iter().copied().filter(|c| matches!(c, ToRender::Parts { .. } | ToRender::PartSlots(_) | ToRender::PartsCue(_) | ToRender::PartsPlay { .. } | ToRender::PartsStop { .. } | ToRender::PartMute { .. })).collect()
+}
+
+/// A MIDI file in the midi folder with a section for each of s1's steps.
+fn verse_chorus_file(d: &Path) {
+    let midi = d.join("midi");
+    std::fs::create_dir_all(&midi).unwrap();
+    let note = |key, start| rig::smf::Note { track: 0, channel: 0, key, vel: 100, start, len: 240 };
+    let bar = 4 * 480;
+    let notes = [note(40, 0), note(40, 480), note(45, bar), note(45, bar + 480)];
+    std::fs::write(midi.join("song.mid"), rig::smf::write_with_markers(480, 120.0, &notes, &[(0, "Verse"), (bar, "Chorus")])).unwrap();
+}
+
+#[test]
+fn the_sequencer_stays_out_of_the_way_until_it_is_on() {
+    use engine::controls::Button;
+    let d = tmp("seq-off");
+    verse_chorus_file(&d);
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.parts.is_none() && !v.sequencer, "no PARTS tab by default");
+    let n = o.render.len();
+    b.surface(FromRender::Button { button: Button::Play, down: true }, &mut h, &mut o);
+    b.surface(FromRender::Button { button: Button::Stop, down: true }, &mut h, &mut o);
+    assert!(seq_msgs(&o, n).is_empty(), "PLAY and STOP do what they did");
+    assert!(o.render[n..].contains(&ToRender::Panic), "STOP is still Panic");
+}
+
+#[test]
+fn imported_parts_follow_the_steps_and_play_stop_and_mute() {
+    use engine::controls::Button;
+    let d = tmp("seq-on");
+    verse_chorus_file(&d);
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    let slot = o.last_current().unwrap().trailing_zeros() as u8;
+    b.command(Cmd::Sequencer { on: true }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    let pv = v.parts.expect("the PARTS tab, empty");
+    assert!(pv.lanes.is_empty());
+
+    // Import: one part, a clip per step from the markers, into the step's only layer.
+    b.command(Cmd::PartsFiles, &mut h, &mut o);
+    let pv = b.take_view(&h, &[], 0.0, 0.0, true).unwrap().parts.unwrap();
+    assert_eq!(pv.files, vec!["song.mid".to_string()]);
+    let n = o.render.len();
+    b.command(Cmd::PartsImport { file: 0 }, &mut h, &mut o);
+    let msgs = seq_msgs(&o, n);
+    let addr = msgs.iter().find_map(|m| if let ToRender::Parts { addr, .. } = m { Some(*addr) } else { None }).expect("parts sent");
+    assert_ne!(addr, 0);
+    // SAFETY: the test plays the render loop: it takes the box back once.
+    let parts = unsafe { live::parts::from_addr(addr) };
+    assert_eq!(parts.list.len(), 1);
+    assert_eq!(parts.list[0].clips.len(), 2, "Verse and Chorus");
+    let mut want = [live::parts::NO_SLOT; 8];
+    want[0] = slot;
+    assert!(msgs.contains(&ToRender::PartSlots(want)), "{msgs:?}");
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.message.contains("sections for Verse, Chorus"), "{}", v.message);
+    let lane = &v.parts.unwrap().lanes[0];
+    assert_eq!((lane.target.as_str(), lane.state.as_str(), lane.clips), (v.layers[0].name.as_str(), "stopped", 2));
+
+    // PLAY in a Free song: from bar 1 now, with the verse's clip.
+    let n = o.render.len();
+    b.surface(FromRender::Button { button: Button::Play, down: true }, &mut h, &mut o);
+    let mut clips = [-2i16; 8];
+    clips[0] = 0;
+    assert!(seq_msgs(&o, n).contains(&ToRender::PartsPlay { clips, count_in: 0 }));
+
+    // The next step cues the chorus clip (the render thread lands it on the bar).
+    let n = o.render.len();
+    b.surface(FromRender::Next, &mut h, &mut o);
+    let mut cue = [-1i16; 8];
+    cue[0] = 1;
+    assert!(seq_msgs(&o, n).contains(&ToRender::PartsCue(cue)), "{:?}", seq_msgs(&o, n));
+
+    // A mute from the tab.
+    let n = o.render.len();
+    b.command(Cmd::PartMute { part: 0 }, &mut h, &mut o);
+    assert_eq!(seq_msgs(&o, n), vec![ToRender::PartMute { part: 0, mute: true }]);
+
+    // STOP: at the bar, and again: now. Not a panic.
+    let n = o.render.len();
+    b.surface(FromRender::Button { button: Button::Stop, down: true }, &mut h, &mut o);
+    b.surface(FromRender::Button { button: Button::Stop, down: true }, &mut h, &mut o);
+    assert_eq!(seq_msgs(&o, n), vec![ToRender::PartsStop { now: false }, ToRender::PartsStop { now: true }]);
+    assert!(!o.render[n..].contains(&ToRender::Panic));
+
+    // A Grid song: PLAY START counts in a bar first (the song's count-in).
+    b.command(Cmd::ArpEdit { field: "timing".into(), delta: 1 }, &mut h, &mut o);
+    let n = o.render.len();
+    b.surface(FromRender::Button { button: Button::PlayStart, down: true }, &mut h, &mut o);
+    assert!(seq_msgs(&o, n).contains(&ToRender::PartsPlay { clips, count_in: 1 }), "{:?}", seq_msgs(&o, n));
+
+    // Another song: the parts stop and go.
+    let n = o.render.len();
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    let msgs = seq_msgs(&o, n);
+    assert!(msgs.contains(&ToRender::PartsStop { now: true }) && msgs.contains(&ToRender::Parts { addr: 0, transpose: 0 }), "{msgs:?}");
+
+    // The parts are saved with the song.
+    b.command(Cmd::Goto { song: 0, step: 0 }, &mut h, &mut o);
+    b.command(Cmd::Save, &mut h, &mut o);
+    let back = rig::sounds::load(&d.join("sounds"), "s1", "Song s1").unwrap();
+    assert_eq!(back.parts.list.len(), 1);
+}
+
+#[test]
+fn follow_pc_learns_a_program_per_step_and_then_moves_the_set_to_it() {
+    let d = tmp("follow-pc");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.set_ports(usb_ports(), &mut o);
+    let kb = usb_ports().iter().find(|p| p.name == "KB").unwrap().id;
+    b.command(Cmd::Goto { song: 0, step: 1 }, &mut h, &mut o);
+    let here = b.position();
+    b.command(Cmd::PatchAdd, &mut h, &mut o);
+    assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().patches[0].learning);
+    // Bank 1 then program 5 on channel 2 from the keyboard: learned with its bank.
+    b.surface(FromRender::PortProgram { port: kb, msg: [0xB1, 0, 1] }, &mut h, &mut o);
+    b.surface(FromRender::PortProgram { port: kb, msg: [0xC1, 4, 0] }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.patches.len(), 1);
+    assert!(!v.patches[0].learning && v.patches[0].here);
+    assert_eq!(v.patches[0].label, "PC 5 · bank 1/– · KB ch 2");
+    // Off: a program changes nothing. On: it moves the set there.
+    b.command(Cmd::Goto { song: 2, step: 0 }, &mut h, &mut o);
+    b.surface(FromRender::PortProgram { port: kb, msg: [0xC1, 4, 0] }, &mut h, &mut o);
+    assert_ne!(b.position(), here);
+    b.command(Cmd::FollowPc { on: true }, &mut h, &mut o);
+    b.surface(FromRender::PortProgram { port: kb, msg: [0xC1, 4, 0] }, &mut h, &mut o);
+    assert_eq!(b.position(), here, "the bank sent earlier still counts");
+    // Another bank, channel or device does not answer it.
+    b.command(Cmd::Goto { song: 2, step: 0 }, &mut h, &mut o);
+    b.surface(FromRender::PortProgram { port: kb, msg: [0xB1, 0, 2] }, &mut h, &mut o);
+    b.surface(FromRender::PortProgram { port: kb, msg: [0xC1, 4, 0] }, &mut h, &mut o);
+    b.surface(FromRender::PortProgram { port: live::zone::PORT_DIN, msg: [0xC1, 4, 0] }, &mut h, &mut o);
+    assert_ne!(b.position(), here);
+    // Saved with the rig; a second add on the same step learns its row again.
+    let g = rig::sounds::Global::load(&d.join("sounds"));
+    assert!(g.follow_pc && g.patches.len() == 1 && g.patches[0].program == Some(4));
+    b.command(Cmd::Goto { song: 0, step: 1 }, &mut h, &mut o);
+    b.command(Cmd::PatchAdd, &mut h, &mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().patches.len(), 1);
+    b.command(Cmd::PatchRemove { row: 0 }, &mut h, &mut o);
+    assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().patches.is_empty());
+}

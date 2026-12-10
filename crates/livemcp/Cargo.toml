@@ -1,0 +1,18 @@
+[package]
+name = "livemcp"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+description = "live-mcp: an MCP server (stdio) for Claude to read and shape the Live OS's songs, steps, sounds and FX through lived's control socket"
+
+[[bin]]
+name = "live-mcp"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"
+
+[dev-dependencies]
+# Only to check that every tool's question reads as the engine's (`rig::control::Request`).
+rig = { path = "../rig" }

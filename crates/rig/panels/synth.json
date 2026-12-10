@@ -1,0 +1,565 @@
+{
+ "api": 1,
+ "prefixes": [
+  "Synth {layer} "
+ ],
+ "list": {
+  "kind": "sample",
+  "when": {
+   "field": "Osc Type",
+   "is": 4
+  }
+ },
+ "routes": [
+  [
+   "Pitch",
+   "OSC"
+  ],
+  [
+   "Osc Ctrl",
+   "OSC"
+  ],
+  [
+   "Filter",
+   "FILTER"
+  ]
+ ],
+ "first": {
+  "name": "OSC",
+  "at": [
+   0,
+   1
+  ],
+  "graphic": {
+   "type": "osc"
+  },
+  "items": [
+   {
+    "type": "oscillator",
+    "type_field": "Osc Type",
+    "category": "Osc Category",
+    "wave": "Osc Wave",
+    "ctrl": "Osc Ctrl"
+   },
+   {
+    "type": "knob",
+    "field": "Pitch",
+    "title": "PITCH"
+   },
+   {
+    "type": "knob",
+    "field": "Fine",
+    "title": "FINE"
+   },
+   {
+    "type": "choice",
+    "field": "Unison",
+    "title": "UNISON",
+    "cols": 4
+   }
+  ],
+  "knobs": [
+   [
+    "Osc Ctrl",
+    "Pitch",
+    "Fine",
+    "Unison"
+   ]
+  ]
+ },
+ "tabs": [
+  {
+   "name": "KEYS",
+   "at": [
+    0,
+    0
+   ],
+   "graphic": {
+    "type": "pitch",
+    "mode": "Voice Mode",
+    "glide": "Glide",
+    "vibrato": "Vibrato",
+    "vib_rate": "Vib Rate",
+    "vib_depth": "Vib Depth",
+    "vib_delay": "Vib Delay"
+   },
+   "items": [
+    {
+     "type": "one",
+     "field": "Voice Mode",
+     "title": "VOICE"
+    },
+    {
+     "type": "choice",
+     "field": "Vibrato",
+     "title": "VIBRATO",
+     "cols": 6
+    },
+    {
+     "type": "steps",
+     "field": "Octave",
+     "title": "OCTAVE"
+    },
+    {
+     "type": "knob",
+     "field": "Glide",
+     "title": "GLIDE"
+    },
+    {
+     "type": "knob",
+     "field": "Vib Rate",
+     "title": "VIB RATE"
+    },
+    {
+     "type": "knob",
+     "field": "Vib Depth",
+     "title": "VIB DEPTH"
+    },
+    {
+     "type": "knob",
+     "field": "Vib Delay",
+     "title": "VIB DELAY"
+    },
+    {
+     "type": "knob",
+     "field": "Bend Range",
+     "title": "BEND RANGE"
+    }
+   ],
+   "knobs": [
+    [
+     "Glide",
+     "Vib Rate",
+     "Vib Depth",
+     "Vib Delay"
+    ],
+    [
+     "Octave",
+     "Bend Range",
+     "Voice Mode",
+     "Vibrato"
+    ]
+   ]
+  },
+  {
+   "name": "ARP",
+   "at": [
+    1,
+    0
+   ],
+   "graphic": {
+    "type": "arp",
+    "on": "Arp On",
+    "direction": "Arp Direction",
+    "range": "Arp Range",
+    "rate": "Arp Rate",
+    "steps": "Arp Steps"
+   },
+   "items": [
+    {
+     "type": "switches",
+     "title": "ARPEGGIATOR",
+     "fields": [
+      [
+       "Arp On",
+       "Arp on"
+      ],
+      [
+       "KB Hold",
+       "KB Hold"
+      ],
+      [
+       "Arp Clock",
+       "Clock"
+      ],
+      [
+       "Arp Zigzag",
+       "Zigzag"
+      ],
+      [
+       "Arp Pattern",
+       "Pattern"
+      ]
+     ],
+     "cols": 5
+    },
+    {
+     "type": "choice",
+     "field": "Arp Mode",
+     "title": "MODE",
+     "cols": 3
+    },
+    {
+     "type": "choice",
+     "field": "Arp Direction",
+     "title": "DIRECTION",
+     "cols": 4
+    },
+    {
+     "type": "knob",
+     "field": "Arp Range",
+     "title": "RANGE"
+    },
+    {
+     "type": "knob",
+     "field": "Arp Rate",
+     "title": "RATE"
+    },
+    {
+     "type": "knob",
+     "field": "Arp Steps",
+     "title": "STEPS"
+    }
+   ],
+   "knobs": [
+    [
+     "Arp Rate",
+     "Arp Range",
+     "Arp Direction",
+     "Arp Steps"
+    ]
+   ]
+  },
+  {
+   "name": "MOD ENV",
+   "at": [
+    1,
+    1
+   ],
+   "graphic": {
+    "type": "env",
+    "attack": "Mod Attack",
+    "decay": "Mod Decay",
+    "release": "Mod Release",
+    "amount": "Mod Amount",
+    "dest": "Mod Dest"
+   },
+   "items": [
+    {
+     "type": "one",
+     "field": "Mod Dest",
+     "title": "MODULATES"
+    },
+    {
+     "type": "switches",
+     "title": "VELOCITY",
+     "fields": [
+      [
+       "Mod Velocity",
+       "Velocity"
+      ]
+     ]
+    },
+    {
+     "type": "knob",
+     "field": "Mod Attack",
+     "title": "ATTACK"
+    },
+    {
+     "type": "knob",
+     "field": "Mod Decay",
+     "title": "DECAY"
+    },
+    {
+     "type": "knob",
+     "field": "Mod Release",
+     "title": "RELEASE"
+    },
+    {
+     "type": "knob",
+     "field": "Mod Amount",
+     "title": "AMOUNT"
+    }
+   ],
+   "knobs": [
+    [
+     "Mod Attack",
+     "Mod Decay",
+     "Mod Release",
+     "Mod Amount"
+    ]
+   ]
+  },
+  {
+   "name": "FILTER",
+   "at": [
+    0,
+    2
+   ],
+   "graphic": {
+    "type": "filter",
+    "on": "Filter On",
+    "kind": "Filter Type",
+    "cutoff": "Cutoff",
+    "resonance": "Resonance",
+    "env": "Filter Env Amt"
+   },
+   "items": [
+    {
+     "type": "switches",
+     "title": "FILTER",
+     "fields": [
+      [
+       "Filter On",
+       "Filter on"
+      ]
+     ]
+    },
+    {
+     "type": "choice",
+     "field": "Filter Type",
+     "title": "TYPE",
+     "cols": 6
+    },
+    {
+     "type": "knob",
+     "field": "Cutoff",
+     "title": "CUTOFF"
+    },
+    {
+     "type": "knob",
+     "field": "Resonance",
+     "title": "RESONANCE"
+    },
+    {
+     "type": "knob",
+     "field": "KB Track",
+     "title": "KB TRACK"
+    },
+    {
+     "type": "knob",
+     "field": "Drive",
+     "title": "DRIVE"
+    }
+   ],
+   "knobs": [
+    [
+     "Cutoff",
+     "Resonance",
+     "KB Track",
+     "Drive"
+    ]
+   ]
+  },
+  {
+   "name": "FILTER ENV",
+   "at": [
+    1,
+    2
+   ],
+   "graphic": {
+    "type": "env",
+    "attack": "Filter Attack",
+    "decay": "Filter Decay",
+    "release": "Filter Release",
+    "amount": "Filter Env Amt"
+   },
+   "items": [
+    {
+     "type": "switches",
+     "title": "VELOCITY",
+     "fields": [
+      [
+       "Filter Velocity",
+       "Velocity"
+      ]
+     ]
+    },
+    {
+     "type": "knob",
+     "field": "Filter Attack",
+     "title": "ATTACK"
+    },
+    {
+     "type": "knob",
+     "field": "Filter Decay",
+     "title": "DECAY"
+    },
+    {
+     "type": "knob",
+     "field": "Filter Release",
+     "title": "RELEASE"
+    },
+    {
+     "type": "knob",
+     "field": "Filter Env Amt",
+     "title": "AMOUNT"
+    }
+   ],
+   "knobs": [
+    [
+     "Filter Attack",
+     "Filter Decay",
+     "Filter Release",
+     "Filter Env Amt"
+    ]
+   ]
+  },
+  {
+   "name": "AMP",
+   "at": [
+    0,
+    3
+   ],
+   "graphic": {
+    "type": "env",
+    "attack": "Amp Attack",
+    "decay": "Amp Decay",
+    "release": "Amp Release"
+   },
+   "items": [
+    {
+     "type": "one",
+     "field": "Amp Velocity",
+     "title": "VELOCITY"
+    },
+    {
+     "type": "knob",
+     "field": "Amp Attack",
+     "title": "ATTACK"
+    },
+    {
+     "type": "knob",
+     "field": "Amp Decay",
+     "title": "DECAY"
+    },
+    {
+     "type": "knob",
+     "field": "Amp Release",
+     "title": "RELEASE"
+    }
+   ],
+   "knobs": [
+    [
+     "Amp Attack",
+     "Amp Decay",
+     "Amp Release",
+     "Amp Velocity"
+    ]
+   ]
+  },
+  {
+   "name": "LFO",
+   "at": [
+    1,
+    3
+   ],
+   "graphic": {
+    "type": "lfo",
+    "shape": "LFO Shape",
+    "rate": "LFO Rate",
+    "amount": "LFO Amount",
+    "dest": "LFO Dest"
+   },
+   "items": [
+    {
+     "type": "choice",
+     "field": "LFO Shape",
+     "title": "SHAPE",
+     "cols": 5
+    },
+    {
+     "type": "one",
+     "field": "LFO Dest",
+     "title": "MODULATES"
+    },
+    {
+     "type": "switches",
+     "title": "SYNC",
+     "fields": [
+      [
+       "LFO Clock",
+       "Master clock"
+      ]
+     ]
+    },
+    {
+     "type": "knob",
+     "field": "LFO Rate",
+     "title": "RATE"
+    },
+    {
+     "type": "knob",
+     "field": "LFO Amount",
+     "title": "AMOUNT"
+    }
+   ],
+   "knobs": [
+    [
+     "LFO Rate",
+     "LFO Amount",
+     "LFO Shape",
+     "LFO Dest"
+    ]
+   ]
+  },
+  {
+   "name": "OUT",
+   "at": [
+    0,
+    4
+   ],
+   "graphic": {
+    "type": "out",
+    "level": "Volume",
+    "pan": "Pan",
+    "zone": "KB Zone"
+   },
+   "items": [
+    {
+     "type": "choice",
+     "field": "KB Zone",
+     "title": "KB ZONE",
+     "cols": 6
+    },
+    {
+     "type": "switches",
+     "title": "KEYS",
+     "fields": [
+      [
+       "Sustain",
+       "Sustain"
+      ],
+      [
+       "Pitch Stick",
+       "Pitch stick"
+      ],
+      [
+       "Smp Bright",
+       "Sample bright"
+      ]
+     ]
+    },
+    {
+     "type": "knob",
+     "field": "Volume",
+     "title": "LEVEL"
+    },
+    {
+     "type": "knob",
+     "field": "Pan",
+     "title": "PAN"
+    },
+    {
+     "type": "knob",
+     "field": "Smp Dynamics",
+     "title": "SAMPLE DYNAMICS"
+    }
+   ],
+   "knobs": [
+    [
+     "Volume",
+     "Pan",
+     "Smp Dynamics",
+     "Bend Range"
+    ]
+   ]
+  }
+ ],
+ "knobs": [
+  "Osc Ctrl",
+  "Cutoff",
+  "Resonance",
+  "Volume"
+ ]
+}
