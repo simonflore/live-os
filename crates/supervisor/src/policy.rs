@@ -18,6 +18,10 @@ pub const EXIT_RESTART: i32 = 13;
 /// A crash loop is a 3rd crash within this window (DIRECTION.md, Architecture).
 pub const LOOP_WINDOW: Duration = Duration::from_secs(30);
 pub const LOOP_CRASHES: usize = 3;
+/// How long a child has to end after superd's SIGTERM before it is killed. Longer than lived
+/// gives its brain to write every song's edits on a stop (`SAVE_MAX`, 25 s), so a clean stop is
+/// never cut short; the unit's own stop timeout (live-start.sh) is longer still.
+pub const TERM_GRACE: Duration = Duration::from_secs(30);
 /// Pause before restarting after a crash, so a child that dies at once doesn't spin.
 pub const RESTART_DELAY: Duration = Duration::from_millis(500);
 

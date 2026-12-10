@@ -308,6 +308,12 @@ fn engine_view(app: &ui::App, mut v: rig::proto::View) {
     });
     if asked {
         match v.screen.as_str() {
+            // An MPC control pressed while help is open (src/help.rs): its card, not its action.
+            s if s.starts_with("help:") => {
+                if app.get_help_open() {
+                    ui::help::show_control(app, &s["help:".len()..]);
+                }
+            }
             "sound" => ui::set_page(app, Page::Sound),
             "perform" => ui::set_page(app, Page::Perform),
             "setlist" => ui::set_page(app, Page::Setlist),
@@ -342,10 +348,11 @@ fn engine_view(app: &ui::App, mut v: rig::proto::View) {
             _ => {}
         }
     }
-    if first {
+    // Simple mode came on or went off: page 0 is Play or Perform, and the engine's hands follow.
+    let flipped = !first && app.get_simple() != v.simple && app.get_page() == 0;
+    if first || flipped {
         // Tell a new engine which page is up, so its wheel and pads act accordingly.
-        let name = ["perform", "setlist", "sound", "mixer"].get(app.get_page() as usize).copied().unwrap_or("perform");
-        to_engine(&rig::proto::Cmd::Screen { name: name.into() });
+        to_engine(&rig::proto::Cmd::Screen { name: ui::screen_now(app, v.simple).into() });
     }
     with_stage(app, |s| {
         let pos = Position { song: v.song, step: v.step };
@@ -822,6 +829,7 @@ fn run(args: &[String]) -> i32 {
             return 1;
         }
     };
+    ui::help::wire(&app);
     #[cfg(not(target_os = "linux"))]
     {
         use slint::ComponentHandle;
@@ -904,6 +912,10 @@ fn run(args: &[String]) -> i32 {
     });
     app.on_load_preset(|tab, name| {
         to_engine(&rig::proto::Cmd::LoadPreset { kind: ui::presets::kind_of(tab).into(), name: name.to_string() });
+    });
+    app.on_try_presets(|tab, letter, name| {
+        let opt = |x: &str| (!x.is_empty()).then(|| x.to_string());
+        to_engine(&rig::proto::Cmd::TryPresets { kind: ui::presets::kind_of(tab).into(), from: opt(&name), letter: opt(&letter) });
     });
     app.on_save_preset(|tab, name| {
         to_engine(&rig::proto::Cmd::SavePreset { kind: ui::presets::kind_of(tab).into(), name: Some(name.trim().to_string()) });
@@ -996,8 +1008,8 @@ fn run(args: &[String]) -> i32 {
     });
     let weak = app.as_weak();
     app.on_page_shown(move |p| {
-        let name = ["perform", "setlist", "sound", "mixer", "samples", "chop", "clean", "send"].get(p as usize).copied().unwrap_or("perform");
-        to_engine(&rig::proto::Cmd::Screen { name: name.into() });
+        let simple = weak.upgrade().is_some_and(|a| a.get_simple());
+        to_engine(&rig::proto::Cmd::Screen { name: ui::screen_name(p, simple).into() });
         // The engine lets go of a tapped value on another page; so does the screen.
         if let Some(a) = weak.upgrade() {
             a.set_wheel_focus("".into());
@@ -1250,6 +1262,17 @@ fn wifi_hooks(app: &ui::App) {
             n.pop();
             a.set_save_name(n.into());
         }
+    });
+    let weak = app.as_weak();
+    app.on_rename_erase(move || {
+        if let Some(a) = weak.upgrade() {
+            let mut n = a.get_rename_name().to_string();
+            n.pop();
+            a.set_rename_name(n.into());
+        }
+    });
+    app.on_rename(|layer, name| {
+        to_engine(&rig::proto::Cmd::RenameLayer { layer: layer.max(0) as usize, name: name.trim().to_string() });
     });
     let weak = app.as_weak();
     app.on_wifi_erase(move || {

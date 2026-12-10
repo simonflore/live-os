@@ -25,9 +25,7 @@ const STOCK_CMD: &str = "systemctl start acvs";
 /// there is no logind on the unit.
 const POWEROFF_CMD: &str = "systemctl poweroff";
 const POLL: Duration = Duration::from_millis(100);
-/// Longer than lived gives its brain to write every song's edits on a stop (8 s), so a clean
-/// stop is never cut short by the SIGKILL.
-const TERM_GRACE: Duration = Duration::from_secs(10);
+use policy::TERM_GRACE;
 /// What a child that cannot even be spawned counts as: a crash, like the shell's 127.
 const SPAWN_FAILED: i32 = 127;
 

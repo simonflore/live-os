@@ -624,6 +624,7 @@ fn main() {
                 remote.tick(&mut out, now);
                 brain.pedal_tick(&mut hosts, &mut out, now);
                 brain.tick(&mut hosts, now);
+                brain.quiet_idle(&mut out, now);
                 brain.poll_hosts(&mut hosts);
                 // As often as lived sends views to a screen, so the meters move.
                 if now.duration_since(last_view) >= Duration::from_millis(40) {

@@ -9,6 +9,12 @@
 //! keybed's FS jack (CC 69 by default, `--footswitch-cc`) and a footswitch on DIN
 //! (`--next-din`, spec: the footswitch stays on the keyboard) each get one. Neither reaches the sounds.
 //! Seen: not yet tried with real pedals.
+//!
+//! A controller switch reads 64 and up as down. A normally-closed pedal (the other polarity) on a
+//! keyboard that passes its contact on as it is would send 127 at rest, which reads as a press
+//! held for good: every rest would be Prev. MIDI says nothing about the state at start, so lived
+//! cannot tell the polarity by itself; `--footswitch-reversed` (Ours, 2026-12-10) reads such a
+//! pedal the other way round. Whether the keybed's FS jack already does this is not seen yet.
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -22,6 +28,8 @@ pub struct Footswitch {
     hold_frames: u64,
     down_at: Option<u64>,
     held: bool,
+    /// A controller below 64 is down (a normally-closed pedal).
+    reversed: bool,
 }
 
 impl Footswitch {
@@ -32,7 +40,13 @@ impl Footswitch {
 
     /// Any message: `status` with channel (0xB0 = CC on channel 1, 0x90 = note on channel 1).
     pub fn message(status: u8, d1: u8, hold_frames: u64) -> Footswitch {
-        Footswitch { status, d1, hold_frames, down_at: None, held: false }
+        Footswitch { status, d1, hold_frames, down_at: None, held: false, reversed: false }
+    }
+
+    /// Reads a controller switch the other way round: below 64 is down. Notes are left as they are.
+    pub fn reversed(mut self, on: bool) -> Footswitch {
+        self.reversed = on;
+        self
     }
 
     /// Whether this message is the footswitch (so it goes nowhere else). For a note, its note-off.
@@ -46,7 +60,7 @@ impl Footswitch {
         let down = match m[0] & 0xF0 {
             0x90 => m[2] > 0,
             0x80 => false,
-            _ => m[2] >= 64,
+            _ => (m[2] >= 64) != self.reversed,
         };
         match (down, self.down_at) {
             (true, None) => {
@@ -74,9 +88,55 @@ impl Footswitch {
     }
 }
 
+/// What the engine does with a press or release of a surface button before the brain sees it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ButtonRoute {
+    /// Plain `+` down: the next step on the engine's fast path, through the Next lockout. The
+    /// brain is not sent the button.
+    Next,
+    /// SHIFT + `+` down: to the brain as a button (it makes it "next song"), through the same
+    /// lockout as the plain `+`.
+    ForwardGated,
+    /// ERASE down: Panic in the engine at once, whatever the brain does, then to the brain as a
+    /// button so it does its own part of a Panic.
+    Panic,
+    /// Everything else, releases too: to the brain as a button.
+    Forward,
+}
+
+/// Ours: `+` and ERASE are the two buttons the engine acts on itself (`shift` is SHIFT held).
+pub fn button_route(button: engine::controls::Button, down: bool, shift: bool) -> ButtonRoute {
+    use engine::controls::Button;
+    match button {
+        Button::Plus if down && shift => ButtonRoute::ForwardGated,
+        Button::Plus if down => ButtonRoute::Next,
+        Button::Erase if down => ButtonRoute::Panic,
+        _ => ButtonRoute::Forward,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plus_and_erase_are_routed_by_the_engine() {
+        use engine::controls::Button as B;
+        // Plain + is the fast Next; with SHIFT held it goes to the brain, which makes it "next
+        // song" as SHIFT + minus is "previous song".
+        assert_eq!(button_route(B::Plus, true, false), ButtonRoute::Next);
+        assert_eq!(button_route(B::Plus, true, true), ButtonRoute::ForwardGated);
+        assert_eq!(button_route(B::Plus, false, false), ButtonRoute::Forward);
+        assert_eq!(button_route(B::Plus, false, true), ButtonRoute::Forward);
+        // ERASE is Panic in the engine, with or without SHIFT, and the brain is told.
+        assert_eq!(button_route(B::Erase, true, false), ButtonRoute::Panic);
+        assert_eq!(button_route(B::Erase, true, true), ButtonRoute::Panic);
+        assert_eq!(button_route(B::Erase, false, false), ButtonRoute::Forward);
+        // The rest goes to the brain as it came.
+        assert_eq!(button_route(B::Minus, true, true), ButtonRoute::Forward);
+        assert_eq!(button_route(B::Stop, true, false), ButtonRoute::Forward);
+        assert_eq!(button_route(B::Shift, true, false), ButtonRoute::Forward);
+    }
 
     const CC: u8 = 69;
 

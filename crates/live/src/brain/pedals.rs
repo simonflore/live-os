@@ -12,6 +12,9 @@ impl Brain {
             FromRender::Pedal(m) => (m, false),
             _ => return,
         };
+        if din && self.device_control(crate::zone::PORT_DIN, m, h, o) {
+            return;
+        }
         if m[0] & 0xF0 == 0xB0 && m[1] != 64 && self.expression_learning {
             self.expression_learning = false;
             self.expression_cc = m[1];
@@ -55,6 +58,15 @@ impl Brain {
 
     pub(super) fn pedal_action(&mut self, a: rig::pedals::Action, h: &mut dyn Hosts, o: &mut dyn Out) {
         use rig::pedals::Action;
+        if self.trying.is_some() {
+            match a {
+                Action::NextStep => return self.try_move(1, h, o),
+                Action::PrevStep => return self.try_move(-1, h, o),
+                Action::NextSong => return self.try_letter(1, h, o),
+                Action::PrevSong => return self.try_letter(-1, h, o),
+                _ => {}
+            }
+        }
         let p = match a {
             Action::NextStep => self.set.next_position(self.pos),
             Action::PrevStep => self.set.prev_position(self.pos),

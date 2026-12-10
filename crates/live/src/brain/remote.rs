@@ -22,6 +22,8 @@ const UNDO_DEPTH: usize = 100;
 const MAX_PLAY_MS: u32 = 10_000;
 /// Parameters listed at most in one answer without a filter.
 const MAX_PARAMS: usize = 300;
+/// The longest sound name, as the screen's rename sheet keeps it (`Brain::rename_layer`).
+const MAX_SOUND_NAME: usize = 24;
 
 /// What the control socket keeps between questions: the edits to take back and the notes to let go.
 #[derive(Default)]
@@ -51,15 +53,21 @@ impl Remote {
                 if b.step_sounds() != sounds {
                     return Err(format!("The sounds on this step changed since the last edit ({what}): it can't be undone safely, so it was dropped"));
                 }
-                if let Err(e) = b.remote(inverse.clone(), h, o) {
-                    self.undo.push((at, sounds, inverse, what));
-                    return Err(e);
+                // One that fails is dropped, not put back: kept on top it would block every
+                // older undo behind it.
+                if let Err(e) = b.remote(inverse, h, o) {
+                    return Err(format!("The last edit ({what}) could not be undone ({e}), so it was dropped; {} older edit(s) can still be undone", self.undo.len()));
                 }
                 b.message = format!("Undone: {what}");
                 b.changed = true;
                 Ok(json!({ "undone": what, "left": self.undo.len() }))
             }
             Ask::Play { notes, velocity, ms } => {
+                // A note over 127 is no note: refused whole, so the answer never names a note
+                // that was not played.
+                if let Some(n) = notes.iter().find(|&&n| n > 127) {
+                    return Err(format!("Notes are 0..127 (60 is C4), not {n}: nothing was played"));
+                }
                 let until = Instant::now() + Duration::from_millis(ms.min(MAX_PLAY_MS) as u64);
                 for &n in notes.iter().filter(|&&n| n < 128) {
                     o.render(ToRender::Keys([0x90, n, velocity.clamp(1, 127)]));
@@ -137,6 +145,15 @@ fn pick<'a>(names: impl Iterator<Item = (usize, &'a str)> + Clone, want: &str, w
         1 => Ok(hits[0].0),
         0 => Err(format!("No {what} called '{want}'")),
         _ => Err(format!("'{want}' could be {}", hits.iter().take(12).map(|(_, n)| format!("'{n}'")).collect::<Vec<_>>().join(", "))),
+    }
+}
+
+/// Refuses a value that is no number (infinite or NaN: a JSON number too big for an f32 reads as
+/// infinite), naming it, so nothing changes and the asker hears why.
+pub(super) fn finite(fields: &[(&str, Option<f32>)]) -> Result<(), String> {
+    match fields.iter().find(|(_, v)| v.is_some_and(|v| !v.is_finite())) {
+        Some((name, _)) => Err(format!("{name} must be a finite number: nothing was changed")),
+        None => Ok(()),
     }
 }
 
@@ -249,11 +266,23 @@ impl Brain {
             }
             Ask::Insert { layer, on } => {
                 self.check_layer(layer)?;
+                // A MIDI out layer makes no sound: a chain on it would be saved with the step
+                // and never run.
+                if on && self.cur_layers().and_then(|(l, _)| l.get(layer)).is_some_and(|l| l.is_midi_out()) {
+                    return Err("A MIDI out layer makes no sound here, so it has no FX of its own".into());
+                }
                 let had = self.cur_layers().and_then(|(l, _)| l.get(layer)).is_some_and(|l| l.insert.is_some());
                 self.select(layer, h, o);
+                self.message.clear();
                 self.command(if on { Cmd::Insert } else { Cmd::RemoveInsert }, h, o);
+                // Answered from what the step holds now: a chain that was not added (a MIDI out
+                // layer, no slot or memory left) is an error, not "own_fx": true.
+                let has = self.cur_layers().and_then(|(l, _)| l.get(layer)).is_some_and(|l| l.insert.is_some());
+                if on && !has {
+                    return Err(if self.message.is_empty() { format!("Sound {layer} got no FX of its own") } else { self.message.clone() });
+                }
                 let inverse = (on && !had).then_some(Ask::Insert { layer, on: false });
-                (json!({ "layer": layer, "own_fx": on }), inverse)
+                (json!({ "layer": layer, "own_fx": has }), inverse)
             }
             Ask::SetFxUnit { target, unit, kind } => {
                 if matches!(target, Target::Sound { .. }) {
@@ -338,6 +367,7 @@ impl Brain {
             | Ask::SetMidi(_)
             | Ask::SetPatch { .. }
             | Ask::RemovePatch { .. }
+            | Ask::RemovePatchRow { .. }
             | Ask::DeviceSounds { .. }
             | Ask::PickDeviceSound { .. }
             | Ask::SetSettings(_)) => self.remote_perform(a, h, o)?,
@@ -366,6 +396,11 @@ impl Brain {
 
     /// The slot a target runs on, to read it.
     fn slot_of(&self, t: Target) -> Result<usize, String> {
+        if let Target::Sound { layer } | Target::Insert { layer } = t {
+            if self.cur_layers().and_then(|(l, _)| l.get(layer)).is_some_and(|l| l.is_midi_out()) {
+                return Err(format!("Sound {layer} is a MIDI out layer: it runs no plugin, so it has no plugin parameters, presets or FX of its own (set_midi_out shapes it)"));
+            }
+        }
         match t {
             Target::Sound { layer } => {
                 self.check_layer(layer)?;
@@ -717,6 +752,7 @@ impl Brain {
     }
 
     fn remote_set_fx(&mut self, e: FxEdit, o: &mut dyn Out) -> Result<(Value, Option<Ask>), String> {
+        finite(&[("reverb_db", e.reverb_db), ("reverb_decay", e.reverb_decay), ("delay_db", e.delay_db), ("delay_feedback", e.delay_feedback)])?;
         let note = match e.delay_note.as_deref() {
             None => None,
             Some(n) => Some(sounds::DelayNote::ALL.into_iter().find(|d| d.label() == n.trim()).ok_or_else(|| format!("Delay note is 1/4, 1/8., 1/8 or 1/2, not '{n}'"))?),
@@ -799,7 +835,7 @@ impl Brain {
 
     /// The current step's sound `layer` (or the step) comes from preset `name` now, unchanged;
     /// the song keeps that (its own copy of the sound, and the name).
-    fn link_preset(&mut self, kind: Kind, layer: Option<usize>, name: &str) {
+    pub(super) fn link_preset(&mut self, kind: Kind, layer: Option<usize>, name: &str) {
         self.mark = super::Mark::Nothing;
         self.edited();
         let Some(st) = self.cur_step_mut() else { return };
@@ -861,7 +897,8 @@ impl Brain {
     pub(super) fn load_preset(&mut self, kind: &str, name: &str, h: &mut dyn Hosts, o: &mut dyn Out) -> Result<(Value, Option<Ask>), String> {
         let kind = kind_of(kind)?;
         let p = library::load(&self.library_dir(), kind, name)?;
-        if let Some(missing) = p.layers.iter().find(|l| !self.plugins.contains(&l.plugin)) {
+        // A MIDI out layer has no plugin to be installed.
+        if let Some(missing) = p.layers.iter().find(|l| !l.is_midi_out() && !self.plugins.contains(&l.plugin)) {
             return Err(format!("{} is not installed", missing.plugin));
         }
         Ok(match kind {
@@ -987,7 +1024,7 @@ impl Brain {
     }
 
     /// How to put the current step's sounds back as they are now.
-    fn step_snapshot(&self, h: &mut dyn Hosts) -> Ask {
+    pub(super) fn step_snapshot(&self, h: &mut dyn Hosts) -> Ask {
         let own = self.step_is_own();
         let (layers, scene_ii, fx) = if own { self.fresh_step(h).unwrap_or_default() } else { Default::default() };
         Ask::RestoreStep { own, layers, scene_ii, fx }
@@ -1008,7 +1045,8 @@ impl Brain {
     /// When a sound does not fit (no slot, not enough memory), the step goes back to what it
     /// was, so a failed load never leaves it half replaced (and autosave never writes that).
     pub(super) fn restore_step(&mut self, own: bool, layers: &[Layer], scene_ii: bool, fx: &sounds::StepFx, h: &mut dyn Hosts, o: &mut dyn Out) -> Result<(), String> {
-        if let Some(missing) = layers.iter().find(|l| !self.plugins.contains(&l.plugin)) {
+        // A MIDI out layer has no plugin (its name is empty), so it is never "not installed".
+        if let Some(missing) = layers.iter().find(|l| !l.is_midi_out() && !self.plugins.contains(&l.plugin)) {
             return Err(format!("{} is not installed", missing.plugin));
         }
         let before = self.step_snapshot(h);
@@ -1115,6 +1153,7 @@ fn preset_json(p: &Preset, full: bool) -> Value {
 
 /// `e`'s settings on `l`, checked first: nothing changes when one is wrong.
 fn edit_fields(l: &mut Layer, e: &SoundEdit) -> Result<(), String> {
+    finite(&[("level_db", e.level_db), ("reverb_send", e.reverb_send), ("delay_send", e.delay_send), ("expression_heel_db", e.expression_heel_db)])?;
     let curve = match e.curve.as_deref().map(str::to_lowercase).as_deref() {
         None => None,
         Some("soft") => Some(sounds::Curve::Soft),
@@ -1129,8 +1168,14 @@ fn edit_fields(l: &mut Layer, e: &SoundEdit) -> Result<(), String> {
         Some("ii") | Some("2") => Some((true, false)),
         Some(c) => return Err(format!("Scene is both, i or ii, not '{c}'")),
     };
-    if let Some(v) = &e.name {
-        l.name = v.clone();
+    let name = match e.name.as_deref().map(str::trim) {
+        None => None,
+        Some("") => return Err("A sound's name can't be empty".into()),
+        Some(n) if n.chars().count() > MAX_SOUND_NAME => return Err(format!("A sound's name is at most {MAX_SOUND_NAME} characters, as on the screen; '{n}' has {}", n.chars().count())),
+        Some(n) => Some(n.to_string()),
+    };
+    if let Some(v) = name {
+        l.name = v;
     }
     if let Some(v) = e.level_db {
         l.level_db = v.clamp(-40.0, 12.0);
@@ -1192,7 +1237,7 @@ fn edit_fields(l: &mut Layer, e: &SoundEdit) -> Result<(), String> {
     if e.no_expression == Some(true) {
         l.expression = None;
     }
-    if let Some(v) = e.expression_heel_db.filter(|v| v.is_finite()) {
+    if let Some(v) = e.expression_heel_db {
         l.expression = Some(v.round().clamp(-60.0, -1.0));
     }
     Ok(())

@@ -30,6 +30,20 @@ pub const PORT_KEYS: u8 = 0;
 pub const PORT_DIN: u8 = 1;
 /// No input: a sound that nothing plays now (Keys → Aux on and the sound on the MPC's keys).
 pub const PORT_NONE: u8 = 255;
+/// The MPC's own keys while they play the aux sounds and the aux keyboard is not plugged in (or
+/// is any input): an input of their own, so the main sounds don't hear them.
+pub const PORT_KEYBED_AUX: u8 = 254;
+
+/// A message from the MPC's keybed as the sounds get it: from `PORT_KEYS` as played, or, while
+/// the keys stand in for the aux keyboard (`as_aux`: its input and channel 1-16), from that input
+/// on that channel. System messages keep their bytes.
+pub fn keybed_from(m: [u8; 3], as_aux: Option<(u8, u8)>) -> (u8, [u8; 3]) {
+    match as_aux {
+        Some((port, ch)) if m[0] < 0xF0 => (port, [(m[0] & 0xF0) | (ch.clamp(1, 16) - 1), m[1], m[2]]),
+        Some((port, _)) => (port, m),
+        None => (PORT_KEYS, m),
+    }
+}
 
 impl Default for Zone {
     fn default() -> Zone {
@@ -48,7 +62,11 @@ impl Zone {
     pub fn of_in(l: &Layer, song_transpose: i8) -> Zone {
         let transpose = (l.transpose as i16 + song_transpose as i16).clamp(-48, 48) as i8;
         let port = (l.channel == 0).then_some(PORT_KEYS);
-        Zone { lo: l.lo, hi: l.hi, transpose, vel_lo: l.vel_lo, vel_hi: l.vel_hi, curve: l.curve, sustain: l.sustain, fade: l.fade, channel: l.channel, port }
+        // A range written backwards (a hand-edited file; the screen and Claude keep them in
+        // order) plays as the range it names, not as nothing.
+        let (lo, hi) = (l.lo.min(l.hi), l.lo.max(l.hi));
+        let (vel_lo, vel_hi) = (l.vel_lo.min(l.vel_hi), l.vel_lo.max(l.vel_hi));
+        Zone { lo, hi, transpose, vel_lo, vel_hi, curve: l.curve, sustain: l.sustain, fade: l.fade, channel: l.channel, port }
     }
 
     /// Whether it takes a message on channel `ch` (0-15) from input `port`.
@@ -229,6 +247,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_reversed_key_or_velocity_range_from_a_file_plays_as_the_range_it_names() {
+        // A hand-edited song: keys 72..48 and velocities 100..20.
+        let l = Layer { lo: 72, hi: 48, vel_lo: 100, vel_hi: 20, ..Layer::new("Piano") };
+        let z = Zone::of(&l);
+        assert_eq!(z.apply([0x90, 60, 64]), Some([0x90, 60, 64]), "C4 is between 48 and 72");
+        assert_eq!(z.apply([0x90, 40, 64]), None);
+        assert_eq!(z.apply([0x90, 60, 110]), None, "above the velocities named");
+    }
+
+    #[test]
     fn silence_reaches_a_sound_on_its_own_channel() {
         let mut z = Zones::new(2);
         z.set(1, Zone { channel: 3, port: None, ..Zone::default() });
@@ -354,7 +382,7 @@ mod tests {
 
 #[cfg(test)]
 mod keybed_tests {
-    use super::KeybedShift;
+    use super::{keybed_from, KeybedShift, Zone, PORT_DIN, PORT_KEYBED_AUX};
 
     #[test]
     fn the_keybed_moves_by_octaves_and_a_held_key_ends_where_it_started() {
@@ -370,5 +398,25 @@ mod keybed_tests {
         k.set(3);
         assert_eq!(k.apply([0x90, 100, 90]), None, "past 127");
         assert_eq!(k.apply([0x80, 100, 0]), None);
+    }
+
+    #[test]
+    fn keybed_as_aux_plays_the_aux_sounds_only() {
+        let main = Zone::default();
+        let aux = Zone { channel: 1, port: Some(PORT_KEYBED_AUX), ..Zone::default() };
+        let on = [0x9F, 60, 100];
+        let (p, m) = keybed_from(on, None);
+        assert!(main.takes(p, m[0] & 0x0F) && !aux.takes(p, m[0] & 0x0F), "on main: the main sounds");
+        let (p, m) = keybed_from(on, Some((PORT_KEYBED_AUX, 1)));
+        assert_eq!(m, [0x90, 60, 100], "on the aux channel");
+        assert!(!main.takes(p, m[0] & 0x0F) && aux.takes(p, m[0] & 0x0F), "on aux: the aux sounds");
+        // The aux keyboard plugged in on MIDI IN channel 3: the keys come as it.
+        let din = Zone { channel: 3, port: Some(PORT_DIN), ..Zone::default() };
+        let (p, m) = keybed_from([0xEF, 0, 64], Some((PORT_DIN, 3)));
+        assert!(din.takes(p, m[0] & 0x0F) && m == [0xE2, 0, 64], "bend too");
+        // An aux keyboard on any input.
+        let any = Zone { channel: 3, port: None, ..Zone::default() };
+        let (p, m) = keybed_from(on, Some((PORT_KEYBED_AUX, 3)));
+        assert!(any.takes(p, m[0] & 0x0F) && !main.takes(p, m[0] & 0x0F));
     }
 }

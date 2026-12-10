@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Gigmeister
+//! The engine stats: how long each plugin host takes per block, how busy each core gets, and what
+//! the hosts hold in memory. The engine's ticker publishes the timing (`publish`) into the shared
+//! memory; the brain reads it with `/proc` when the stats sheet is open (`RealHosts::engine_stats`).
+
+use super::*;
+use engine::manager::busiest_together;
+use hostlink::region::RING_LEN;
+
+/// How often the ticker publishes. The timing ring covers about 1.5 s at 64 frames, so nothing
+/// falls between two looks.
+pub(super) const STATS_EVERY: Duration = Duration::from_millis(500);
+
+/// Process times of each slot, newest first: kept by the ticker so a publish allocates nothing.
+pub(super) struct StatsBufs(Vec<Vec<u64>>);
+
+impl StatsBufs {
+    pub(super) fn new(slots: usize) -> StatsBufs {
+        StatsBufs((0..slots).map(|_| vec![0; RING_LEN]).collect())
+    }
+}
+
+/// Writes each slot's timing and each core's busiest block where the brain reads them. Called
+/// under the manager's lock.
+pub(super) fn publish(m: &HostManager, slots: &[SlotId], block: u32, sh: &Shared, bufs: &mut StatsBufs) {
+    let st = &sh.stats;
+    let period_us = (block as u64 * 1_000_000 / SAMPLE_RATE as u64) as u32;
+    st.block.store(block, Ordering::Relaxed);
+    st.period_us.store(period_us, Ordering::Relaxed);
+    let mut lens = [0usize; SLOTS];
+    for (i, &id) in slots.iter().enumerate().take(SLOTS) {
+        let n = m.recent_ns(id, &mut bufs.0[i]);
+        lens[i] = n;
+        let cpu = m.cpu(id).filter(|&c| c < CPUS).map_or(CPU_NONE, |c| c as u8);
+        st.cpu[i].store(cpu, Ordering::Relaxed);
+        let (peak, p99, over) = summary(&bufs.0[i][..n], period_us as u64 * 1000);
+        st.peak_us[i].store((peak / 1000) as u32, Ordering::Relaxed);
+        st.p99_us[i].store((p99 / 1000) as u32, Ordering::Relaxed);
+        st.over[i].store(over, Ordering::Relaxed);
+    }
+    for c in 0..CPUS {
+        let rings: Vec<&[u64]> = (0..slots.len().min(SLOTS)).filter(|&i| st.cpu[i].load(Ordering::Relaxed) as usize == c && m.state(slots[i]) == Some(HostState::Running)).map(|i| &bufs.0[i][..lens[i]]).collect();
+        st.core_us[c].store((busiest_together(&rings) / 1000) as u32, Ordering::Relaxed);
+    }
+    st.gen.fetch_add(1, Ordering::Release);
+}
+
+/// Longest call, 99th percentile and calls over `period_ns`, from process times in any order.
+fn summary(ns: &[u64], period_ns: u64) -> (u64, u64, u32) {
+    if ns.is_empty() {
+        return (0, 0, 0);
+    }
+    let mut sorted = ns.to_vec();
+    sorted.sort_unstable();
+    let p99 = sorted[(sorted.len() * 99).div_ceil(100).saturating_sub(1)];
+    (sorted[sorted.len() - 1], p99, ns.iter().filter(|&&x| x > period_ns).count() as u32)
+}
+
+/// From `/proc/<pid>/stat`: major page faults so far (field 12) and the CPU it last ran on (39).
+pub(super) fn proc_stat(pid: u32) -> Option<(u64, u32)> {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_stat(&s)
+}
+
+fn parse_stat(s: &str) -> Option<(u64, u32)> {
+    // The name (field 2) is in parentheses and may hold spaces: count from after it.
+    let rest = &s[s.rfind(')')? + 2..];
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    // `rest` starts at field 3.
+    Some((f.get(12 - 3)?.parse().ok()?, f.get(39 - 3)?.parse().ok()?))
+}
+
+/// From `/proc/meminfo`: MemAvailable and MemFree, MB.
+pub(super) fn meminfo() -> Option<(u64, u64)> {
+    let m = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb = |key: &str| m.lines().find_map(|l| l.strip_prefix(key)?.trim().strip_suffix("kB")?.trim().parse::<u64>().ok());
+    Some((kb("MemAvailable:")? / 1024, kb("MemFree:")? / 1024))
+}
+
+/// Busy time of each CPU since boot, in clock ticks (`/proc/stat`: all but idle and iowait).
+pub(super) fn cpu_busy() -> Vec<(u64, u64)> {
+    let Ok(s) = std::fs::read_to_string("/proc/stat") else { return Vec::new() };
+    s.lines()
+        .filter(|l| l.starts_with("cpu") && l.as_bytes().get(3).is_some_and(|b| b.is_ascii_digit()))
+        .filter_map(|l| {
+            let v: Vec<u64> = l.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect();
+            let total: u64 = v.iter().take(8).sum();
+            let idle = v.get(3)? + v.get(4).copied().unwrap_or(0);
+            Some((total - idle, total))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_summary_finds_the_longest_the_99th_and_the_calls_over_a_period() {
+        let mut ns: Vec<u64> = (1..=100).collect();
+        ns.reverse();
+        assert_eq!(summary(&ns, 95), (100, 99, 5));
+        assert_eq!(summary(&[], 10), (0, 0, 0));
+    }
+
+    #[test]
+    fn faults_and_cpu_are_read_past_a_name_with_spaces() {
+        let s = "1234 (Keys Piano Dev) S 1 2 3 4 5 6 7 8 42 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 5 0 0\n";
+        assert_eq!(parse_stat(s), Some((42, 5)));
+    }
+}

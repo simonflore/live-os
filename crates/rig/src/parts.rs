@@ -18,6 +18,9 @@ pub const PPQN: u32 = 960;
 /// Notes a clip keeps at most (a long imported drum part fits; the render thread's buffers stay
 /// bounded).
 pub const MAX_NOTES: usize = 8192;
+/// Bars a song file may have (`from_smf`): far past any song, and 4096 bars of 255/1 still fit
+/// the clips' u32 ticks.
+pub const MAX_BARS: u32 = 4096;
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Parts {
@@ -27,7 +30,14 @@ pub struct Parts {
     /// entry keeps every part as it is.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cues: BTreeMap<String, Vec<Cue>>,
+    /// Variations (pads 9-12 while TRACK MUTE is held): which parts are muted, a bit per part
+    /// (bit 0 part 1). None: not stored yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variations: Vec<Option<u8>>,
 }
+
+/// Variations a song can keep (pads 9-12).
+pub const VARIATIONS: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Part {
@@ -100,6 +110,16 @@ pub struct Note {
     pub len: u32,
     pub key: u8,
     pub vel: u8,
+    /// Played only while FILL is held (pad 13); a clip with fill notes plays only those then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fill: bool,
+}
+
+impl Clip {
+    /// It has notes for the fill.
+    pub fn has_fill(&self) -> bool {
+        self.notes.iter().any(|n| n.fill)
+    }
 }
 
 /// What a part does when a step starts.
@@ -128,6 +148,22 @@ impl Parts {
         self.list.is_empty()
     }
 
+    /// Variation `v`'s mutes (bit per part), if stored.
+    pub fn variation(&self, v: usize) -> Option<u8> {
+        self.variations.get(v).copied().flatten()
+    }
+
+    /// Stores the mutes as variation `v`.
+    pub fn set_variation(&mut self, v: usize, mutes: u8) {
+        if v >= VARIATIONS {
+            return;
+        }
+        if self.variations.len() <= v {
+            self.variations.resize(v + 1, None);
+        }
+        self.variations[v] = Some(mutes);
+    }
+
     /// Part `p`'s cue for a step.
     pub fn cue(&self, step: &str, p: usize) -> Cue {
         self.cues.get(step).and_then(|c| c.get(p)).copied().unwrap_or_default()
@@ -148,6 +184,14 @@ impl Parts {
         }
         now
     }
+}
+
+/// A track named "<part> fill" ("Drums Fill", "drums-fill"): its notes are that part's fill.
+/// Returns the part's name as normalised.
+fn fill_of(track: &str) -> Option<String> {
+    let n = norm(track);
+    let base = n.strip_suffix("fill")?;
+    (!base.is_empty()).then(|| base.trim_end_matches(|c: char| c.is_ascii_digit()).to_string())
 }
 
 /// Lower case, letters and digits only, trailing digits gone: "Verse 1" and "verse" meet.
@@ -173,12 +217,18 @@ pub struct Imported {
 /// Each track with notes becomes a part (the first `MAX_PARTS`). When the file's markers name
 /// the song's steps, each step gets its section as a clip per part (whole bars), and a part
 /// silent in a section stops there. Otherwise each part gets the whole file as one clip that
-/// starts with the first step and keeps playing.
-pub fn from_smf(smf: &crate::smf::Smf, steps: &[(String, String)], layers: &[String]) -> Imported {
-    let scale = |t: u32| (t as u64 * PPQN as u64 / smf.ppq.max(1) as u64) as u32;
+/// starts with the first step and keeps playing. A file longer than `MAX_BARS` is refused, with
+/// why: no song is, and its times would not fit the clips'.
+pub fn from_smf(smf: &crate::smf::Smf, steps: &[(String, String)], layers: &[String]) -> Result<Imported, String> {
+    let scale64 = |t: u32| t as u64 * PPQN as u64 / smf.ppq.max(1) as u64;
+    let scale = |t: u32| scale64(t).min(u32::MAX as u64) as u32;
     let (beats, unit) = smf.meter.unwrap_or((4, 4));
     let bar = (PPQN as u64 * 4 * beats.max(1) as u64 / unit.max(1) as u64) as u32;
-    let whole_bars = |t: u32| t.div_ceil(bar).max(1) * bar;
+    let bars = scale64(smf.end).div_ceil(bar as u64);
+    if bars > MAX_BARS as u64 {
+        return Err(format!("{bars} bars long: a song file has {MAX_BARS} at most"));
+    }
+    let whole_bars = |t: u32| t.div_ceil(bar).max(1).saturating_mul(bar);
     let end = scale(smf.end);
 
     // Sections: (step id, start, end) in file ticks scaled, from markers that name a step.
@@ -193,20 +243,33 @@ pub fn from_smf(smf: &crate::smf::Smf, steps: &[(String, String)], layers: &[Str
         let Some(m) = (0..smf.markers.len()).find(|&i| !used[i] && norm(&smf.markers[i].1) == want) else { continue };
         used[m] = true;
         let start = scale(smf.markers[m].0);
-        let stop = smf.markers.get(m + 1).map(|(t, _)| scale(*t)).unwrap_or(end).max(start + 1);
+        let stop = smf.markers.get(m + 1).map(|(t, _)| scale(*t)).unwrap_or(end).max(start.saturating_add(1));
         sections.push((id.clone(), start, stop));
         matched.push(name.clone());
     }
     let unmatched = smf.markers.iter().zip(&used).filter(|(_, u)| !**u).map(|((_, n), _)| n.clone()).collect();
 
+    // Tracks with notes; a "<part> fill" track's notes join that part as its fill.
+    let all = smf.tracks();
+    let notes_of = |track: u16, fill: bool| -> Vec<Note> {
+        smf.notes.iter().filter(|n| n.track == track).map(|n| Note { t: scale(n.start), len: scale(n.len).max(1), key: n.key, vel: n.vel.max(1), fill }).collect()
+    };
+    let mut tracks: Vec<(String, Vec<Note>)> = Vec::new();
+    for (track, name, _) in &all {
+        if fill_of(name).is_some_and(|base| all.iter().any(|(_, n, _)| fill_of(n).is_none() && norm(n) == base)) {
+            continue;
+        }
+        tracks.push((name.clone(), notes_of(*track, false)));
+    }
+    for (track, name, _) in &all {
+        let Some(base) = fill_of(name) else { continue };
+        if let Some((_, notes)) = tracks.iter_mut().find(|(n, _)| fill_of(n).is_none() && norm(n) == base) {
+            notes.extend(notes_of(*track, true));
+            notes.sort_by_key(|n| (n.t, n.fill));
+        }
+    }
     let mut parts = Parts::default();
-    for (track, name, _) in smf.tracks().into_iter().take(MAX_PARTS) {
-        let notes: Vec<Note> = smf
-            .notes
-            .iter()
-            .filter(|n| n.track == track)
-            .map(|n| Note { t: scale(n.start), len: scale(n.len).max(1), key: n.key, vel: n.vel.max(1) })
-            .collect();
+    for (name, notes) in tracks.into_iter().take(MAX_PARTS) {
         let name = if name.is_empty() { format!("Part {}", parts.list.len() + 1) } else { name };
         let target = layers
             .iter()
@@ -252,7 +315,7 @@ pub fn from_smf(smf: &crate::smf::Smf, steps: &[(String, String)], layers: &[Str
     for c in parts.cues.values_mut() {
         c.resize(n, Cue::Keep);
     }
-    Imported { parts, matched, unmatched }
+    Ok(Imported { parts, matched, unmatched })
 }
 
 fn set_cue(cues: &mut BTreeMap<String, Vec<Cue>>, step: &str, p: usize, cue: Cue) {
@@ -281,13 +344,13 @@ mod tests {
             N { track: 0, channel: 0, key: 45, vel: 90, start: 7680, len: 4000 },
         ];
         let smf = smf::parse(&smf::write_with_markers(480, 120.0, &notes, &[(0, "Intro"), (3840, "Verse 1"), (7680, "Chorus"), (9600, "Outro")])).unwrap();
-        let got = from_smf(&smf, &steps(), &["Bass".into()]);
+        let got = from_smf(&smf, &steps(), &["Bass".into()]).unwrap();
         assert_eq!(got.matched, vec!["Intro", "Verse", "Chorus"]);
         assert_eq!(got.unmatched, vec!["Outro"]);
         let p = &got.parts.list[0];
         assert_eq!(p.clips.len(), 3);
         assert_eq!(p.clips[1].len, 2 * 4 * PPQN, "the verse is two bars");
-        assert_eq!(p.clips[1].notes[0], Note { t: 0, len: PPQN, key: 43, vel: 90 });
+        assert_eq!(p.clips[1].notes[0], Note { t: 0, len: PPQN, key: 43, vel: 90, fill: false });
         assert_eq!(p.clips[2].notes[0].len, 4 * PPQN, "a note past the section is cut at its end");
         assert_eq!(got.parts.cue("s2", 0), Cue::Start(1));
         assert_eq!(p.target, "Bass");
@@ -301,7 +364,7 @@ mod tests {
         let mut smf = smf;
         smf.notes[1].track = 1;
         smf.names = vec!["Bass".into(), "Keys".into()];
-        let got = from_smf(&smf, &steps(), &["Synth Bass".into(), "Keys".into()]);
+        let got = from_smf(&smf, &steps(), &["Synth Bass".into(), "Keys".into()]).unwrap();
         assert_eq!(got.parts.list.len(), 2);
         assert_eq!(got.parts.cue("s1", 1), Cue::Stop);
         assert_eq!(got.parts.cue("s2", 1), Cue::Start(0));
@@ -314,7 +377,7 @@ mod tests {
     fn without_markers_the_whole_file_starts_with_the_first_step() {
         let notes = [N { track: 0, channel: 0, key: 40, vel: 100, start: 100, len: 480 }];
         let smf = smf::parse(&smf::write(480, 120.0, &notes)).unwrap();
-        let got = from_smf(&smf, &steps(), &[]);
+        let got = from_smf(&smf, &steps(), &[]).unwrap();
         let p = &got.parts.list[0];
         assert_eq!(p.clips.len(), 1);
         assert_eq!(p.clips[0].len, 4 * PPQN, "rounded up to a bar");
@@ -342,5 +405,45 @@ mod tests {
         assert!(p.is_empty());
         let json = serde_json::to_string(&Part { name: "Bass".into(), ..Default::default() }).unwrap();
         assert!(!json.contains("launch") && !json.contains("mute"), "{json}");
+    }
+
+    #[test]
+    fn a_fill_track_joins_its_part_and_variations_are_kept_per_slot() {
+        let notes = [N { track: 0, channel: 9, key: 36, vel: 100, start: 0, len: 120 }, N { track: 1, channel: 9, key: 38, vel: 100, start: 1440, len: 120 }];
+        let mut smf = smf::parse(&smf::write(480, 120.0, &notes)).unwrap();
+        smf.notes[1].track = 1;
+        smf.names = vec!["Drums".into(), "Drums Fill".into()];
+        let got = from_smf(&smf, &steps(), &["Kit".into()]).unwrap();
+        assert_eq!(got.parts.list.len(), 1, "the fill is not a part of its own");
+        let c = &got.parts.list[0].clips[0];
+        assert!(c.has_fill());
+        assert_eq!(c.notes.iter().filter(|n| n.fill).map(|n| n.key).collect::<Vec<_>>(), vec![38]);
+        assert_eq!(fill_of("Fill"), None, "a fill of nothing is a part");
+        assert_eq!(fill_of("Filler bass"), None);
+        assert_eq!(fill_of("drums-fill").as_deref(), Some("drums"));
+
+        let mut p = got.parts;
+        assert_eq!(p.variation(2), None);
+        p.set_variation(2, 0b101);
+        p.set_variation(9, 1);
+        assert_eq!((p.variation(2), p.variations.len()), (Some(0b101), 3));
+    }
+
+    #[test]
+    fn a_file_that_ends_past_any_song_is_refused_not_a_panic() {
+        // The last event at the end of time: about a million bars.
+        let far = u32::MAX;
+        let smf = smf::Smf {
+            ppq: 960,
+            meter: Some((4, 4)),
+            names: vec!["Bass".into()],
+            notes: vec![N { track: 0, channel: 0, key: 40, vel: 100, start: far - 10, len: 10 }],
+            markers: vec![(0, "Intro".into()), (far, "Verse".into())],
+            end: far,
+            ..Default::default()
+        };
+        assert!(from_smf(&smf, &steps(), &[]).is_err());
+        let no_markers = smf::Smf { markers: Vec::new(), ..smf };
+        assert!(from_smf(&no_markers, &steps(), &[]).is_err());
     }
 }

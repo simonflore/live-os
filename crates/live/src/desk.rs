@@ -351,7 +351,8 @@ impl Desk {
             return fx;
         }
         let playing_whole = matches!(self.preview_of, Some((None, _))) && at.is_some();
-        let tap_mode = self.edit.as_ref().is_some_and(|e| e.mode == ChopMode::Tap);
+        // Not on an empty range (a damaged meta file): there is nowhere to cut.
+        let tap_mode = self.edit.as_ref().is_some_and(|e| e.mode == ChopMode::Tap && !empty_range(&e.meta));
         if playing_whole && tap_mode {
             let frame = self.preview_frame(at.unwrap_or(0)).unwrap_or(0);
             self.checkpoint();
@@ -532,7 +533,8 @@ impl Desk {
                 }
             }
             SampleOp::Tap { frame } => {
-                if let Some(at) = frame.or(self.playhead.and_then(|p| self.preview_frame(p))) {
+                let room = self.edit.as_ref().is_some_and(|e| !empty_range(&e.meta)); // nowhere to cut otherwise
+                if let Some(at) = frame.or(self.playhead.and_then(|p| self.preview_frame(p))).filter(|_| room) {
                     self.checkpoint();
                     if let Some(e) = &mut self.edit {
                         let (a, b) = e.meta.range();
@@ -608,7 +610,8 @@ impl Desk {
                 fx.kit = true;
             }
             SampleOp::Zoom { delta } => {
-                if let Some(e) = &mut self.edit {
+                // A sample of no length (a damaged meta file) has nothing to zoom into.
+                if let Some(e) = self.edit.as_mut().filter(|e| !empty_range(&e.meta)) {
                     let (a, b) = e.meta.range();
                     let full = (b - a).max(1);
                     let cur = (e.window.1 - e.window.0).max(1);
@@ -855,6 +858,12 @@ fn drop_address() -> String {
     }
 }
 
+/// The sample's used range holds no frame: a damaged meta file (a trim of no length, no frames).
+fn empty_range(m: &Sample) -> bool {
+    let (a, b) = m.range();
+    b <= a
+}
+
 fn s_end_of(s: &[samples::Slice], i: usize) -> u64 {
     s[i].end
 }
@@ -1025,5 +1034,41 @@ mod nudge_tests {
         k.op(SampleOp::Nudge { end: false, frames: -50 });
         let e = k.take_view(true).unwrap().edit.unwrap();
         assert_eq!(e.slices, vec![(0, 2450), (2450, 5100), (5100, 7500), (7500, 10000)]);
+    }
+}
+
+#[cfg(test)]
+mod damaged_tests {
+    use super::*;
+
+    /// A sample whose meta file says `frames` long and trimmed to `trim` (a damaged one).
+    fn damaged(name: &str, frames: u64, trim: Option<(u64, u64)>) -> Desk {
+        let d = std::env::temp_dir().join(format!("desk-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let lib = Library::new(d.join("samples"));
+        let id = lib.add("D", "", &Audio::new(RATE, vec![vec![0.1; 10000]]), None).unwrap();
+        let mut s = lib.meta(&id).unwrap();
+        (s.frames, s.trim) = (frames, trim);
+        lib.save(&id, &s).unwrap();
+        let mut k = Desk::new(lib, d.join("inbox"));
+        k.op(SampleOp::Edit { id });
+        k
+    }
+
+    #[test]
+    fn a_chop_on_an_empty_stored_range_is_no_panic() {
+        let mut k = damaged("empty-range", 10000, Some((5000, 5000)));
+        k.op(SampleOp::Tap { frame: Some(100) });
+        k.op(SampleOp::Play { slice: None });
+        k.tap(2, 100, Some(10));
+        assert!(k.take_view(true).unwrap().edit.is_some());
+    }
+
+    #[test]
+    fn zoom_on_a_zero_length_sample_is_no_panic() {
+        let mut k = damaged("zero", 0, None);
+        k.op(SampleOp::Zoom { delta: 1 });
+        k.op(SampleOp::Zoom { delta: -1 });
+        assert!(k.take_view(true).unwrap().edit.is_some());
     }
 }

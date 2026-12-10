@@ -11,7 +11,7 @@
 use super::*;
 
 /// Says the file is ours and which layout it has; raise it with any change to `Shared`.
-const MAGIC: u64 = 0x4c49_5645_4c4e_4b01; // "LIVELNK", layout 1
+const MAGIC: u64 = 0x4c49_5645_4c4e_4b03; // "LIVELNK", layout 3: brain beat and engine stats
 
 /// What a plugin slot is doing, for `Hosts::status`, kept up by the engine's ticker.
 pub(super) const ST_EMPTY: u8 = 0;
@@ -41,7 +41,40 @@ pub(super) struct Shared {
     pub(super) usb_gen: std::sync::atomic::AtomicU64,
     /// Brains started so far: the second and later ones started beside a playing engine.
     pub(super) brains: AtomicU32,
+    /// The brain's beat: one more at each pass of its loop and at each link ask or host call,
+    /// so the keeper sees a hung brain (`engine_link::BRAIN_HANG`) and the engine a save on a
+    /// stop that still moves (`engine_link::SaveWait`).
+    pub(super) brain_beat: std::sync::atomic::AtomicU64,
+    /// The brain has done its start and runs its loop; the keeper clears it before each start.
+    pub(super) brain_ready: AtomicBool,
+    /// The engine stats (`stats::publish`), kept up by the ticker.
+    pub(super) stats: HostStats,
 }
+
+/// What the engine knows of its plugin hosts' timing, for the brain's stats sheet. Times are µs.
+#[repr(C)]
+pub(super) struct HostStats {
+    /// Per slot: the CPU its host is pinned to (`CPU_NONE`: unpinned)...
+    pub(super) cpu: [AtomicU8; SLOTS],
+    /// ...its longest and its 99th percentile process call over its timing ring (the last
+    /// `hostlink::region::RING_LEN` periods)...
+    pub(super) peak_us: [AtomicU32; SLOTS],
+    pub(super) p99_us: [AtomicU32; SLOTS],
+    /// ...and how many of those took longer than a period.
+    pub(super) over: [AtomicU32; SLOTS],
+    /// Per CPU: the busiest block of the hosts pinned to it, their times added up.
+    pub(super) core_us: [AtomicU32; CPUS],
+    /// Frames per block, one period (the time a block may take), and how many stats were
+    /// published so far.
+    pub(super) block: AtomicU32,
+    pub(super) period_us: AtomicU32,
+    pub(super) gen: AtomicU32,
+}
+
+/// `HostStats::cpu` for a host that is not pinned.
+pub(super) const CPU_NONE: u8 = u8::MAX;
+/// CPUs the stats cover (the RK3588S has 8).
+pub(super) const CPUS: usize = 8;
 
 impl Shared {
     /// Makes the file and fills it; it lives as long as the process.
@@ -67,6 +100,18 @@ impl Shared {
             at!((*p).ports_gen).write(std::sync::atomic::AtomicU64::new(0));
             at!((*p).usb_gen).write(std::sync::atomic::AtomicU64::new(0));
             at!((*p).brains).write(AtomicU32::new(0));
+            at!((*p).brain_beat).write(std::sync::atomic::AtomicU64::new(0));
+            at!((*p).brain_ready).write(AtomicBool::new(false));
+            at!((*p).stats).write(HostStats {
+                cpu: std::array::from_fn(|_| AtomicU8::new(CPU_NONE)),
+                peak_us: std::array::from_fn(|_| AtomicU32::new(0)),
+                p99_us: std::array::from_fn(|_| AtomicU32::new(0)),
+                over: std::array::from_fn(|_| AtomicU32::new(0)),
+                core_us: std::array::from_fn(|_| AtomicU32::new(0)),
+                block: AtomicU32::new(0),
+                period_us: AtomicU32::new(0),
+                gen: AtomicU32::new(0),
+            });
             at!((*p).size).write(std::mem::size_of::<Shared>() as u64);
             at!((*p).magic).write(MAGIC);
             Ok(&*p)
@@ -84,6 +129,11 @@ impl Shared {
             }
             Ok(&*p)
         }
+    }
+
+    /// The brain is alive and moving (`brain_beat`).
+    pub(super) fn beat(&self) {
+        self.brain_beat.fetch_add(1, Ordering::Relaxed);
     }
 }
 

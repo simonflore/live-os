@@ -201,7 +201,7 @@ impl Brain {
     /// morphs that move nothing and puts every morph where its source is.
     pub(super) fn morph_learn(&mut self, src: Option<sounds::MorphSource>, h: &mut dyn Hosts) {
         if let Some(sounds::MorphSource::Knob(k)) = src {
-            if self.cur_step().is_some_and(|(st, _)| st.perform_knob(k as usize - 1).is_some()) {
+            if self.cur_step().is_some_and(|(st, _)| (k as usize).checked_sub(1).and_then(|k| st.perform_knob(k)).is_some()) {
                 self.message = format!("Q{k} on Perform holds a parameter: take it off to morph with it");
                 self.changed = true;
                 return;

@@ -22,3 +22,7 @@ setup = { path = "../setup" }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[dev-dependencies]
+# The supervisor's limits that lived must keep to (its stop grace, its exit codes).
+supervisor = { path = "../supervisor" }

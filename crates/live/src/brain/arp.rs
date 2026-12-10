@@ -266,11 +266,12 @@ impl Brain {
         let bpm = self.tapped_bpm().or(song.tempo).filter(|t| (20.0..=300.0).contains(t)).unwrap_or(120.0);
         let (grid, swing) = self.loaded.get(&g).map_or((false, 50.0), |l| (l.sounds.timing == sounds::Timing::Grid, l.sounds.swing));
         let start = self.transport_told.as_ref().is_none_or(|(t, ..)| *t != g);
-        if !start && self.transport_told == Some((g.clone(), bpm, grid, swing)) {
+        let m = (meter.beats, meter.unit);
+        if !start && self.transport_told == Some((g.clone(), bpm, grid, swing, m)) {
             return;
         }
         o.render(ToRender::Transport { bpm, beats: meter.beats, unit: meter.unit, swing, grid, start });
-        self.transport_told = Some((g, bpm, grid, swing));
+        self.transport_told = Some((g, bpm, grid, swing, m));
     }
 
     /// PLAY START in a song: bar 1 is now.

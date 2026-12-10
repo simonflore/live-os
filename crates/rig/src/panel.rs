@@ -60,7 +60,14 @@ pub struct Panel {
     /// (`["Filter", "FILTER"]`), for the wires of a signal-flow panel.
     #[serde(default)]
     pub routes: Vec<(String, String)>,
+    /// What Q1-Q3 turn on Simple's Play page (docs/simple-mode.md) when the sound has no quick
+    /// page of its own: the three a player reaches for while playing. Q4 there is the level.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hero: Vec<String>,
 }
+
+/// The tab name `knob_pages` answers with the hero knobs (no panel tab can be called this).
+pub const PLAY_TAB: &str = "\u{1}play";
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Tab {
@@ -282,6 +289,10 @@ impl Panel {
     /// What the four Q-Links turn on tab `tab` ("" or the first tab's name for the first), page
     /// by page; never empty.
     pub fn knob_pages(&self, tab: &str) -> Vec<[String; 4]> {
+        if tab == PLAY_TAB && !self.hero.is_empty() {
+            let h = |i: usize| self.hero.get(i).cloned().unwrap_or_default();
+            return vec![[h(0), h(1), h(2), String::new()]];
+        }
         let t = if tab.is_empty() || tab == self.first.name { Some(&self.first) } else { self.tabs.iter().find(|t| t.name == tab) };
         match t {
             Some(t) if !t.knobs.is_empty() => t.knobs.clone(),
@@ -337,6 +348,14 @@ mod tests {
         for k in ["piano", "organ", "synth"] {
             let p = Panel::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("panels/{k}.json"))).unwrap();
             assert!(!p.prefixes.is_empty(), "{k}");
+            // The Play page's hero knobs are fields the panel knows.
+            assert_eq!(p.hero.len(), 3, "{k}: three hero knobs");
+            let mut known = p.named_fields();
+            known.extend(std::iter::once(&p.first).chain(&p.tabs).flat_map(|t| t.knobs.iter().flatten().cloned()));
+            for f in &p.hero {
+                assert!(known.contains(f), "{k}: hero {f} is no field of the panel");
+            }
+            assert_eq!(p.knob_pages(PLAY_TAB)[0][..3], p.hero[..], "{k}");
         }
     }
 }

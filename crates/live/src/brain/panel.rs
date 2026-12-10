@@ -92,9 +92,14 @@ impl Brain {
         let Some(mut p) = self.s4.take() else { return false };
         if p.slot != s {
             // The selection moved: the panel follows when the new sound is a device too.
+            let hero = p.tab == rig::panel::PLAY_TAB;
             match self.open_s4(s, h) {
+                Some(n) if hero && n.view.panel.hero.is_empty() => return false,
                 Some(n) => p = n,
                 None => return false,
+            }
+            if hero {
+                p.tab = rig::panel::PLAY_TAB.into();
             }
             self.page = 0;
         }
@@ -231,15 +236,8 @@ impl Brain {
         let Some(s) = self.edit_slot(h, o) else {
             return;
         };
-        let step = self.tick_step(KNOB_STEP);
         let old = if self.morph_watch(index) { param_value(h, s, index) } else { None };
-        if let Some(Resp::Param { param }) = h.call(
-            s,
-            Req::Nudge {
-                index,
-                delta: ticks as f32 * step,
-            },
-        ) {
+        if let Some(param) = self.nudge(knob, s, index, ticks, KNOB_STEP, h) {
             if let Some(old) = old {
                 self.morph_edit(index, old, param.value);
             }

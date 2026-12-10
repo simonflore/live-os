@@ -33,7 +33,7 @@ use vst2::{MidiEvent, MAX_EVENTS};
 
 use conceal::Concealer;
 
-pub use manager::{HostLoad, HostManager, Timeouts};
+pub use manager::{Adopt, HostLoad, HostManager, Timeouts};
 
 /// What one `render` call cost.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -59,6 +59,8 @@ struct Slot {
     /// Renders where the host was `Running` but its result was missing or late.
     missed: u64,
     nonfinite: u64,
+    /// The peak of its sound before its level (`slot_pre_peak`).
+    pre_peak: f32,
     /// This slot's level in the mix, and where it is ramping to (a layer's level and mute).
     gain: f32,
     gain_target: f32,
@@ -131,6 +133,7 @@ impl Engine {
             last_ready: false,
             missed: 0,
             nonfinite: 0,
+            pre_peak: 0.0,
             gain: 1.0,
             gain_target: 1.0,
             send: [0.0; BUSES],
@@ -178,6 +181,13 @@ impl Engine {
     /// concealment (0 for no such slot). No allocation.
     pub fn slot_peak(&self, i: usize) -> f32 {
         self.slots.get(i).map_or(0.0, |s| s.peak)
+    }
+
+    /// The peak of the `i`th slot's sound in the last `render` before its level (after its
+    /// expression trim): what the plugin plays, also when its level is 0 because the sound goes
+    /// only into its own chain or the racks. No allocation.
+    pub fn slot_pre_peak(&self, i: usize) -> f32 {
+        self.slots.get(i).map_or(0.0, |s| s.pre_peak)
     }
 
     /// The `i`th slot's contribution in the last `render`, after its level and before the master
@@ -309,6 +319,7 @@ impl Engine {
                 s.mix_r.fill(0.0);
                 s.concealer.apply(got, &mut s.mix_l, &mut s.mix_r);
                 let mut peak = 0.0f32;
+                let mut pre_peak = 0.0f32;
                 let step = 1.0 / volume::RAMP_FRAMES as f32;
                 for i in 0..out_l.len() {
                     let d = s.gain_target - s.gain;
@@ -320,6 +331,7 @@ impl Engine {
                     s.mix_l[i] *= s.trim;
                     s.mix_r[i] *= s.trim;
                     let (dry_l, dry_r) = (s.mix_l[i], s.mix_r[i]);
+                    pre_peak = pre_peak.max(dry_l.abs()).max(dry_r.abs());
                     s.mix_l[i] *= s.gain;
                     s.mix_r[i] *= s.gain;
                     out_l[i] += s.mix_l[i];
@@ -338,6 +350,7 @@ impl Engine {
                     peak = peak.max(s.mix_l[i].abs()).max(s.mix_r[i].abs());
                 }
                 s.peak = peak;
+                s.pre_peak = pre_peak;
             }
         }
         // Posted every period so a restarted host picks up from `k`. While the host is not

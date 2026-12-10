@@ -43,6 +43,17 @@ impl Action {
         })
     }
 
+    pub fn name(self) -> &'static str {
+        match self {
+            Action::NextStep => "next_step",
+            Action::PrevStep => "prev_step",
+            Action::NextSong => "next_song",
+            Action::PrevSong => "prev_song",
+            Action::Rotary => "rotary",
+            Action::Scene => "scene",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Action::NextStep => "Next step",

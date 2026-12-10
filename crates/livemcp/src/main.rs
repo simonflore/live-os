@@ -35,6 +35,8 @@ enum Conn {
 struct Line {
     at: Where,
     conn: Option<Conn>,
+    /// When the line last carried a question.
+    used: std::time::Instant,
 }
 
 impl Line {
@@ -76,6 +78,16 @@ impl Line {
 
 impl Link for Line {
     fn ask(&mut self, q: &Value) -> Result<Value, String> {
+        // The engine closes a line idle for 12 hours; a write on it would break unsent and
+        // could not safely be tried again, so a line nearly that old is opened afresh first.
+        if livemcp::stale(self.used.elapsed()) {
+            if let Some(Conn::Ssh { mut child, .. }) = self.conn.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            self.conn = None;
+        }
+        self.used = std::time::Instant::now();
         for attempt in 0..2 {
             if self.conn.is_none() {
                 self.conn = Some(self.open()?);
@@ -88,7 +100,7 @@ impl Link for Line {
                         let _ = child.wait();
                     }
                     // A write that broke on a stale line is tried once more on a new one.
-                    if attempt == 1 || q.get("ask").and_then(Value::as_str).is_some_and(|a| !matches!(a, "status" | "set" | "step" | "params" | "presets" | "plugins" | "fx_types")) {
+                    if attempt == 1 || !livemcp::retry_safe(q) {
                         return Err(e);
                     }
                 }
@@ -126,7 +138,7 @@ fn main() {
             }
         }
     }
-    let mut server = Server::new(Line { at, conn: None }, read_only);
+    let mut server = Server::new(Line { at, conn: None, used: std::time::Instant::now() }, read_only);
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
     for line in stdin.lock().lines() {

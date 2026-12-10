@@ -54,7 +54,10 @@ impl Brain {
     }
 
     fn wanted_role(&self, pads: &[PadAssign]) -> PadRole {
-        if editing_screen(&self.screen) && self.desk.editing().is_some() {
+        if self.seq.held {
+            // The parts pads, while TRACK MUTE is held: every pad comes to the brain.
+            PadRole::Steps
+        } else if editing_screen(&self.screen) && self.desk.editing().is_some() {
             PadRole::Chop
         } else if !pads.is_empty() && self.screen != "sound" {
             PadRole::Samples

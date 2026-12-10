@@ -29,16 +29,18 @@ pub(super) fn brain_main(args: Args, base: PathBuf) -> Result<u8, String> {
     // Out of memory the kernel takes a plugin host first (900), then the brain, and the engine
     // (-900, inherited here) last: a brain that goes comes back while the sound plays on.
     let _ = std::fs::write("/proc/self/oom_score_adj", "-500");
-    // Its panics are caught on a thread of this name (`common::panic::abort_unless_caught`).
+    // Its loop's panics are caught on a thread of this name, inside `common::panic::catch`
+    // (`common::panic::abort_unless_caught`); one outside that catch aborts the brain.
     let t = std::thread::Builder::new().name("brain".into()).spawn(move || brain_run(args, base, parent)).map_err(|e| format!("brain thread: {e}"))?;
     t.join().map_err(|_| "the brain ended in a panic".to_string())?
 }
 
 fn brain_run(args: Args, base: PathBuf, parent: libc::pid_t) -> Result<u8, String> {
     let sh = Shared::open(&base.join(LINK_FILE))?;
+    sh.beat();
     let sock = base.join(LINK_SOCK);
     let client = live::link::Client::new(UnixStream::connect(&sock).map_err(|e| format!("{}: {e}", sock.display()))?).map_err(|e| e.to_string())?;
-    let link = Rc::new(RefCell::new(Asker(client)));
+    let link = Rc::new(RefCell::new(Asker(client, sh)));
     // A second or later brain starts beside an engine that is playing.
     let again = sh.brains.fetch_add(1, Ordering::Relaxed) > 0;
 
@@ -139,10 +141,14 @@ fn brain_run(args: Args, base: PathBuf, parent: libc::pid_t) -> Result<u8, Strin
     let (mut line, mut outp, mut limit, mut load) = (0f32, 0f32, 0f32, 0f32);
     let (mut mix, mut fx) = (0f32, [0f32; 2]);
     let mut analyzer = engine::spectrum::Analyzer::new(SAMPLE_RATE as f32);
+    // Its start is done: a death from here on is no longer a death in the start.
+    sh.brain_ready.store(true, Ordering::Relaxed);
     while !stop.load(Ordering::Relaxed) {
+        // The keeper ends a brain whose beat stands still (`engine_link::BRAIN_HANG`).
+        sh.beat();
         // A panic in the brain (a bug, bad data) is caught here: the render loop and the hosts
         // keep playing what they play, and the screen says what happened.
-        let pass = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let pass = common::panic::catch(|| {
             let mut force = false;
             while let Some(e) = from_render.pop() {
                 match e {
@@ -183,6 +189,7 @@ fn brain_run(args: Args, base: PathBuf, parent: libc::pid_t) -> Result<u8, Strin
             }
             brain.set_usb_peak(Meters::take(&meters.usb));
             brain.tick(&mut hosts, now);
+            brain.quiet_idle(&mut out, now);
             brain.poll_hosts(&mut hosts);
             volume.keep(now);
             if brain.position() != kept {
@@ -211,6 +218,7 @@ fn brain_run(args: Args, base: PathBuf, parent: libc::pid_t) -> Result<u8, Strin
             brain.set_health(meters.xruns.load(Ordering::Relaxed), (load * 100.0).round() as u32, now);
             let missed: [u64; SLOTS] = std::array::from_fn(|i| meters.missed[i].load(Ordering::Relaxed));
             brain.set_late(&missed, now);
+            brain.stats_tick(&hosts, now);
             let rx: [u32; MAX_PORTS] = std::array::from_fn(|i| meters.port_rx[i].swap(0, Ordering::Relaxed));
             let tx: [bool; MAX_PORTS] = std::array::from_fn(|i| meters.port_tx[i].swap(false, Ordering::Relaxed));
             brain.set_port_activity(&rx, &tx);
@@ -249,7 +257,7 @@ fn brain_run(args: Args, base: PathBuf, parent: libc::pid_t) -> Result<u8, Strin
                     }
                 }
             }
-        }));
+        });
         if let Err(p) = pass {
             let what = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
             eprintln!("lived: brain panic caught: {what}");
@@ -262,7 +270,11 @@ fn brain_run(args: Args, base: PathBuf, parent: libc::pid_t) -> Result<u8, Strin
         }
         std::thread::sleep(Duration::from_millis(8));
     }
+    // The engine waits while this moves (`engine_link::SaveWait`): each host call and link ask
+    // beats.
+    sh.beat();
     brain.save_all(&mut hosts);
+    sh.beat();
     volume.save();
     if let Err(e) = setlist::write_atomic(&position.storage, brain.position().to_string().as_bytes()) {
         eprintln!("lived: position not kept: {e}");

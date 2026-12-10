@@ -1,0 +1,304 @@
+// In-app help (docs/help.md): what the "?" key in the top bar opens over any screen.
+//
+// Ours (2026-12-10): the screen stays where it is and the help comes to it. The parts the help
+// talks about get a number; the one being read is lit (the rest of the screen sinks under the
+// scrim) and outlined in cyan, as a selection. The panel at the side says what it is, which MPC
+// key does the same (key caps, as everywhere) and one thing to try. While help is open the MPC's
+// buttons explain themselves instead of acting, and the wheel steps through the topics. The words
+// come from crates/ui/help/*.md (src/help.rs); this file only places them.
+
+import { Pointer, Palette, Label, Pressable, Key, SectionLabel, Type, Shape } from "theme.slint";
+import { Icon } from "icons.slint";
+import { Button, KeyCap } from "widgets.slint";
+
+export struct HelpTopic {
+    n: int,
+    title: string,
+    body: string,
+    hands: [string],
+    try-this: string,
+    has-area: bool,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+}
+
+// A topic's number as a printed tag on the screen: lit cyan for the one being read.
+component Tag inherits Rectangle {
+    in property <int> n;
+    in property <bool> on;
+    width: 28px;
+    height: 28px;
+    border-radius: Shape.key;
+    background: root.on ? Palette.edit-role : Palette.key;
+    border-width: Shape.edge;
+    border-color: root.on ? Palette.edit-role : Palette.key-edge;
+    Text {
+        text: root.n;
+        font-family: Type.face;
+        font-size: 16px;
+        font-weight: 700;
+        color: root.on ? Palette.on-lit : Palette.ink;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// The key caps of the MPC keys that do the same, in a row that wraps after three.
+component Hands inherits Rectangle {
+    in property <[string]> keys;
+    height: self.keys.length == 0 ? 0px : (ceil(self.keys.length / 3) * 32px);
+    for k[i] in root.keys: KeyCap {
+        x: mod(i, 3) * (parent.width / 3);
+        y: floor(i / 3) * 32px;
+        height: 26px;
+        key: k;
+        tone: Palette.ink2;
+    }
+}
+
+export component HelpOverlay inherits Rectangle {
+    in property <string> title;
+    in property <string> lead;
+    in property <[HelpTopic]> topics;
+    in-out property <int> at: -1;
+    in property <bool> hand-on;
+    in property <HelpTopic> hand;
+    callback done();
+    callback hand-off();
+
+    property <HelpTopic> cur: root.at >= 0 && root.at < root.topics.length ? root.topics[root.at] : { n: 0 };
+    property <bool> lit: !root.hand-on && root.at >= 0 && root.cur.has-area;
+    // The overlay covers the window; the top bar above `top` stays live (PANIC, the ? key), so
+    // the scrim and every touch start under it.
+    property <length> top: 72px;
+    property <length> ax: root.cur.x * 1px;
+    property <length> ay: root.cur.y * 1px;
+    property <length> aw: root.cur.w * 1px;
+    property <length> ah: root.cur.h * 1px;
+    // The lit part's rows, kept to the scrim's own height.
+    property <length> sy0: clamp(root.ay, root.top, root.height);
+    property <length> sy1: clamp(root.ay + root.ah, root.top, root.height);
+    // The panel sits on the side away from what it talks about.
+    property <bool> panel-left: root.lit && root.ax + root.aw / 2 > 640px;
+    property <length> pw: 440px;
+    property <length> px: root.panel-left ? 0px : root.width - root.pw;
+
+    TouchArea { y: root.top; height: parent.height - root.top; mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none; }
+
+    // The scrim, with a hole where the lit part is.
+    if !root.lit: Rectangle { y: root.top; height: parent.height - root.top; background: Palette.scrim; }
+    if root.lit: Rectangle { x: 0; y: root.top; width: parent.width; height: root.sy0 - root.top; background: Palette.scrim; }
+    if root.lit: Rectangle { x: 0; y: root.sy1; width: parent.width; height: parent.height - root.sy1; background: Palette.scrim; }
+    if root.lit: Rectangle { x: 0; y: root.sy0; width: max(0px, root.ax); height: root.sy1 - root.sy0; background: Palette.scrim; }
+    if root.lit: Rectangle { x: root.ax + root.aw; y: root.sy0; width: max(0px, parent.width - root.ax - root.aw); height: root.sy1 - root.sy0; background: Palette.scrim; }
+    if root.lit: Rectangle {
+        x: root.ax - 3px;
+        y: root.ay - 3px;
+        width: root.aw + 6px;
+        height: root.ah + 6px;
+        border-radius: Shape.key;
+        border-width: 2px;
+        border-color: Palette.edit-role;
+    }
+
+    // Every part with a number: tap it to read about it. Parts in the top bar get their number
+    // but no touch, so PANIC is never in the way.
+    for t[i] in root.hand-on ? [] : root.topics: Rectangle {
+        x: t.x * 1px;
+        y: t.y * 1px;
+        width: t.w * 1px;
+        height: t.h * 1px;
+        visible: t.has-area;
+        TouchArea {
+            enabled: t.has-area && t.y >= 72;
+            mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none;
+            clicked => { root.at = i; }
+        }
+        Tag {
+            x: 4px;
+            y: t.y >= 72 ? 4px : parent.height - 4px;
+            n: t.n;
+            on: i == root.at;
+        }
+    }
+
+    // ---- the panel
+    Rectangle {
+        x: root.px;
+        y: root.top;
+        width: root.pw;
+        height: parent.height - root.top;
+        background: Palette.surface;
+        TouchArea { mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none; }
+        Rectangle {
+            x: root.panel-left ? parent.width - 1px : 0px;
+            width: 1px;
+            background: Palette.rule;
+        }
+        SectionLabel {
+            x: 24px;
+            y: 30px;
+            width: parent.width - 180px;
+            text: "HELP  ·  " + root.title.to-uppercase();
+        }
+        Button {
+            x: parent.width - 144px;
+            y: 12px;
+            width: 120px;
+            height: Shape.floor;
+            label: "Done";
+            clicked => { root.done(); }
+        }
+
+        // The overview: what the screen is for, and its parts to pick.
+        if !root.hand-on && root.at < 0: Rectangle {
+            x: 24px;
+            y: 84px;
+            width: parent.width - 48px;
+            height: parent.height - 84px - 120px;
+            VerticalLayout {
+                spacing: 12px;
+                alignment: stretch;
+                Text {
+                    text: root.title;
+                    font-size: Type.big;
+                    font-weight: 700;
+                    color: Palette.ink;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: root.lead;
+                    font-size: Type.body;
+                    color: Palette.ink2;
+                    wrap: word-wrap;
+                }
+                Rectangle { height: 4px; }
+                Label { text: "WHAT IS HERE"; }
+                list := Flickable {
+                    content-height: root.topics.length * 50px;
+                    min-height: 120px;
+                    vertical-stretch: 1;
+                    for t[i] in root.topics: Pressable {
+                        y: i * 50px;
+                        width: parent.width;
+                        height: 48px;
+                        clicked => { root.at = i; }
+                        Rectangle { y: parent.height - 1px; height: 1px; background: Palette.rule; }
+                        Tag { x: 0; y: 10px; n: t.n; on: false; }
+                        Text {
+                            x: 40px;
+                            width: parent.width - 64px;
+                            height: parent.height;
+                            vertical-alignment: center;
+                            text: t.title;
+                            font-size: Type.body;
+                            font-weight: 600;
+                            color: Palette.ink;
+                            overflow: elide;
+                        }
+                        Icon { x: parent.width - 24px; y: 12px; name: "next"; tint: Palette.label; }
+                    }
+                }
+            }
+        }
+
+        // One part of the screen, or the MPC key just pressed.
+        if root.hand-on || root.at >= 0: Rectangle {
+            x: 24px;
+            y: 84px;
+            width: parent.width - 48px;
+            height: parent.height - 84px - 120px;
+            property <HelpTopic> t: root.hand-on ? root.hand : root.cur;
+            VerticalLayout {
+                spacing: 12px;
+                alignment: start;
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: start;
+                    if !root.hand-on: Tag { n: t.n; on: true; }
+                    Label {
+                        vertical-alignment: center;
+                        text: root.hand-on ? "MPC CONTROL  ·  ON THIS SCREEN" : (t.has-area ? "LIT ON THE SCREEN" : "ON EVERY SCREEN");
+                    }
+                }
+                Text {
+                    text: t.title;
+                    font-size: Type.big;
+                    font-weight: 700;
+                    color: Palette.ink;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: t.body;
+                    font-size: Type.body;
+                    color: Palette.ink2;
+                    wrap: word-wrap;
+                }
+                if t.hands.length > 0: Rectangle { height: 2px; }
+                if t.hands.length > 0: Label { text: root.hand-on ? "THE KEY" : "ON THE MPC"; }
+                if t.hands.length > 0: Hands { keys: t.hands; }
+                if t.try-this != "": Rectangle { height: 2px; }
+                if t.try-this != "": Label { text: "TRY"; color: Palette.edit-role; }
+                if t.try-this != "": Text {
+                    text: t.try-this;
+                    font-size: Type.body;
+                    color: Palette.ink;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        // The hint and the keys to step through the topics.
+        Rectangle { x: 0; y: parent.height - 120px; width: parent.width; height: 1px; background: Palette.rule; }
+        Text {
+            x: 24px;
+            y: parent.height - 110px;
+            width: parent.width - 48px;
+            height: 30px;
+            vertical-alignment: center;
+            text: "Press an MPC button: it says what it does here.";
+            font-size: Type.small;
+            color: Palette.label;
+            wrap: word-wrap;
+        }
+        Key {
+            x: 24px;
+            y: parent.height - 72px;
+            width: 80px;
+            height: Shape.floor;
+            enabled: root.hand-on || root.at >= 0;
+            clicked => { if (root.hand-on) { root.hand-off(); } else { root.at = root.at - 1; } }
+            Icon { x: (parent.width - 24px) / 2; y: (parent.height - 24px) / 2; name: "prev"; tint: parent.enabled ? Palette.ink : Palette.over; }
+        }
+        Key {
+            x: 112px;
+            y: parent.height - 72px;
+            width: parent.width - 224px;
+            height: Shape.floor;
+            on: !root.hand-on && root.at < 0;
+            tone: Palette.nav;
+            clicked => { root.hand-off(); root.at = -1; }
+            Text {
+                width: parent.width;
+                height: parent.height;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                text: root.hand-on || root.at < 0 ? "ALL  ·  " + root.topics.length : (root.at + 1) + " OF " + root.topics.length;
+                font-size: Type.body;
+                font-weight: 600;
+                color: Palette.ink;
+            }
+        }
+        Key {
+            x: parent.width - 104px;
+            y: parent.height - 72px;
+            width: 80px;
+            height: Shape.floor;
+            enabled: root.hand-on || root.at < root.topics.length - 1;
+            clicked => { if (root.hand-on) { root.hand-off(); } else { root.at = root.at + 1; } }
+            Icon { x: (parent.width - 24px) / 2; y: (parent.height - 24px) / 2; name: "next"; tint: parent.enabled ? Palette.ink : Palette.over; }
+        }
+    }
+}

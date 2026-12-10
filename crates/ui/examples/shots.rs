@@ -47,6 +47,113 @@ fn main() {
         write_png(&snap, &p);
         println!("{}", p.display());
     }
+    // Help (src/help.rs): the overview, a topic lit, an MPC button explained. SHOTS_HELP=1: only these.
+    {
+        let mut st = Stage::new(set.clone(), source.clone(), Position { song: 0, step: 1 });
+        st.sound = Some(ui::sound::demo_view());
+        let help = |page: Page, at: i32, control: &'static str, extra: fn(&ui::App)| {
+            let snap = ui::render_extra(&st, page, move |app| {
+                extra(app);
+                app.set_help_open(true);
+                ui::help::show(app, &app.get_help_context());
+                app.set_help_at(at);
+                if !control.is_empty() {
+                    ui::help::show_control(app, control);
+                }
+            })
+            .expect("render");
+            snap
+        };
+        let none: fn(&ui::App) = |_| {};
+        for (name, page, at, control, extra) in [
+            ("help-perform", Page::Perform, -1, "", none),
+            ("help-perform-steps", Page::Perform, 2, "", none),
+            ("help-perform-button", Page::Perform, -1, "TcOnOff", none),
+            ("help-sound", Page::Sound, -1, "", none),
+            ("help-sound-knobs", Page::Sound, 5, "", none),
+            ("help-sound-pad", Page::Sound, -1, "pad:10", none),
+            ("help-sound-arp", Page::Sound, 2, "", (|app: &ui::App| app.set_sound_tab(3)) as fn(&ui::App)),
+            ("help-settings", Page::Perform, 2, "", (|app: &ui::App| app.set_pedals_open(true)) as fn(&ui::App)),
+            ("help-mixer", Page::Perform, 0, "", (|app: &ui::App| app.set_mixer_open(true)) as fn(&ui::App)),
+            ("help-panic", Page::Perform, 8, "", none),
+            ("help-play", Page::Perform, 1, "", (|app: &ui::App| app.set_simple(true)) as fn(&ui::App)),
+            ("help-parts-button", Page::Perform, -1, "TrackMute", (|app: &ui::App| { app.set_perform_parts(true); app.set_parts_on(true); }) as fn(&ui::App)),
+        ] {
+            let snap = help(page, at, control, extra);
+            let p = out.join(format!("{name}.png"));
+            write_png(&snap, &p);
+            println!("{}", p.display());
+        }
+        if std::env::var("SHOTS_HELP").is_ok() {
+            return;
+        }
+    }
+    // Simple mode's Play page (docs/simple-mode.md): at a glance on a one-step song, a sound open
+    // on its Q-Links with an arp and a morph also on the step, and the song's chords.
+    let mut v = ui::sound::demo_view();
+    v.simple = true;
+    v.touched = 0;
+    for l in &mut v.layers {
+        l.insert = None;
+    }
+    let mut st = Stage::new(set.clone(), source.clone(), Position { song: 4, step: 0 });
+    st.sound = Some(v.clone());
+    let snap = render(&st, Page::Perform).expect("render");
+    write_png(&snap, &out.join("play-glance.png"));
+    let mut v2 = v.clone();
+    v2.touched = 1;
+    v2.layers[1].arp = Some(Default::default());
+    v2.layers[1].morphs = "wheel".into();
+    v2.save_mode = rig::sounds::SaveMode::Manual;
+    v2.dirty = true;
+    v2.browse = Some("Strings 3".into());
+    v2.shared_from = Some("Intro".into());
+    let mut st = Stage::new(set.clone(), source.clone(), Position { song: 0, step: 1 });
+    st.sound = Some(v2);
+    let snap = render(&st, Page::Perform).expect("render");
+    write_png(&snap, &out.join("play-open.png"));
+    let mut v3 = v.clone();
+    v3.notes = true;
+    v3.save_mode = rig::sounds::SaveMode::Locked;
+    let mut st = Stage::new(set.clone(), source.clone(), Position { song: 0, step: 1 });
+    st.sound = Some(v3);
+    let snap = render(&st, Page::Perform).expect("render");
+    write_png(&snap, &out.join("play-notes.png"));
+    // Phase 2: the FX row open, and the name sheet.
+    let mut v4 = v.clone();
+    v4.play_fx = true;
+    v4.reverb_on = true;
+    for l in &mut v4.layers {
+        l.sends = vec![0.3, 0.0];
+    }
+    let kv = |name: &str, display: &str, value: f32| rig::proto::KnobView { name: name.into(), display: display.into(), value, ..Default::default() };
+    v4.knobs = vec![kv("Reverb", "30%", 0.3), kv("Delay", "Off", 0.0), kv("Decay", "50%", 0.5), kv("Time", "1/4", 0.0)];
+    let mut st = Stage::new(set.clone(), source.clone(), Position { song: 4, step: 0 });
+    st.sound = Some(v4);
+    let snap = render(&st, Page::Perform).expect("render");
+    write_png(&snap, &out.join("play-fx.png"));
+    let mut st = Stage::new(set.clone(), source.clone(), Position { song: 4, step: 0 });
+    st.sound = Some(v.clone());
+    let snap = ui::render_extra(&st, Page::Perform, |app| {
+        app.set_rename_layer(1);
+        app.set_rename_name("Ballad keys".into());
+        app.set_rename_open(true);
+    })
+    .expect("render");
+    write_png(&snap, &out.join("rename.png"));
+    // The MPC's keys on aux (16 LEVELS): the KEYS key in the top bar, on Play and on Perform.
+    let mut v5 = v.clone();
+    v5.has_aux = true;
+    v5.keybed_aux = true;
+    let mut st = Stage::new(set.clone(), source.clone(), Position { song: 4, step: 0 });
+    st.sound = Some(v5.clone());
+    write_png(&render(&st, Page::Perform).expect("render"), &out.join("play-keys-aux.png"));
+    v5.simple = false;
+    v5.keybed_aux = false;
+    let mut st = Stage::new(set.clone(), source.clone(), Position { song: 0, step: 1 });
+    st.sound = Some(v5);
+    write_png(&render(&st, Page::Perform).expect("render"), &out.join("perform-keys-main.png"));
+    println!("{}", out.join("play-*.png").display());
     // The sequencer (SHOTS_SEQ=1: only these): Perform's PARTS tab playing and empty, and
     // Settings with the SEQUENCER toggle on.
     {
@@ -68,6 +175,10 @@ fn main() {
                 lane("Drums", "Kit", "", "no layer", 0),
             ],
             files: Vec::new(),
+            variations: vec![0, 0b1000, -1, -1],
+            variation: 1,
+            vamp: true,
+            ..Default::default()
         });
         let mut st = Stage::new(set.clone(), source.clone(), Position { song: 0, step: 1 });
         st.sound = Some(v.clone());
@@ -88,6 +199,22 @@ fn main() {
         if std::env::var("SHOTS_SEQ").is_ok() {
             return;
         }
+    }
+    // Trying presets one by one (Cmd::TryPresets): the bar over Perform. SHOTS_TRY=1: only this.
+    let st = Stage::new(set.clone(), source.clone(), Position { song: 0, step: 1 });
+    let snap = ui::render_extra(&st, Page::Perform, |app| {
+        app.set_trying_name("Gospel B3 Full".into());
+        app.set_trying_sounds("Organ device  ·  Piano device".into());
+        app.set_trying_from("Keyboard · Backup 2026-12-08 · Bank C".into());
+        app.set_trying_count("124 / 511".into());
+        app.set_trying_letter("G".into());
+    })
+    .expect("render");
+    let p = out.join("trying-presets.png");
+    write_png(&snap, &p);
+    println!("{}", p.display());
+    if std::env::var("SHOTS_TRY").is_ok() {
+        return;
     }
     // SHOTS_QUICK=1: only the main pages, for a fast look while working on the look.
     if std::env::var("SHOTS_QUICK").is_ok() {
@@ -518,6 +645,64 @@ fn main() {
         write_png(&snap, &p);
         println!("{}", p.display());
     }
+    // The engine stats sheet, as on the unit on 10 Dec (16 hosts on three cores, a heavy song).
+    {
+        use rig::proto::{CoreStat, EngineStatsView, HostStat};
+        let host = |slot: u32, name: &str, cpu: u32, playing: bool, now: u32, worst: u32, late: (u64, u64), mb: u64| HostStat {
+            slot,
+            name: name.into(),
+            cpu: Some(cpu),
+            playing,
+            late: late.0,
+            late_minute: late.1,
+            peak_pct: now,
+            p99_pct: now / 3,
+            worst_minute_pct: worst,
+            rss_mb: Some(mb),
+            faults_minute: 0,
+        };
+        let mut v = ui::sound::demo_view();
+        v.late = 1134;
+        v.late_recent = true;
+        v.engine_stats = Some(EngineStatsView {
+            block: 64,
+            period_us: 1451,
+            load_pct: 9,
+            dropouts: 0,
+            mem_available_mb: Some(880),
+            mem_free_mb: Some(33),
+            cores: vec![
+                CoreStat { cpu: 4, hosts: 5, playing: 2, busiest_pct: 96, worst_minute_pct: 164, use_pct: 31 },
+                CoreStat { cpu: 5, hosts: 6, playing: 2, busiest_pct: 71, worst_minute_pct: 122, use_pct: 27 },
+                CoreStat { cpu: 6, hosts: 5, playing: 2, busiest_pct: 58, worst_minute_pct: 88, use_pct: 22 },
+            ],
+            hosts: vec![
+                host(0, "Piano device", 4, true, 61, 128, (612, 40), 485),
+                host(3, "Piano device", 6, true, 55, 97, (301, 0), 514),
+                host(1, "Synth device", 5, true, 38, 84, (151, 6), 353),
+                host(2, "Synth device", 6, true, 24, 41, (0, 0), 292),
+                host(4, "FX rack 1", 4, true, 12, 19, (70, 0), 61),
+                host(5, "FX rack 2", 5, true, 11, 17, (0, 0), 59),
+                host(6, "Organ device", 4, false, 4, 6, (0, 0), 265),
+                host(7, "Voxcoder Keys", 5, false, 2, 3, (0, 0), 15),
+                host(8, "Organ device", 6, false, 3, 5, (0, 0), 265),
+                host(9, "Synth device", 4, false, 3, 4, (0, 0), 265),
+            ],
+        });
+        let mut st3 = Stage::new(set.clone(), source.clone(), Position { song: 0, step: 1 });
+        st3.sound = Some(v);
+        let snap = ui::render_extra(&st3, Page::Perform, |app| app.set_engine_open(true)).expect("render");
+        let p = out.join("engine-stats.png");
+        write_png(&snap, &p);
+        println!("{}", p.display());
+        // Opened by a tap: on the Mixer's Engine card, and on the header's engine warning.
+        for (name, x, y, mixer) in [("engine-stats-from-mixer", 1090.0, 690.0, true), ("engine-stats-from-header", 625.0, 37.0, false)] {
+            let snap = ui::render_tapped_extra(&st3, Page::Perform, x, y, move |app| app.set_mixer_open(mixer)).expect("render");
+            let p = out.join(format!("{name}.png"));
+            write_png(&snap, &p);
+            println!("{}", p.display());
+        }
+    }
     // A later step set to play the same sounds as the chorus, with the chooser open.
     let mut v = ui::sound::demo_view();
     v.shared_from = Some("Chorus".into());
@@ -591,6 +776,7 @@ fn main() {
             rx,
             tx,
             last: last.into(),
+            ..Default::default()
         };
         v.midi_devices = vec![
             dev("MIDI", true, true, true, false, true, "CC 7 = 100 · ch 1", &["aux", "sound", "clock"]),
@@ -602,6 +788,32 @@ fn main() {
         st5.sound = Some(v.clone());
         let snap = ui::render_extra(&st5, Page::Sound, |app| app.set_midi_open(true)).expect("render");
         let p = out.join("rig.png");
+        write_png(&snap, &p);
+        println!("{}", p.display());
+        // A big keyboard's sheet: an octave down, hard touch, a reversed switch pedal, two
+        // controls learned and a third learning.
+        v.midi_devices[1].shape = rig::midi::Shape { transpose: -12, touch: rig::midi::Touch::Hard, sustain_invert: true, half_damper: false, transport: true };
+        v.midi_devices[1].learning = "perform2".into();
+        st5.sound = Some(v.clone());
+        let snap = ui::render_extra(&st5, Page::Sound, |app| {
+            app.set_midi_open(true);
+            app.set_rig_dev(1);
+            let m = |row: i32, control: &str, target: &str| ui::MapItem { device: "Keystation 88 MK3".into(), row, control: control.into(), target: target.into() };
+            app.set_dev_maps(slint::ModelRc::new(slint::VecModel::from(vec![m(0, "CC 21 · ch 1", "Perform Q1"), m(1, "Note 36 · ch 10", "Next step"), m(2, "CC 7 · ch 1", "Sound 1 level")])));
+        })
+        .expect("render");
+        let p = out.join("rig-device.png");
+        write_png(&snap, &p);
+        println!("{}", p.display());
+        // DIN: an output with the clock, clock only.
+        v.midi_devices[0].shape.transport = false;
+        st5.sound = Some(v.clone());
+        let snap = ui::render_extra(&st5, Page::Sound, |app| {
+            app.set_midi_open(true);
+            app.set_rig_dev(0);
+        })
+        .expect("render");
+        let p = out.join("rig-device-output.png");
         write_png(&snap, &p);
         println!("{}", p.display());
         // Its program-change table: Follow PC on, one row learning, one for a song not in this set.

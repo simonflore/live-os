@@ -3,7 +3,7 @@
 // The stage screens' own parts, built on the kit in theme.slint: buttons, knobs, rows, meters, the
 // keyboard strip. app.slint places them.
 
-import { Palette, Label, Mono, Pressable, Key, Readout, QBadge, Type, Shape } from "theme.slint";
+import { Pointer, Palette, Label, Mono, Pressable, Key, Readout, QBadge, Type, Shape } from "theme.slint";
 import { Icon } from "icons.slint";
 import { Row, LayerItem, KnobItem } from "types.slint";
 
@@ -162,11 +162,17 @@ export component Keyboard inherits Rectangle {
     property <[string]> r2: root.signs ? ["-", "_", "=", "+", "[", "]", "{", "}", ";", ":"] : (root.shift ? ["Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"] : ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"]);
     property <[string]> r3: root.signs ? ["'", "\"", ",", ".", "<", ">", "/", "?", "\\"] : (root.shift ? ["A", "S", "D", "F", "G", "H", "J", "K", "L"] : ["a", "s", "d", "f", "g", "h", "j", "k", "l"]);
     property <[string]> r4: root.signs ? ["|", "`", "~", "€", "£"] : (root.shift ? ["Z", "X", "C", "V", "B", "N", "M"] : ["z", "x", "c", "v", "b", "n", "m"]);
+    // Shift lets go after any one key, as on a phone (2026-12-10: only the bottom row let go,
+    // so "Pad" came out "PAD").
+    function type(k: string) {
+        root.typed(k);
+        root.shift = false;
+    }
     property <length> kw: (root.width - 9 * 8px) / 10;
     property <length> kh: (root.height - 4 * 8px) / 5;
-    for k[i] in root.r1: Button { x: i * (root.kw + 8px); y: 0; width: root.kw; height: root.kh; label: k; size: 22; clicked => { root.typed(k); } }
-    for k[i] in root.r2: Button { x: i * (root.kw + 8px); y: root.kh + 8px; width: root.kw; height: root.kh; label: k; size: 22; clicked => { root.typed(k); } }
-    for k[i] in root.r3: Button { x: (root.kw + 8px) / 2 + i * (root.kw + 8px); y: 2 * (root.kh + 8px); width: root.kw; height: root.kh; label: k; size: 22; clicked => { root.typed(k); } }
+    for k[i] in root.r1: Button { x: i * (root.kw + 8px); y: 0; width: root.kw; height: root.kh; label: k; size: 22; clicked => { root.type(k); } }
+    for k[i] in root.r2: Button { x: i * (root.kw + 8px); y: root.kh + 8px; width: root.kw; height: root.kh; label: k; size: 22; clicked => { root.type(k); } }
+    for k[i] in root.r3: Button { x: (root.kw + 8px) / 2 + i * (root.kw + 8px); y: 2 * (root.kh + 8px); width: root.kw; height: root.kh; label: k; size: 22; clicked => { root.type(k); } }
     Button {
         x: 0;
         y: 3 * (root.kh + 8px);
@@ -177,7 +183,7 @@ export component Keyboard inherits Rectangle {
         active: root.shift;
         clicked => { root.shift = !root.shift; }
     }
-    for k[i] in root.r4: Button { x: root.kw * 1.5 + 8px + i * (root.kw + 8px); y: 3 * (root.kh + 8px); width: root.kw; height: root.kh; label: k; size: 22; clicked => { root.typed(k); if (root.shift) { root.shift = false; } } }
+    for k[i] in root.r4: Button { x: root.kw * 1.5 + 8px + i * (root.kw + 8px); y: 3 * (root.kh + 8px); width: root.kw; height: root.kh; label: k; size: 22; clicked => { root.type(k); } }
     Button {
         x: root.width - root.kw * 1.5;
         y: 3 * (root.kh + 8px);
@@ -700,6 +706,9 @@ export component LayerRow inherits Pressable {
     in property <LayerItem> item;
     in property <int> key-count: 37;
     in property <int> number;
+    // Its grip (the number column; app.slint handles the drag over the list): lit while it is
+    // being moved (free slots, docs/simple-mode.md).
+    in property <bool> lifted;
     height: 74px;
     border-radius: Shape.key;
     background: root.item.selected ? Palette.card2 : Palette.card;
@@ -778,6 +787,14 @@ export component LayerRow inherits Pressable {
         font-size: 11px;
         font-weight: 700;
         color: Palette.edit;
+    }
+    // The grip: three lines under the number.
+    for g in 3: Rectangle {
+        x: 15px;
+        y: 38px + g * 6px;
+        width: 14px;
+        height: 2px;
+        background: root.lifted ? Palette.edit : Palette.rule;
     }
     Meter {
         x: parent.width - 18px;

@@ -216,7 +216,7 @@ pub fn from_notes(a: &mut Arp, ppq: u16, beats_per_bar: u8, notes: &[Note]) -> O
 pub fn figure(smf: &Smf, track: Option<u16>, from_bar: u32) -> Vec<Note> {
     let t = track.or_else(|| smf.tracks().into_iter().max_by_key(|t| t.2).map(|t| t.0));
     let beats = smf.meter.map_or(4, |m| m.0.max(1)) as u32;
-    let from = from_bar.saturating_sub(1) * beats * smf.ppq as u32;
+    let from = from_bar.saturating_sub(1).saturating_mul(beats).saturating_mul(smf.ppq as u32);
     smf.notes.iter().filter(|n| Some(n.track) == t && n.start >= from).copied().collect()
 }
 
@@ -293,5 +293,14 @@ mod tests {
         assert_eq!(figure(&smf, None, 1).len(), 2);
         assert_eq!(figure(&smf, None, 2).len(), 1);
         assert_eq!(figure(&smf, Some(0), 1).len(), 1);
+    }
+
+    #[test]
+    fn a_bar_past_the_end_of_time_is_no_figure_not_a_panic() {
+        let smf = Smf { ppq: u16::MAX, meter: Some((255, 4)), names: vec!["Arp".into()], notes: vec![Note { track: 0, channel: 0, key: 60, vel: 100, start: u32::MAX - 1, len: 1 }], ..Default::default() };
+        assert!(figure(&smf, None, u32::MAX).is_empty());
+        assert_eq!(figure(&smf, None, 1).len(), 1);
+        let mut a = Arp::default();
+        let _ = from_notes(&mut a, u16::MAX, 255, &smf.notes);
     }
 }

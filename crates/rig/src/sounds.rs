@@ -678,6 +678,39 @@ impl StepSounds {
         }
     }
 
+    /// Sound `from` moves to place `to` (both clamped to the sounds there), the others closing
+    /// up: the order the step's sounds show and their pads pick them in. Perform Q-Links follow
+    /// their sounds. Ours (2026-12-10): free slots, dragged on the Sound page or the Mixer.
+    pub fn move_layer(&mut self, from: usize, to: usize) {
+        let n = self.layers.len();
+        if from >= n {
+            return;
+        }
+        let to = to.min(n - 1);
+        if from == to {
+            return;
+        }
+        let l = self.layers.remove(from);
+        self.layers.insert(to, l);
+        let moved = |i: usize| -> usize {
+            if i == from {
+                to
+            } else if from < to && i > from && i <= to {
+                i - 1
+            } else if to < from && i >= to && i < from {
+                i + 1
+            } else {
+                i
+            }
+        };
+        for k in self.perform.iter_mut().flatten() {
+            k.layer = moved(k.layer);
+            for t in k.more.iter_mut() {
+                t.layer = moved(t.layer);
+            }
+        }
+    }
+
     /// Gives the step a scene II that starts as scene I (every sound's mute copied), so the
     /// player then mutes or unmutes on II what should differ. Nothing when it has one already.
     pub fn add_scene_ii(&mut self) {
@@ -921,10 +954,27 @@ pub struct Global {
     pub follow_pc: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub patches: Vec<crate::midi::Patch>,
+    /// Simple mode (docs/simple-mode.md): the screen shows Play, Songs and Settings only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub simple: bool,
+    /// The songs (setlist ids) whose Play page shows their chords rather than their sounds:
+    /// each song opens on the view it was last left on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes_songs: Vec<String>,
     /// The sequencer (song parts, docs/sequencer.md) is in use: off (the default), no song shows
     /// or plays parts, and the transport buttons do what they did before. Ours (2026-12-10).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sequencer: bool,
+    /// The top bar's ? key (in-app help, docs/help.md) hidden. Shown by default (owner,
+    /// 2026-12-10: on for testers, a player who knows the app can hide it in Settings).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hide_help: bool,
+    /// The MPC's own keys play the aux sounds (as the aux keyboard would) instead of the main
+    /// ones, while no KEYS keyboard is plugged in; the player's last pick (16 LEVELS, the KEYS
+    /// key in the top bar). With a KEYS keyboard plugged in the keys go to aux by themselves.
+    /// Ours (2026-12-10).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keybed_aux: bool,
 }
 
 fn aux_device() -> String {
@@ -1125,7 +1175,7 @@ fn yes() -> bool {
 
 impl Default for Global {
     fn default() -> Global {
-        Global { line_db: 0.0, limiter: true, pedals: Vec::new(), eq: [0.0; 3], devices: None, fx: Fx::default(), racks: default_racks(), rack_kept: Vec::new(), expression_cc: 11, light: false, scenes: false, clock_out: true, autosave: true, save_mode: None, aux_device: aux_device(), aux_channel: aux_channel(), voice_in: VoiceIn::Auto, midi_roles: Vec::new(), follow_pc: false, patches: Vec::new(), sequencer: false }
+        Global { line_db: 0.0, limiter: true, pedals: Vec::new(), eq: [0.0; 3], devices: None, fx: Fx::default(), racks: default_racks(), rack_kept: Vec::new(), expression_cc: 11, light: false, scenes: false, clock_out: true, autosave: true, save_mode: None, aux_device: aux_device(), aux_channel: aux_channel(), voice_in: VoiceIn::Auto, midi_roles: Vec::new(), follow_pc: false, patches: Vec::new(), simple: false, notes_songs: Vec::new(), sequencer: false, hide_help: false, keybed_aux: false }
     }
 }
 
@@ -1378,6 +1428,27 @@ mod tests {
         assert_eq!(st.perform_knob(2).map(|p| p.layer), Some(0), "layer B moved up");
         let back: StepSounds = serde_json::from_str(r#"{"layers":[]}"#).unwrap();
         assert!(back.perform.is_empty(), "files from before have none");
+    }
+
+    #[test]
+    fn a_moved_sound_takes_its_perform_qlinks_along() {
+        let mut st = StepSounds { layers: vec![Layer::new("A"), Layer::new("B"), Layer::new("C")], ..Default::default() };
+        st.pin(0, PerformKnob::new(0, 1, "a"));
+        st.pin(1, PerformKnob::new(2, 2, "c"));
+        st.pin(1, PerformKnob::new(1, 3, "b"));
+        st.move_layer(0, 2);
+        let names: Vec<&str> = st.layers.iter().map(|l| l.plugin.as_str()).collect();
+        assert_eq!(names, ["B", "C", "A"]);
+        assert_eq!(st.perform_knob(0).map(|k| k.layer), Some(2), "A's Q-Link follows A");
+        assert_eq!(st.perform_knob(1).unwrap().targets(), vec![Target { layer: 1, param: 2 }, Target { layer: 0, param: 3 }]);
+        st.move_layer(2, 0);
+        let names: Vec<&str> = st.layers.iter().map(|l| l.plugin.as_str()).collect();
+        assert_eq!(names, ["A", "B", "C"], "and back");
+        assert_eq!(st.perform_knob(0).map(|k| k.layer), Some(0));
+        st.move_layer(1, 9);
+        assert_eq!(st.layers[2].plugin, "B", "past the end: last");
+        st.move_layer(7, 0);
+        assert_eq!(st.layers[0].plugin, "A", "no such sound: nothing moves");
     }
 
     #[test]

@@ -31,7 +31,9 @@ impl Brain {
     pub(super) fn let_go(&mut self, g: &str, h: &mut dyn Hosts, mut o: Option<&mut dyn Out>) {
         self.persist(g, h);
         if let Some(l) = self.loaded.remove(g) {
-            if l.edited && self.save_mode == SaveMode::Manual {
+            // Still edited with autosave: the write failed or waits after a fault. Kept too, so
+            // the edits are there when the song comes back and Save can write them.
+            if l.edited && self.save_mode != SaveMode::Locked {
                 self.unsaved.insert(g.to_string(), l.sounds.clone());
             }
             let mut slots: Vec<usize> = l.slots.values().flatten().copied().collect();

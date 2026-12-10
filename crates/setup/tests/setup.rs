@@ -191,6 +191,35 @@ fn a_power_cut_in_the_middle_of_the_swap_finishes_on_the_next_start() {
 }
 
 #[test]
+fn a_power_cut_after_a_file_the_unit_did_not_have_was_put_in_keeps_it_on_the_unit() {
+    let (a, b, card) = (tmp("cutnew-a"), tmp("cutnew-b"), tmp("cutnew-card"));
+    put(&a, "sounds/song-1.json", "{}"); // a unit with songs but no global settings yet
+    put(&b, "global.json", r#"{"line_db": -6.0}"#);
+    put(&b, "sounds/hit.json", "{}");
+    let dir = export(&b, &card, "B", &opts(), &mut none).unwrap();
+    request(&a, &dir).unwrap();
+    // Copy and check, then stop as if the power went right after the first item, `global.json`
+    // (which the unit had none of, so nothing went into the backup), was put in.
+    let pend: serde_json::Value = serde_json::from_slice(&fs::read(a.join(PENDING)).unwrap()).unwrap();
+    let staged = a.join(STAGING).join(FILES);
+    for f in &read(&dir).unwrap().files {
+        put(&staged, &f.path, &text(&dir.join(FILES), &f.path).unwrap());
+    }
+    fs::copy(dir.join(MANIFEST), a.join(STAGING).join(MANIFEST)).unwrap();
+    let mut p = pend.clone();
+    p["stage"] = "swap".into();
+    fs::write(a.join(PENDING), p.to_string()).unwrap();
+    fs::rename(staged.join("global.json"), a.join("global.json")).unwrap();
+
+    let done = resume(&a, &mut none).unwrap().unwrap();
+    assert_eq!(text(&a, "global.json").as_deref(), Some(r#"{"line_db": -6.0}"#), "the restored settings stay on the unit");
+    assert!(!done.backup.join("files/global.json").exists(), "the unit had no settings to keep");
+    assert!(a.join("sounds/hit.json").exists() && !a.join("sounds/song-1.json").exists());
+    assert!(done.backup.join("files/sounds/song-1.json").exists());
+    assert!(!pending(&a));
+}
+
+#[test]
 fn only_the_newest_backups_are_kept() {
     let (a, b, card) = (tmp("keep-a"), tmp("keep-b"), tmp("keep-card"));
     put(&b, "global.json", "{}");

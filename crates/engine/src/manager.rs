@@ -2,8 +2,9 @@
 // Copyright (C) 2026 Gigmeister
 //! Runs one `vsthost` process per plugin instance and keeps it alive.
 //!
-//! Everything here runs on the manager thread: spawning, killing, waiting and file I/O. The audio
-//! thread only ever touches the `EngineSide` that `add` hands out.
+//! Everything here runs on the manager thread: spawning, killing, waiting and file I/O, except a
+//! crashed host's report, which a thread of its own writes (`HostCrash`). The audio thread only
+//! ever touches the `EngineSide` that `add` hands out.
 //!
 //! `tick` restarts a slot when
 //! - its child exited (`waitpid` WNOHANG), whatever the code: a load failure (exit 2) included;
@@ -34,7 +35,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use hostlink::region::RING_LEN;
@@ -119,6 +120,30 @@ struct Managed {
     died: Option<String>,
 }
 
+/// A plugin host killed by a signal, as the manager saw it. Its crash report is written on a
+/// thread of its own: queuing it reads and syncs files on /storage, and `tick` runs under the
+/// lock that the brain's questions (and the restart itself) wait on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostCrash {
+    /// The plugin's file name, without its folder or extension.
+    pub plugin: String,
+    pub pid: u32,
+    pub signal: i32,
+}
+
+type CrashWriter = Box<dyn FnMut(HostCrash) + Send>;
+
+/// What `HostManager::adopt` kept of a slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Adopt {
+    /// It runs exactly this: nothing to do.
+    Same,
+    /// It runs this plugin with another sound: kept; set the sound on it.
+    OtherSound,
+    /// Nothing to keep: assign it.
+    No,
+}
+
 pub struct HostManager {
     base: PathBuf,
     vsthost: PathBuf,
@@ -126,6 +151,10 @@ pub struct HostManager {
     stall_periods: u32,
     timeouts: Timeouts,
     slots: Vec<Managed>,
+    /// To the crash report thread, started at the first crash.
+    crashes: Option<mpsc::Sender<HostCrash>>,
+    /// What that thread does with a crash, until it starts (`write_host_crash` if none was set).
+    crash_writer: Option<CrashWriter>,
 }
 
 impl HostManager {
@@ -147,6 +176,38 @@ impl HostManager {
             stall_periods,
             timeouts,
             slots: Vec::new(),
+            crashes: None,
+            crash_writer: None,
+        }
+    }
+
+    /// What the crash report thread does with a host that was killed by a signal, instead of
+    /// queuing a report (tests). It runs on that thread, never under the manager's lock.
+    pub fn set_crash_writer(&mut self, f: impl FnMut(HostCrash) + Send + 'static) {
+        self.crashes = None; // a thread already started ends once its queue is drained
+        self.crash_writer = Some(Box::new(f));
+    }
+
+    /// Hands a crash to the report thread; never waits on it.
+    fn report_crash(&mut self, c: HostCrash) {
+        if self.crashes.is_none() {
+            let (tx, rx) = mpsc::channel::<HostCrash>();
+            let mut write: CrashWriter = self.crash_writer.take().unwrap_or_else(|| Box::new(write_host_crash));
+            let started = std::thread::Builder::new().name("host-crashes".into()).spawn(move || {
+                for c in rx {
+                    write(c);
+                }
+            });
+            match started {
+                Ok(_) => self.crashes = Some(tx),
+                Err(e) => {
+                    eprintln!("hostmanager: no crash report thread ({e}): {} not reported", c.plugin);
+                    return;
+                }
+            }
+        }
+        if let Some(tx) = &self.crashes {
+            let _ = tx.send(c);
         }
     }
 
@@ -238,6 +299,25 @@ impl HostManager {
         })
     }
 
+    /// What a brain that starts again beside a running engine may keep of the slot, given the
+    /// sound it asks for. `OtherSound`: the host runs this plugin in this environment with
+    /// another sound (an edit the old brain remembered and never saved); it is kept, and from now
+    /// on comes back with `spec`'s sound. The caller sets that sound on the host.
+    pub fn adopt(&mut self, slot: SlotId, spec: &HostSpec, env: Option<&[(String, String)]>) -> Adopt {
+        if self.runs(slot, spec, env) {
+            return Adopt::Same;
+        }
+        let Some(i) = self.index(slot) else { return Adopt::No };
+        let m = &mut self.slots[i];
+        let host = !m.stopped && m.child.is_some() && env.is_none_or(|e| m.env == e);
+        if host && m.spec.plugin == spec.plugin && m.spec.block == spec.block && m.spec.rt == spec.rt {
+            m.spec.state = spec.state.clone();
+            Adopt::OtherSound
+        } else {
+            Adopt::No
+        }
+    }
+
     /// The slot's `slot-<n>.<ext>` file under `base`, as the manager names it.
     pub fn slot_file(base: &Path, slot: SlotId, ext: &str) -> PathBuf {
         slot_path(base, slot, ext)
@@ -294,12 +374,13 @@ impl HostManager {
     fn check(&mut self, i: usize, now: Instant) -> Verdict {
         let (stall_periods, t) = (self.stall_periods, self.timeouts);
         let m = &mut self.slots[i];
+        let mut crashed = None;
         let exited = match m.child.as_mut() {
             None => Some("not started".to_string()), // the last spawn failed
             Some(c) => match c.try_wait() {
                 Ok(None) => None,
                 Ok(Some(st)) => {
-                    report_host_crash(&m.spec.plugin, c.id(), st);
+                    crashed = host_crash(&m.spec.plugin, c.id(), st);
                     Some(exit_reason(st))
                 }
                 Err(e) => Some(e.to_string()),
@@ -307,6 +388,9 @@ impl HostManager {
         };
         if let Some(why) = exited {
             m.died = Some(why);
+            if let Some(c) = crashed {
+                self.report_crash(c);
+            }
             return Verdict::Dead;
         }
         m.died = Some("stalled".to_string());
@@ -458,6 +542,25 @@ impl HostManager {
             .collect()
     }
 
+    /// The slot's last process times in ns, newest first, as many as fit in `out`; returns how
+    /// many there were. Reads the host's timing ring, so it also covers a host that does not
+    /// run any more (its last calls). For the engine stats.
+    pub fn recent_ns(&self, slot: SlotId, out: &mut [u64]) -> usize {
+        let Some(i) = self.index(slot) else { return 0 };
+        let s = self.slots[i].region.shared();
+        let head = s.ns_head.load(Ordering::Acquire);
+        let n = (head as usize).min(RING_LEN).min(out.len());
+        for (k, o) in out[..n].iter_mut().enumerate() {
+            *o = s.ns[(head as usize - 1 - k) % RING_LEN].load(Ordering::Relaxed);
+        }
+        n
+    }
+
+    /// The CPU the slot's host is pinned to (None: unpinned, or not real-time).
+    pub fn cpu(&self, slot: SlotId) -> Option<usize> {
+        self.spec(slot).and_then(|s| s.rt).and_then(|r| r.cpu)
+    }
+
     fn index(&self, slot: SlotId) -> Option<usize> {
         self.slots.iter().position(|m| m.id == slot)
     }
@@ -476,23 +579,38 @@ impl HostManager {
     }
 }
 
+/// The busiest block of hosts that share a core, from their process times (each newest first,
+/// as `HostManager::recent_ns` gives them): hosts on one core run one after the other, so a
+/// block is as long as their times added up. Ours: aligned by age, not by job number, which is
+/// close enough when every host takes every period's job.
+pub fn busiest_together(rings: &[&[u64]]) -> u64 {
+    let n = rings.iter().map(|r| r.len()).max().unwrap_or(0);
+    (0..n).map(|k| rings.iter().filter_map(|r| r.get(k)).sum::<u64>()).max().unwrap_or(0)
+}
+
 /// A plugin host's `oom_score_adj`: the first the kernel stops when memory runs out.
 pub const HOST_OOM_SCORE: i32 = 900;
 
-/// A plugin host killed by a signal (a crash in the plugin or the host): a crash report, if the
-/// player said yes to them (docs/reporting.md). A host that panicked has queued its own report
-/// already and left a note saying so. Exit codes are load failures, not crashes: not reported.
-fn report_host_crash(plugin: &std::path::Path, pid: u32, st: std::process::ExitStatus) {
-    use common::reports;
+/// A plugin host killed by a signal (a crash in the plugin or the host). Exit codes are load
+/// failures, not crashes: None.
+fn host_crash(plugin: &std::path::Path, pid: u32, st: std::process::ExitStatus) -> Option<HostCrash> {
     use std::os::unix::process::ExitStatusExt;
-    let Some(sig) = st.signal() else { return };
-    if reports::take_panic(&reports::run_dir(), pid).is_some() {
+    let signal = st.signal()?;
+    // The plugin's file name only, never the folder it sits in.
+    let plugin = plugin.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    Some(HostCrash { plugin, pid, signal })
+}
+
+/// A crash report for the host, if the player said yes to them (docs/reporting.md). A host that
+/// panicked has queued its own report already and left a note saying so. On the crash report
+/// thread.
+fn write_host_crash(c: HostCrash) {
+    use common::reports;
+    if reports::take_panic(&reports::run_dir(), c.pid).is_some() {
         return;
     }
-    // The plugin's file name only, never the folder it sits in.
-    let name = plugin.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut r = reports::Report::new(reports::Kind::Crash, "vsthost", &reports::signal_name(sig));
-    r.plugin = name;
+    let mut r = reports::Report::new(reports::Kind::Crash, "vsthost", &reports::signal_name(c.signal));
+    r.plugin = c.plugin;
     let _ = reports::queue(&reports::root(), &r);
 }
 
@@ -582,6 +700,60 @@ impl Drop for HostManager {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    fn manager(name: &str) -> (HostManager, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("manager-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        (HostManager::new(&dir, Path::new("/nonexistent/vsthost"), 64), dir)
+    }
+
+    fn push_ns(m: &HostManager, slot: SlotId, ns: u64) {
+        let s = m.slots[m.index(slot).unwrap()].region.shared();
+        let head = s.ns_head.load(Ordering::Relaxed);
+        s.ns[head as usize % RING_LEN].store(ns, Ordering::Relaxed);
+        s.ns_head.store(head + 1, Ordering::Release);
+    }
+
+    #[test]
+    fn recent_process_times_come_newest_first_and_only_as_many_as_there_were() {
+        let (mut m, dir) = manager("recent");
+        let (id, _side) = m.add_idle(64).unwrap();
+        let mut out = [0u64; 4];
+        assert_eq!(m.recent_ns(id, &mut out), 0);
+        for ns in [10, 20, 30] {
+            push_ns(&m, id, ns);
+        }
+        assert_eq!(m.recent_ns(id, &mut out), 3);
+        assert_eq!(&out[..3], &[30, 20, 10]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_process_times_wrap_around_the_ring() {
+        let (mut m, dir) = manager("wrap");
+        let (id, _side) = m.add_idle(64).unwrap();
+        for ns in 0..(RING_LEN as u64 + 5) {
+            push_ns(&m, id, ns);
+        }
+        let mut out = [0u64; 3];
+        assert_eq!(m.recent_ns(id, &mut out), 3);
+        assert_eq!(out, [RING_LEN as u64 + 4, RING_LEN as u64 + 3, RING_LEN as u64 + 2]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hosts_sharing_a_core_are_as_busy_as_their_blocks_added_up() {
+        // Two hosts on one core: each alone stays under the period, together in block 1 they
+        // do not. The busiest block is the sum there, not either host's peak.
+        let a = [100, 900, 200];
+        let b = [100, 800, 900];
+        assert_eq!(busiest_together(&[&a[..], &b[..]]), 1700);
+        // A host with fewer entries (just started) adds nothing where it has none.
+        let c = [50];
+        assert_eq!(busiest_together(&[&a[..], &c[..]]), 900);
+        assert_eq!(busiest_together(&[]), 0);
+    }
 
     #[test]
     fn a_log_over_the_cap_is_rotated_and_the_writer_continues_at_the_start() {

@@ -123,3 +123,50 @@ fn circle_near(src: &str, line: usize, r: f32) -> bool {
     let want = format!("width: {}px", (r * 2.0) as i32);
     lines[from..to].iter().any(|l| l.contains(&want))
 }
+
+#[test]
+fn stage_keys_are_at_least_60_px() {
+    // The pages played from on stage (Play, Perform's PARTS) keep every key at 60 px or more each
+    // way, so a hand finds it in the dark. Only literal sizes are read: a key whose size is worked
+    // out is checked in the screenshots. A line marked `// small:` is let through, with its reason.
+    const STAGE: [&str; 2] = ["play.slint", "parts.slint"];
+    let mut bad = Vec::new();
+    for (name, src) in slint_files() {
+        if !STAGE.contains(&name.as_str()) {
+            continue;
+        }
+        // Whether each open brace is a key's, so only a key's own sizes are read.
+        let mut stack: Vec<bool> = Vec::new();
+        for (i, line) in src.lines().enumerate() {
+            let c = code(line);
+            let mut at = 0;
+            while at < c.len() {
+                let rest = &c[at..];
+                if rest.starts_with('{') {
+                    let head = c[..at].trim_end();
+                    stack.push(["Key", "Button", "Pressable"].iter().any(|k| head.ends_with(k)));
+                    at += 1;
+                    continue;
+                }
+                if rest.starts_with('}') {
+                    stack.pop();
+                    at += 1;
+                    continue;
+                }
+                let prop = ["width:", "height:"].into_iter().find(|p| rest.starts_with(p) && (at == 0 || !c.as_bytes()[at - 1].is_ascii_alphanumeric() && c.as_bytes()[at - 1] != b'-'));
+                if let Some(p) = prop {
+                    let v = rest[p.len()..].trim_start();
+                    let px: String = v.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+                    let small = px.parse::<u32>().is_ok_and(|n| n < 60) && v[px.len()..].starts_with("px;");
+                    if small && stack.last() == Some(&true) && !line.contains("// small:") {
+                        bad.push(format!("{name}:{}: {}", i + 1, line.trim()));
+                    }
+                    at += p.len();
+                    continue;
+                }
+                at += rest.chars().next().map_or(1, char::len_utf8);
+            }
+        }
+    }
+    assert!(bad.is_empty(), "stage keys are 60 px or more (docs/design-system.md):\n{}", bad.join("\n"));
+}

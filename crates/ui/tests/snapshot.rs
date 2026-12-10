@@ -63,8 +63,9 @@ fn title_key_and_tempo_draw_in_the_top_bar() {
     }
     let without = render(&Stage::new(empty, Source::Cached, Position::start()), Page::Perform).unwrap();
     assert!(bright(&with, 24, 28, 404, 64) > bright(&without, 24, 28, 404, 64) + 500, "title");
-    assert!(bright(&with, 466, 12, 536, 60) > bright(&without, 466, 12, 536, 60) + 30, "key");
-    assert!(bright(&with, 562, 12, 646, 60) > bright(&without, 562, 12, 646, 60) + 50, "tempo");
+    // Key and tempo share one readout at x 690 (2026-12-10 top bar trim).
+    assert!(bright(&with, 736, 12, 802, 60) > bright(&without, 736, 12, 802, 60) + 30, "key");
+    assert!(bright(&with, 812, 12, 890, 60) > bright(&without, 812, 12, 890, 60) + 50, "tempo");
 }
 
 #[test]
@@ -360,4 +361,22 @@ fn every_window_closes_when_going_to_a_page() {
     .unwrap();
     let differ = tapped.pixels.iter().zip(&perform.pixels).filter(|(a, b)| a != b).count();
     assert!(differ < tapped.pixels.len() / 100, "{differ} pixels differ from the Perform page");
+}
+
+#[test]
+fn the_name_and_save_sheets_close_when_going_to_a_page() {
+    // They are windows over a page too: a footer tab or a hardware page button left them up
+    // (2026-12-10: NAME on Play, then MAIN, still showed "Name this sound").
+    let mut st = stage(Position { song: 0, step: 1 });
+    st.sound = Some(ui::sound::demo_view());
+    let perform = render(&st, Page::Perform).unwrap();
+    for sheet in ["name", "save"] {
+        let tapped = ui::render_tapped_extra(&st, Page::Sound, 66.0, 768.0, move |app| match sheet {
+            "name" => app.set_rename_open(true),
+            _ => app.set_save_open(true),
+        })
+        .unwrap();
+        let differ = tapped.pixels.iter().zip(&perform.pixels).filter(|(a, b)| a != b).count();
+        assert!(differ < tapped.pixels.len() / 100, "the {sheet} sheet stayed up: {differ} pixels differ from the Perform page");
+    }
 }

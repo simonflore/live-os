@@ -4,6 +4,29 @@
 
 use super::*;
 
+/// Ticks of a normal turn per value of a stepped parameter (a program, a choice, a switch);
+/// faster turns take fewer (`accel`).
+const TICKS_PER_VALUE: f32 = 3.0;
+/// The most a Q-Link nudges a stepped parameter it does not know yet before it moves.
+const CARRY_MAX: f32 = 0.5;
+
+/// What one Q-Link last nudged (`Brain::nudge`).
+#[derive(Default, Clone, Copy)]
+pub(super) struct Carry {
+    slot: usize,
+    index: i32,
+    /// The parameter's value after the last nudge.
+    value: Option<f32>,
+    /// Which way the turn goes (1, -1, 0 before the first tick).
+    dir: f32,
+    /// What the parameter did not take yet, added to the next nudge (learning its step).
+    extra: f32,
+    /// The parameter's step once it is known to be stepped.
+    step: Option<f32>,
+    /// Ticks counted towards the next value of a stepped parameter.
+    ticks: f32,
+}
+
 impl Brain {
     /// The Sound page shows the selected sound's quick page.
     pub(super) fn on_quick(&self) -> bool {
@@ -97,7 +120,7 @@ impl Brain {
         self.pad_lights(o);
     }
 
-    /// What one Q-Link tick moves when a whole step is `base`: finer with SHIFT held whatever
+    /// What one Q-Link tick moves when a whole step is `base`: finest with SHIFT held whatever
     /// the speed, otherwise by how fast the Q-Link turns (`accel`).
     pub(super) fn tick_step(&self, base: f32) -> f32 {
         if self.shift {
@@ -105,6 +128,69 @@ impl Brain {
         } else {
             base * self.knob_gain
         }
+    }
+
+    /// Q-Link `knob` turns parameter `index` of slot `s` by `ticks`, each of a whole step `base`
+    /// at a normal speed (`tick_step`). A stepped parameter (a program, a choice) rounds a nudge
+    /// smaller than its step back to where it was: what did not move is carried, growing, into the
+    /// next tick until it moves, and from then on the parameter's step is known and it moves one
+    /// value every `TICKS_PER_VALUE` ticks (fewer when turned fast). Ours (2026-12-10, seen on
+    /// OB-Xd's Patch: down moved, up never did). None: nothing moved this tick.
+    pub(super) fn nudge(&mut self, knob: u8, s: usize, index: i32, ticks: i32, base: f32, h: &mut dyn Hosts) -> Option<hostlink::ctl::Param> {
+        let delta = ticks as f32 * self.tick_step(base);
+        let Some(k) = usize::from(knob).checked_sub(1).filter(|&k| k < 4) else {
+            return match h.call(s, Req::Nudge { index, delta }) {
+                Some(Resp::Param { param }) => Some(param),
+                _ => None,
+            };
+        };
+        let mut c = self.carry[k];
+        if c.slot != s || c.index != index {
+            c = Carry { slot: s, index, ..Carry::default() };
+        }
+        if c.dir * delta < 0.0 {
+            (c.extra, c.ticks) = (0.0, 0.0); // a turn back the other way starts afresh
+        }
+        c.dir = delta.signum();
+        let sent = match c.step.filter(|&st| st > 2.0 * delta.abs()) {
+            Some(st) => {
+                let speed = if self.shift { 1.0 } else { self.knob_gain.max(1.0) };
+                c.ticks += ticks.unsigned_abs() as f32 * speed / TICKS_PER_VALUE;
+                let n = c.ticks.floor();
+                if n < 1.0 {
+                    self.carry[k] = c;
+                    return None;
+                }
+                c.ticks -= n;
+                // n steps and a little more upwards, so a plugin that rounds down and one that
+                // rounds to the nearest both land n values on, either way.
+                (c.dir * n + 0.4) * st
+            }
+            None => delta + c.extra,
+        };
+        let Some(Resp::Param { param }) = h.call(s, Req::Nudge { index, delta: sent }) else {
+            self.carry[k] = c;
+            return None;
+        };
+        let moved = c.value.map(|v| (param.value - v).abs());
+        let stuck = moved.is_some_and(|m| m < 1e-6);
+        let edge = (delta > 0.0 && param.value >= 1.0) || (delta < 0.0 && param.value <= 0.0);
+        if c.step.is_none() {
+            if stuck && !edge {
+                c.extra = (1.5 * (c.extra + delta)).clamp(-CARRY_MAX, CARRY_MAX);
+            } else {
+                // A step taken only once carried, or one larger than asked (a plugin that rounds a
+                // nudge down jumps a whole value the other way): the parameter is stepped.
+                let jumped = moved.filter(|&m| m > 1e-6 && (c.extra != 0.0 || m > 1.5 * sent.abs()));
+                if jumped.is_some() {
+                    c.step = jumped;
+                }
+                c.extra = 0.0;
+            }
+        }
+        c.value = Some(param.value);
+        self.carry[k] = c;
+        Some(param)
     }
 
     /// A double tap: parameter `param` of the sound the Sound page edits goes back to its zero,
@@ -151,9 +237,8 @@ impl Brain {
         }
         let Some(s) = self.edit_slot(h, o) else { return };
         let index = index as i32;
-        let step = self.tick_step(KNOB_STEP);
         let old = if self.morph_watch(index) { param_value(h, s, index) } else { None };
-        if let Some(Resp::Param { param }) = h.call(s, Req::Nudge { index, delta: ticks as f32 * step }) {
+        if let Some(param) = self.nudge(knob, s, index, ticks, KNOB_STEP, h) {
             if let Some(old) = old {
                 self.morph_edit(index, old, param.value);
             }

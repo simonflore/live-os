@@ -87,6 +87,11 @@ impl Brain {
                 self.patch_remove(row);
                 (json!({ "removed": old.label(), "patches": self.remote_midi()["patches"].clone() }), None)
             }
+            Ask::RemovePatchRow { patch } => {
+                let row = self.midi.patches.iter().position(|p| *p == patch).ok_or("That program-change row is no longer in the table as it was (changed or removed on the screen)")?;
+                self.patch_remove(row);
+                (json!({ "removed": patch.label(), "patches": self.remote_midi()["patches"].clone() }), None)
+            }
             Ask::DeviceSounds { layer, category } => (self.remote_device_sounds(layer, category.as_deref(), h, o)?, None),
             Ask::PickDeviceSound { layer, item: id } => {
                 let t = Target::Sound { layer };
@@ -203,6 +208,7 @@ impl Brain {
 
     /// A morph set (`to`) or taken away (None), with how to take it back.
     fn remote_set_morph(&mut self, t: Target, source: &str, param: &ParamRef, from: Option<f32>, to: Option<f32>, h: &mut dyn Hosts) -> Result<(Value, Option<Ask>), String> {
+        super::finite(&[("from", from), ("to", to)])?;
         let src = MorphSource::from_label(&source.to_lowercase()).ok_or_else(|| format!("A morph source is wheel, aftertouch, pedal, q1..q4 or cc<port>.<controller>, not '{source}'"))?;
         if let (Some(_), MorphSource::Knob(k)) = (to, src) {
             if self.cur_step().is_some_and(|(st, _)| st.perform_knob(k as usize - 1).is_some()) {
@@ -326,6 +332,7 @@ impl Brain {
             Some("grid") => Some(sounds::Timing::Grid),
             Some(t) => return Err(format!("Timing is free or grid, not '{t}'")),
         };
+        super::finite(&[("swing", e.swing)])?;
         if e == SongEdit::default() {
             return Err("Nothing to change".into());
         }
@@ -343,7 +350,7 @@ impl Brain {
         if let Some(t) = timing {
             s.timing = t;
         }
-        if let Some(v) = e.swing.filter(|v| v.is_finite()) {
+        if let Some(v) = e.swing {
             s.swing = v.clamp(50.0, 75.0);
         }
         let now = json!({ "transpose": s.transpose, "timing": if s.timing == sounds::Timing::Grid { "grid" } else { "free" }, "swing": s.swing });
@@ -407,6 +414,15 @@ impl Brain {
         self.check_layer(layer)?;
         let old = self.cur_layers().unwrap().0[layer].out.clone().ok_or("That sound plays a plugin, not a MIDI out layer (add_midi_out makes one)")?;
         let base = if replace { MidiOut::default() } else { old.clone() };
+        // A data byte over 127 would reach the instrument as a status byte, and a status that is
+        // no channel message is never sent: refused, so neither is saved with the step. Checked
+        // here, as asked: reading a layer leaves such messages out without a word.
+        if let Some(c) = settings.get("send").and_then(Value::as_array).into_iter().flatten().find(|c| {
+            let b: Vec<u64> = c.as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+            b.len() != 3 || !(0x80..0xF0).contains(&b[0]) || b[1] > 127 || b[2] > 127
+        }) {
+            return Err(format!("send takes channel messages [status 128..239, number 0..127, value 0..127], not {c}"));
+        }
         let mut m: MidiOut = patched(&base, settings)?;
         m.channel = m.channel.clamp(1, 16);
         for v in [&mut m.program, &mut m.msb, &mut m.lsb].into_iter().flatten() {
@@ -430,6 +446,7 @@ impl Brain {
         json!({
             "devices": self.midi_devices_view(),
             "aux_keyboard": { "device": self.midi.aux_device, "channel": self.midi.aux_channel },
+            "keybed": { "aux": self.midi.keybed_aux(), "by_keys_keyboard": self.midi.main_keyboard() },
             "follow_pc": self.midi.follow_pc,
             "patches": rows,
             "roles": rig::midi::ROLES.iter().map(|r| r.name()).collect::<Vec<_>>(),
@@ -450,6 +467,13 @@ impl Brain {
                 inv.role = Some(rig::control::RoleEdit { on: now, ..r.clone() });
             }
         }
+        if let Some(on) = e.keybed_aux {
+            let now = self.midi.keybed_aux();
+            if now != on {
+                self.keybed_swap(o);
+                inv.keybed_aux = Some(now);
+            }
+        }
         if let Some(on) = e.follow_pc {
             inv.follow_pc = Some(self.midi.follow_pc);
             self.midi.follow_pc = on;
@@ -457,7 +481,7 @@ impl Brain {
         }
         self.changed = true;
         let v = self.remote_midi();
-        Ok((json!({ "follow_pc": v["follow_pc"], "devices": v["devices"], "aux_keyboard": v["aux_keyboard"] }), (inv != MidiEdit::default()).then_some(Ask::SetMidi(inv))))
+        Ok((json!({ "follow_pc": v["follow_pc"], "devices": v["devices"], "aux_keyboard": v["aux_keyboard"], "keybed": v["keybed"] }), (inv != MidiEdit::default()).then_some(Ask::SetMidi(inv))))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -489,8 +513,10 @@ impl Brain {
                 (i, back)
             }
             None => {
+                // Taken back by what the row is, not where: the screen may remove rows before it.
+                let back = Ask::RemovePatchRow { patch: row.clone() };
                 self.midi.patches.push(row);
-                (self.midi.patches.len() - 1, Some(Ask::RemovePatch { row: self.midi.patches.len() - 1 }))
+                (self.midi.patches.len() - 1, Some(back))
             }
         };
         self.save_global();
@@ -535,6 +561,7 @@ impl Brain {
         if e == SettingsEdit::default() {
             return Err("Nothing to change".into());
         }
+        super::finite(&[("eq_low_db", e.eq_low_db), ("eq_mid_db", e.eq_mid_db), ("eq_high_db", e.eq_high_db), ("line_db", e.line_db)])?;
         let inv = SettingsEdit {
             eq_low_db: e.eq_low_db.map(|_| self.eq[0]),
             eq_mid_db: e.eq_mid_db.map(|_| self.eq[1]),
@@ -546,7 +573,7 @@ impl Brain {
         };
         let mut eq = false;
         for (i, v) in [e.eq_low_db, e.eq_mid_db, e.eq_high_db].into_iter().enumerate() {
-            if let Some(v) = v.filter(|v| v.is_finite()) {
+            if let Some(v) = v {
                 self.eq[i] = v.clamp(-engine::eq::RANGE_DB, engine::eq::RANGE_DB);
                 eq = true;
             }
@@ -558,7 +585,7 @@ impl Brain {
             self.limiter = on;
             o.render(ToRender::Limiter(on));
         }
-        if let Some(v) = e.line_db.filter(|v| v.is_finite()) {
+        if let Some(v) = e.line_db {
             self.line_db = v.clamp(-40.0, 12.0);
             o.render(ToRender::LineGain(db_to_gain(self.line_db)));
         }

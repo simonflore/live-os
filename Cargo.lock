@@ -2411,6 +2411,7 @@ dependencies = [
  "serde_json",
  "setlist",
  "setup",
+ "supervisor",
  "vst2",
 ]
 

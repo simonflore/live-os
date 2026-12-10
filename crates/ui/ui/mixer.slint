@@ -276,10 +276,14 @@ component StripView inherits Rectangle {
     callback open();
     // Scenes are on (Settings): the strip shows its II button beside the mute.
     in property <bool> scenes;
+    // Dragging its name moves the sound left or right (free slots, docs/simple-mode.md).
+    in property <bool> lifted;
+    callback drag-to(length);
+    callback dropped(length);
     border-radius: Shape.key;
     background: Palette.card;
-    border-width: root.focused ? 2px : 1px;
-    border-color: root.focused ? Palette.edit : Palette.border;
+    border-width: root.focused || root.lifted ? 2px : 1px;
+    border-color: root.focused || root.lifted ? Palette.edit : Palette.border;
     // The strip's colour along its top, like a scribble strip's tape.
     Rectangle {
         x: 0;
@@ -329,6 +333,12 @@ component StripView inherits Rectangle {
         y: 0;
         width: parent.width;
         height: 50px;
+        moved => { root.drag-to(self.mouse-x - self.pressed-x); }
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) {
+                root.dropped(self.mouse-x - self.pressed-x);
+            }
+        }
         // Two taps within 400 ms (as Pressable's, theme.slint).
         clicked => {
             if (animation-tick() - root.last-tap < 400ms) {
@@ -490,6 +500,8 @@ export component MixerPage inherits Rectangle {
     callback add-fx();
     // A sound's plugin, opened by a double tap on its strip's name.
     callback open-sound(int);
+    // The Engine card: opens the engine stats sheet.
+    callback open-engine();
 
     property <length> area: 880px;
     property <length> gap: 6px;
@@ -504,6 +516,9 @@ export component MixerPage inherits Rectangle {
         text: "SOUNDS  ·  " + root.step-name.to-uppercase();
         color: Palette.muted;
     }
+    // A sound's strip being dragged by its name, and the place it would go.
+    property <int> drag-from: -1;
+    property <int> drag-to: -1;
     for s[i] in root.strips: StripView {
         x: 24px + (i >= root.sounds ? i + 1 : i) * (root.w + root.gap) + (i >= root.sounds ? root.group-gap : 0);
         y: 36px;
@@ -529,6 +544,29 @@ export component MixerPage inherits Rectangle {
         scene => { root.send("{\"cmd\":\"scene_layer\",\"layer\":" + s.index + "}"); }
         solo => { root.send("{\"cmd\":\"layer_solo\",\"layer\":" + s.index + "}"); }
         open => { root.open-sound(s.index); }
+        lifted: root.drag-from == i;
+        drag-to(dx) => {
+            if (s.kind == 0 && (dx > 20px || dx < -20px || root.drag-from == i)) {
+                root.drag-from = i;
+                root.drag-to = max(0, min(root.sounds - 1, round(i + dx / (root.w + root.gap))));
+            }
+        }
+        dropped(dx) => {
+            if (root.drag-from == i && root.drag-to != i) {
+                root.send("{\"cmd\":\"move_layer\",\"from\":" + s.index + ",\"to\":" + root.drag-to + "}");
+            }
+            root.drag-from = -1;
+            root.drag-to = -1;
+        }
+    }
+    // Where the dragged strip goes: a line between strips.
+    if root.drag-from >= 0 && root.drag-to != root.drag-from: Rectangle {
+        x: 24px + (root.drag-to > root.drag-from ? root.drag-to + 1 : root.drag-to) * (root.w + root.gap) - root.gap / 2 - 2px;
+        y: 30px;
+        width: 4px;
+        height: 600px;
+        border-radius: 2px;
+        background: Palette.edit;
     }
     // Empty slots: + adds a sound to this step, or an FX. No words; the icon says it.
     for slot[k] in [root.sounds, root.slots - 1]: Pressable {
@@ -757,6 +795,9 @@ export component MixerPage inherits Rectangle {
         height: 104px;
         title: "ENGINE";
         icon: "engine";
+        TouchArea {
+            clicked => { root.open-engine(); }
+        }
         for r[i] in [
             { icon: "load", label: "", value: root.load-pct + "%", warn: root.load-pct >= 70, fill: root.load-pct / 100 },
             // Late: blocks a plugin missed (a gap in one sound), shown beside the dropouts once there are any.

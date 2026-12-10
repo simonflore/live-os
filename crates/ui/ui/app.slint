@@ -13,19 +13,66 @@ import { Icon } from "icons.slint";
 import { ArpTab, ArpHoldStrip, ArpStep, ArpPatternItem, ArpTrackItem } from "arp.slint";
 import { PartsTab, PartLaneItem } from "parts.slint";
 import { MixerPage, StripItem } from "mixer.slint";
+import { HelpOverlay, HelpTopic } from "help.slint";
+import { PlayPage } from "play.slint";
 import { LibrarySheet, LibItem } from "library.slint";
 import { SetupsSheet, SetupRow } from "setups.slint";
+import { EngineSheet, EngineHostRow, EngineCoreRow } from "engine.slint";
 import { SamplesSheet, SampleSource, SampleEntry, SliceItem, SampleEdit } from "samples.slint";
 import { S4Panel, S4Opt, S4Group, S4Bar, S4Slider, S4Row, S4Cell, S4Tile, S4Sect, S4Mark, S4Op, Lq, LqBack, LqCaption, LqPedal, LqAdd, LqKey, LqKnob } from "s4panel.slint";
 export { S4Opt, S4Group, S4Bar, S4Slider, S4Row, S4Cell }
 export { Pointer, Palette }
-import { SoundStep, MidiDevItem, PatchItem, WifiNet, StepCell, Row, ChordItem, LayerItem, MorphItem, KnobItem, SectionChip, FxPedal, FxType, FxFamily, SendItem, PluginItem, PresetItem, PanelDraw, PanelZone, StoreItem } from "types.slint";
-export { SoundStep, MidiDevItem, PatchItem, WifiNet, StepCell, Row, ChordItem, LayerItem, MorphItem, KnobItem, SectionChip, FxPedal, FxType, FxFamily, SendItem, PluginItem, PresetItem, PanelDraw, PanelZone, StoreItem }
+import { SoundStep, MidiDevItem, MapItem, PatchItem, WifiNet, StepCell, Row, ChordItem, LayerItem, MorphItem, KnobItem, SectionChip, FxPedal, FxType, FxFamily, SendItem, PluginItem, PresetItem, PanelDraw, PanelZone, StoreItem } from "types.slint";
+export { SoundStep, MidiDevItem, MapItem, PatchItem, WifiNet, StepCell, Row, ChordItem, LayerItem, MorphItem, KnobItem, SectionChip, FxPedal, FxType, FxFamily, SendItem, PluginItem, PresetItem, PanelDraw, PanelZone, StoreItem }
 import { Badge, KeyCap, Button, MidiField, IconButton, Keyboard, Swipe, Light, Meter, Knob, PerformTile, Keys, RowView, LayerRow, SendFader, FxRow } from "widgets.slint";
 
 export component App inherits Window {
     // 0 Perform, 1 Setlist, 2 Sound, 3 Mixer
     in-out property <int> page;
+    // Help (src/help.rs, ui/help.slint): the "?" key in the top bar. Its words for the screen up
+    // now, by `help-context`; a topic picked (-1: the overview); an MPC control pressed meanwhile.
+    in-out property <bool> help-open;
+    // The top bar's ? key shown (Settings; on by default, owner 2026-12-10).
+    in property <bool> help-key: true;
+    in property <string> help-title;
+    in property <string> help-lead;
+    in property <[HelpTopic]> help-topics;
+    in-out property <int> help-at: -1;
+    in-out property <bool> help-hand-on;
+    in property <HelpTopic> help-hand;
+    callback help-load(string);
+    // Which help file the screen up now has: the window on top first. A new window gets an id
+    // here and a file in crates/ui/help/ (the help_coverage test holds both to it).
+    out property <string> help-context: root.library-open ? "library"
+        : root.store-open ? "store"
+        : root.s4-open ? "s4-" + root.s4-kind
+        : root.panel-open ? "panel"
+        : root.save-open ? "save"
+        : root.bank-open ? "bank"
+        : root.presets-open ? "presets"
+        : root.picker-open ? "picker"
+        : root.touch-open ? "touch"
+        : root.wifi-open ? "wifi"
+        : root.engine-open ? "engine"
+        : root.setups-open ? "setups"
+        : root.feedback-open ? "feedback"
+        : root.midi-open ? (root.rig-tab == 1 ? "rig-pc" : root.rig-dev >= 0 && root.rig-dev < root.midi-devs.length ? "rig-device" : "rig")
+        : root.same-open ? "same-as"
+        : root.rename-open ? "rename"
+        : root.samples-open ? (root.samples-tab == 1 ? "samples-chop" : root.samples-tab == 2 ? "samples-clean" : root.samples-tab == 3 ? "samples-send" : "samples-import")
+        : root.mixer-open ? "mixer"
+        : root.fx-open ? (root.editing-rack >= 0 ? "chain" : "fx")
+        : root.pedals-open ? "settings"
+        : root.page == 1 ? "setlist"
+        : root.page == 2 ? (root.chain-shown ? "chain" : root.sel-midi && root.stab == 0 ? "sound-midi" : root.stab == 1 ? "sound-keys" : root.stab == 2 ? "sound-fx" : root.stab == 3 ? "sound-arp" : "sound")
+        : root.simple ? "play"
+        : root.perform-parts && root.parts-on ? "perform-parts"
+        : "perform";
+    changed help-context => { if (root.help-open) { root.help-load(root.help-context); } }
+    changed help-open => {
+        root.send("{\"cmd\":\"help\",\"on\":" + (root.help-open ? "true" : "false") + "}");
+        if (root.help-open) { root.help-load(root.help-context); }
+    }
     // The Mixer, a sheet pulled up over whatever page is under it.
     in-out property <bool> mixer-open;
     // The sample screens (src/samples.rs), a sheet like the Mixer; its tab 0 import, 1 chop,
@@ -113,6 +160,10 @@ export component App inherits Window {
     in property <int> parts-beat;
     in property <[PartLaneItem]> part-lanes;
     in property <[string]> part-files;
+    in property <[int]> part-variations;
+    in property <int> part-variation;
+    in property <bool> parts-fill;
+    in property <bool> parts-vamp;
     in property <int> current-row;
 
     in property <string> set-name;
@@ -177,6 +228,17 @@ export component App inherits Window {
     // Setups (src/setups.rs, docs/setups.md): the whole setup to the SD card and back.
     in-out property <bool> setups-open;
     in property <[SetupRow]> setups-rows;
+    // The engine stats sheet (engine.slint): opened from the Mixer's Engine card or the header's
+    // engine warning; the engine sends its stats only while it is open.
+    in-out property <bool> engine-open;
+    in property <string> engine-summary;
+    in property <string> engine-memory;
+    in property <bool> engine-memory-low;
+    in property <[EngineCoreRow]> engine-cores;
+    in property <[EngineHostRow]> engine-hosts;
+    changed engine-open => {
+        root.send("{\"cmd\":\"engine_stats\",\"open\":" + (root.engine-open ? "true" : "false") + "}");
+    }
     in property <string> setups-target;
     in-out property <string> setups-name;
     in-out property <bool> setups-samples: true;
@@ -248,12 +310,19 @@ export component App inherits Window {
     // The aux keyboard (Settings), whether it is plugged in, whether the step has layers it
     // plays, and Keys → Aux (the MPC's keys play those layers; not saved).
     in property <bool> keys-as-aux;
+    // The MPC's keys play the aux sounds (16 LEVELS), and whether a KEYS keyboard put them there.
+    in property <bool> keybed-aux;
+    in property <bool> keybed-auto;
     // The Rig page: MIDI devices and their roles; devices the step needs that are missing.
     in property <[MidiDevItem]> midi-devs;
     in property <string> midi-missing;
     in-out property <bool> midi-open;
     in-out property <int> rig-tab;
     in-out property <int> rig-pc-page;
+    // The device whose sheet is open on the Rig page (-1: the list), and its learned controls.
+    in-out property <int> rig-dev: -1;
+    in-out property <int> rig-map-page;
+    in property <[MapItem]> dev-maps;
     in property <bool> follow-pc;
     in property <[PatchItem]> patches;
     in property <bool> layer-aux-keys;
@@ -324,6 +393,19 @@ export component App inherits Window {
     in-out property <bool> fx-open;
     // Scenes in use (Settings): the mixer shows each sound's II button.
     in property <bool> scenes;
+    // Simple mode (docs/simple-mode.md): page 0 is Play, and the footer has Play, Notes, Songs,
+    // Settings and Full only. `notes`: Play shows the song's chords (kept per song by the engine).
+    in property <bool> simple;
+    in property <bool> notes;
+    // Play: the picked sound is open on its Q-Links (a touch on one, or a tap on its row).
+    in-out property <bool> play-open;
+    in property <[KnobItem]> play-knobs;
+    in property <[ChordItem]> play-chords;
+    in property <bool> play-chords-cut;
+    in property <string> play-next-title;
+    in property <string> play-next-detail;
+    in property <string> browse-name;
+    in property <[string]> play-extras;
     in property <[string]> pedals;
     in property <string> pedal-learning;
     in property <[float]> eq: [0, 0, 0];
@@ -404,6 +486,15 @@ export component App inherits Window {
     in-out property <int> bank-tab;
     in-out property <int> bank-confirm: -1;
     callback load-preset(int, string);
+    // Going through presets one by one (Cmd::TryPresets): tab, letter ("" any), from ("" first).
+    callback try-presets(int, string, string);
+    // The preset being tried ("" not trying), where it came from, its sounds, "12 / 370", its tab.
+    in property <string> trying-name;
+    in property <string> trying-from;
+    in property <string> trying-sounds;
+    in property <string> trying-count;
+    in property <int> trying-tab;
+    in property <string> trying-letter;
     callback bank-refresh();
     // Saving to the library (2026-12-09): the preset the selected sound and the step came
     // from, whether changed since, and the names offered for a new one. Tabs as the bank's: 0 the
@@ -423,6 +514,21 @@ export component App inherits Window {
     callback update-preset(int);
     // Slint strings have no slicing: the last character goes in Rust.
     callback save-erase();
+    // Naming a sound (docs/simple-mode.md, free slots): the sheet over the page, its name typed
+    // on the screen keyboard. Rust sends it (`rename`), quoted.
+    in property <bool> play-fx;
+    in property <string> play-fx-line;
+    in-out property <bool> rename-open;
+    // A sound on the Sound page dragged by its grip, and the place it would go.
+    property <int> slot-drag: -1;
+    property <int> slot-to: -1;
+    in-out property <int> rename-layer;
+    in-out property <string> rename-name;
+    // The name the sheet opened with: Done on it unchanged sends nothing, so a sound that follows
+    // its plugin's name stays that way (2026-12-10: it stored the plugin's name as its own).
+    in-out property <string> rename-from;
+    callback rename(int, string);
+    callback rename-erase();
     in-out property <bool> confirm-remove;
     // The selected sound's panel: whether its plugin has one, whether it is open, its pages and
     // the current one, what it draws, where a touch turns it, and the current Q-Link frame.
@@ -508,7 +614,8 @@ export component App inherits Window {
     background: Palette.bg;
     default-font-family: Type.face;
 
-    property <int> shown: root.samples-open ? 4 + root.samples-tab : (root.mixer-open ? 3 : root.page);
+    // What is up: a page, or the Mixer or Samples sheet over it. Rust reads it for a new engine.
+    out property <int> shown: root.samples-open ? 4 + root.samples-tab : (root.mixer-open ? 3 : root.page);
     changed page => { root.page-shown(root.shown); root.close-panel(); }
     changed mixer-open => { root.page-shown(root.shown); if (root.mixer-open) { root.close-panel(); } }
     changed samples-open => { root.page-shown(root.shown); if (root.samples-open) { root.close-panel(); } }
@@ -536,6 +643,8 @@ export component App inherits Window {
         root.presets-open = false;
         root.bank-open = false;
         root.bank-confirm = -1;
+        root.save-open = false;
+        root.rename-open = false;
         root.touch-open = false;
         root.midi-open = false;
         root.wifi-open = false;
@@ -544,6 +653,7 @@ export component App inherits Window {
             root.setups-open = false;
         }
         root.library-open = false;
+        root.engine-open = false;
         root.same-open = false;
         root.store-open = false;
         root.confirm-remove = false;
@@ -589,17 +699,32 @@ export component App inherits Window {
             height: 2px;
             background: cell.state == 1 ? Palette.amber : Palette.kind(cell.kind).transparentize(cell.state == 0 ? 70% : 15%);
         }
+        // Left to right (owner, 2026-12-10: the bar was crowded): the song, then a status capsule
+        // only while something needs a look, key and tempo in one readout, a small ? key, the
+        // main out and Panic. Calm, the song name gets the room.
+        property <bool> warn-set: !root.set-ok;
+        property <bool> warn-engine: !root.engine-ok || root.engine-warn;
+        property <bool> warn-midi: root.midi-missing != "" || root.keys-as-aux;
+        property <int> warns: (warn-set ? 1 : 0) + (warn-engine ? 1 : 0) + (warn-midi ? 1 : 0);
+        property <length> readout-x: root.help-key ? 690px : 746px;
+        property <length> status-w: warns * 96px + 8px;
+        // KEYS MAIN / AUX: shown while there is something to swap (an aux sound in the step, the
+        // keys on aux, a KEYS keyboard plugged in). A tap swaps, as 16 LEVELS does.
+        property <bool> keys-key: root.has-aux || root.keybed-aux || root.keybed-auto;
+        property <length> keys-x: readout-x - 12px - 112px;
+        property <length> status-x: (keys-key ? keys-x : readout-x) - 12px - status-w;
+        property <length> title-w: (warns > 0 ? status-x : keys-key ? keys-x : readout-x) - 36px;
         Label {
             x: 24px;
             y: 12px;
-            width: 380px;
+            width: title-w;
             text: (root.medley == "" ? root.set-line : root.set-line + "  ·  " + root.medley).to-uppercase();
             overflow: elide;
         }
         Text {
             x: 24px;
             y: 28px;
-            width: 380px;
+            width: title-w;
             height: 36px;
             text: root.song;
             font-size: 32px;
@@ -608,94 +733,27 @@ export component App inherits Window {
             overflow: elide;
             vertical-alignment: center;
         }
-        // Key
-        Rectangle {
-            x: 416px;
+        // Status: the set, the engine, the aux keyboard, each only while it needs a look, its
+        // value saying what. All well, the capsule is gone (the Mixer shows the engine's load).
+        if warns > 0: Rectangle {
+            x: status-x;
             y: 12px;
-            width: 120px;
+            width: status-w;
             height: 48px;
             border-radius: Shape.key;
             background: Palette.well;
             border-width: 1px;
-            border-color: Palette.rule;
-            Label {
-                x: 12px;
-                height: parent.height;
-                vertical-alignment: center;
-                text: "KEY";
-            }
-            Mono {
-                x: 50px;
-                width: parent.width - 60px;
-                height: parent.height;
-                vertical-alignment: center;
-                text: root.key == "" ? "–" : root.key;
-                font-size: 28px;
-                overflow: elide;
-            }
-        }
-        // Tempo and meter. The beat light waits for the clock (band sync, a later slice).
-        Rectangle {
-            x: 548px;
-            y: 12px;
-            width: 210px;
-            height: 48px;
-            border-radius: Shape.key;
-            background: Palette.well;
-            border-width: 1px;
-            border-color: Palette.rule;
-            // LED digits, the unlit segments faintly behind.
-            Readout {
-                x: 8px;
-                width: 90px;
-                height: parent.height;
-                horizontal-alignment: right;
-                // A tapped tempo shows in amber in place of the song's (TAP TEMPO, this song only).
-                text: root.tempo-tapped != "" ? root.tempo-tapped : (root.tempo == "" ? "" : root.tempo);
-                ghost: "888";
-                tone: root.tempo-tapped != "" ? Palette.amber-ink : Palette.ink;
-                font-size: 24px;
-            }
-            Label {
-                x: 106px;
-                height: parent.height;
-                vertical-alignment: center;
-                text: root.tempo-tapped != "" ? "TAP" : "BPM";
-                color: root.tempo-tapped != "" ? Palette.amber-ink : Palette.muted;
-            }
-            Mono {
-                x: 148px;
-                width: 54px;
-                height: parent.height;
-                vertical-alignment: center;
-                text: root.meter;
-                font-size: 19px;
-                font-weight: 400;
-                color: Palette.text2;
-            }
-        }
-        // Status in one capsule: the set, the engine, the aux keyboard. Calm when all is well (grey
-        // icons); colour only where something needs a look, and then its value says what.
-        Rectangle {
-            x: 770px;
-            y: 12px;
-            width: 276px;
-            height: 48px;
-            border-radius: Shape.key;
-            background: Palette.well;
-            border-width: 1px;
-            border-color: Palette.border;
-            // The list must not read load-pct: a new value would rebuild the tiles every view
-            // and the bar below would never glide (code review, 2026-12-09).
+            border-color: Palette.orange.transparentize(50%);
             for t[i] in [
-                { icon: "set", value: root.set-short, warn: !root.set-ok, off: false },
-                { icon: "engine", value: root.engine-ok ? root.engine-short : "OFF", warn: root.engine-ok && root.engine-warn, off: !root.engine-ok },
-                { icon: "midi", value: root.midi-missing != "" ? "MISSING" : root.keys-as-aux ? "K→AUX" : (root.aux-present ? "AUX" : "–"), warn: root.midi-missing != "" || root.keys-as-aux, off: root.midi-missing == "" && !root.keys-as-aux && !root.aux-present },
+                { icon: "set", value: root.set-short, on: warn-set, at: 0 },
+                { icon: "engine", value: root.engine-ok ? root.engine-short : "OFF", on: warn-engine, at: warn-set ? 1 : 0 },
+                { icon: "midi", value: root.midi-missing != "" ? "MISSING" : "K→AUX", on: warn-midi, at: (warn-set ? 1 : 0) + (warn-engine ? 1 : 0) },
             ]: Rectangle {
-                x: 10px + i * 88px;
-                width: 86px;
+                visible: t.on;
+                x: 6px + t.at * 96px;
+                width: 94px;
                 height: parent.height;
-                if i > 0: Rectangle {
+                if t.at > 0: Rectangle {
                     x: -2px;
                     y: 14px;
                     width: 1px;
@@ -708,36 +766,111 @@ export component App inherits Window {
                     width: 22px;
                     height: 22px;
                     name: t.icon;
-                    tint: t.warn ? Palette.orange : (t.off ? Palette.past : Palette.text2);
+                    tint: Palette.orange;
                 }
-                // The engine's load as a bar that glides, not a number that flickers between 6 and
-                // 7 % (2026-12-08). A warning still says what it is in words.
-                if !(i == 1 && root.engine-ok && !root.engine-warn): Mono {
+                Mono {
                     x: 32px;
                     width: parent.width - 36px;
                     height: parent.height;
                     vertical-alignment: center;
                     text: t.value;
                     font-size: 14px;
-                    color: t.warn ? Palette.orange : (t.off ? Palette.muted : Palette.text2);
+                    color: Palette.orange;
                     overflow: elide;
                 }
-                if i == 1 && root.engine-ok && !root.engine-warn: Rectangle {
-                    x: 34px;
-                    y: 20px;
-                    width: 42px;
-                    height: 8px;
-                    border-radius: 4px;
-                    background: Palette.border;
-                    Rectangle {
-                        x: 0;
-                        width: max(4px, parent.width * clamp(root.load-pct / 100, 0, 1));
-                        animate width { duration: 600ms; easing: ease-out; }
-                        height: parent.height;
-                        border-radius: 4px;
-                        background: root.load-pct >= 85 ? Palette.red : (root.load-pct >= 65 ? Palette.orange : Palette.green);
-                    }
+                // The engine's warning opens its stats.
+                if t.icon == "engine": TouchArea {
+                    clicked => { root.engine-open = true; }
                 }
+            }
+        }
+        if keys-key: Button {
+            x: keys-x;
+            y: 12px;
+            width: 112px;
+            height: 48px;
+            size: 16;
+            label: root.keybed-aux ? "KEYS AUX" : "KEYS MAIN";
+            active: root.keybed-aux;
+            accent: Palette.amber;
+            clicked => { root.send("{\"cmd\":\"keybed_aux\"}"); }
+        }
+        // Key, tempo and meter in one readout. A tapped tempo shows in amber in place of the
+        // song's (TAP TEMPO, this song only).
+        Rectangle {
+            x: readout-x;
+            y: 12px;
+            width: 300px;
+            height: 48px;
+            border-radius: Shape.key;
+            background: Palette.well;
+            border-width: 1px;
+            border-color: Palette.rule;
+            Label {
+                x: 12px;
+                height: parent.height;
+                vertical-alignment: center;
+                text: "KEY";
+            }
+            Mono {
+                x: 46px;
+                width: 66px;
+                height: parent.height;
+                vertical-alignment: center;
+                text: root.key == "" ? "–" : root.key;
+                font-size: 28px;
+                overflow: elide;
+            }
+            Rectangle {
+                x: 118px;
+                y: 12px;
+                width: 1px;
+                height: 24px;
+                background: Palette.border;
+            }
+            // LED digits, the unlit segments faintly behind.
+            Readout {
+                x: 120px;
+                width: 76px;
+                height: parent.height;
+                horizontal-alignment: right;
+                text: root.tempo-tapped != "" ? root.tempo-tapped : root.tempo;
+                ghost: "888";
+                tone: root.tempo-tapped != "" ? Palette.amber-ink : Palette.ink;
+                font-size: 24px;
+            }
+            Label {
+                x: 202px;
+                height: parent.height;
+                vertical-alignment: center;
+                text: root.tempo-tapped != "" ? "TAP" : "BPM";
+                color: root.tempo-tapped != "" ? Palette.amber-ink : Palette.muted;
+            }
+            Mono {
+                x: 242px;
+                width: 52px;
+                height: parent.height;
+                vertical-alignment: center;
+                text: root.meter;
+                font-size: 19px;
+                font-weight: 400;
+                color: Palette.text2;
+            }
+        }
+        // Help: what the screen up now is, which key does what (Ours, 2026-12-10, for testers).
+        // A small key, lit white while open; Settings can hide it.
+        if root.help-key: IconButton {
+            x: 1002px;
+            y: 12px;
+            width: 44px;
+            height: 48px;
+            icon: "help";
+            accent: Palette.nav;
+            active: root.help-open;
+            clicked => {
+                root.help-at = -1;
+                root.help-hand-on = false;
+                root.help-open = !root.help-open;
             }
         }
         // The main out and Panic, at the right hand of the top bar on every page, over any sheet
@@ -783,8 +916,50 @@ export component App inherits Window {
         }
     }
 
+    // ---------------------------------------------------------------- Play (simple mode)
+    if root.page == 0 && root.simple: PlayPage {
+        x: 0;
+        y: 72px;
+        width: parent.width;
+        height: 664px;
+        layers: root.layers;
+        selected: root.selected;
+        knobs: root.play-knobs;
+        open <=> root.play-open;
+        steps: root.steps;
+        chords: root.play-chords;
+        chords-cut: root.play-chords-cut;
+        notes: root.notes;
+        next-title: root.play-next-title;
+        next-detail: root.play-next-detail;
+        shared-from: root.shared-from;
+        browse: root.browse-name;
+        extras: root.play-extras;
+        key-count: root.key-count;
+        pick(i) => { root.send("{\"cmd\":\"select_layer\",\"layer\":" + i + "}"); }
+        mute(i) => { root.send("{\"cmd\":\"layer_mute\",\"layer\":" + i + "}"); }
+        // On Play the engine knows Q4 is the level (or the delay's time on the FX row).
+        turn(k, d) => { root.send("{\"cmd\":\"knob\",\"knob\":" + k + ",\"delta\":" + d + "}"); }
+        fx-open: root.play-fx;
+        fx-line: root.play-fx-line;
+        fx(on) => { root.send(on ? "{\"cmd\":\"play_fx\",\"on\":true}" : "{\"cmd\":\"play_fx\",\"on\":false}"); }
+        rename(i) => {
+            root.rename-layer = i;
+            root.rename-name = root.layers[i].name;
+            root.rename-from = root.rename-name;
+            root.rename-open = true;
+        }
+        program(d) => { root.send("{\"cmd\":\"program\",\"delta\":" + d + "}"); }
+        goto-step(i) => { root.step(i); }
+        prev => { root.prev(); }
+        next => { root.next(); }
+        make-own => { root.send("{\"cmd\":\"own_sounds\"}"); }
+        more => { root.close-all(); root.page = 2; }
+        more-sounds => { root.close-all(); root.mixer-open = true; }
+    }
+
     // ---------------------------------------------------------------- Perform
-    if root.page == 0: Rectangle {
+    if root.page == 0 && !root.simple: Rectangle {
         x: 0;
         y: 72px;
         width: parent.width;
@@ -1103,6 +1278,10 @@ export component App inherits Window {
             beat: root.parts-beat;
             lanes: root.part-lanes;
             files: root.part-files;
+            variations: root.part-variations;
+            variation: root.part-variation;
+            fill: root.parts-fill;
+            vamp: root.parts-vamp;
             send(m) => { root.send(m); }
         }
         if root.perform-chords && !(root.perform-parts && root.parts-on) && root.chords-cut: Label {
@@ -1304,7 +1483,7 @@ export component App inherits Window {
                     height: parent.height;
                     vertical-alignment: center;
                     width: parent.width - 40px;
-                    text: (root.midi-missing != "" ? "NOT PLUGGED IN: " + root.midi-missing : root.keys-as-aux ? "KEYS → AUX" : "AUX " + (root.aux-present ? root.aux-device + " CH " + root.aux-channel : "–")) + " · IN " + root.line-text;
+                    text: (root.midi-missing != "" ? "NOT PLUGGED IN: " + root.midi-missing : root.keybed-aux ? "AUX: MPC KEYS" + (root.aux-present ? " + " + root.aux-device : "") : root.keys-as-aux ? "KEYS → AUX" : "AUX " + (root.aux-present ? root.aux-device + " CH " + root.aux-channel : "–")) + " · IN " + root.line-text;
                     color: root.midi-missing != "" || root.keys-as-aux ? Palette.amber-ink : (root.aux-present ? Palette.text2 : Palette.muted);
                     overflow: elide;
                 }
@@ -1454,7 +1633,7 @@ export component App inherits Window {
         }
         // Every sound of the step (up to 8): the list scrolls when they don't fit, and keeps the
         // selected one in view (2026-12-08: only the first six showed).
-        Flickable {
+        lf := Flickable {
             x: 24px;
             y: root.shared-from != "" ? 92px : 40px;
             width: 380px;
@@ -1472,6 +1651,48 @@ export component App inherits Window {
                 key-count: root.key-count;
                 clicked => { root.send("{\"cmd\":\"select_layer\",\"layer\":" + i + "}"); }
                 double-clicked => { root.open-plugin(i); }
+                lifted: root.slot-drag == i;
+            }
+            // Where the dragged sound goes: a line between rows.
+            if root.slot-drag >= 0 && root.slot-to != root.slot-drag: Rectangle {
+                x: 0;
+                y: (root.slot-to > root.slot-drag ? root.slot-to + 1 : root.slot-to) * 80px - 5px;
+                width: 380px;
+                height: 4px;
+                border-radius: 2px;
+                background: Palette.edit;
+            }
+        }
+        // The sounds' grips (their number column), over the list so its scrolling can't take
+        // the drag: hold one and drag it up or down to move the sound; a tap picks it.
+        if root.layers.length > 1: TouchArea {
+            x: lf.x;
+            y: lf.y;
+            width: 38px;
+            height: min(lf.height, root.layers.length * 80px + lf.viewport-y);
+            property <int> at: max(0, min(root.layers.length - 1, floor((self.pressed-y - lf.viewport-y) / 80px)));
+            mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none;
+            moved => {
+                if (self.pressed) {
+                    if (self.mouse-y - self.pressed-y > 16px || self.mouse-y - self.pressed-y < -16px || root.slot-drag >= 0) {
+                        root.slot-drag = self.at;
+                        root.slot-to = max(0, min(root.layers.length - 1, round(self.at + (self.mouse-y - self.pressed-y) / 80px)));
+                    }
+                }
+            }
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.up) {
+                    if (root.slot-drag >= 0 && root.slot-to != root.slot-drag) {
+                        root.send("{\"cmd\":\"move_layer\",\"from\":" + root.slot-drag + ",\"to\":" + root.slot-to + "}");
+                    } else if (root.slot-drag < 0) {
+                        root.send("{\"cmd\":\"select_layer\",\"layer\":" + self.at + "}");
+                    }
+                    root.slot-drag = -1;
+                    root.slot-to = -1;
+                } else if (e.kind == PointerEventKind.cancel) {
+                    root.slot-drag = -1;
+                    root.slot-to = -1;
+                }
             }
         }
         if root.layers.length == 0: Text {
@@ -1599,6 +1820,28 @@ export component App inherits Window {
                 letter-spacing: -0.5px;
                 color: Palette.text;
                 overflow: elide;
+            }
+            // A tap on the sound's name renames it; the dotted line says it can be (2026-12-10).
+            if root.editing-rack < 0 && !root.editing-insert: Rectangle {
+                x: 0;
+                y: 74px;
+                width: min(332px, title-w.preferred-width);
+                height: 2px;
+                for d in 40: Rectangle { x: d * 8px; width: 4px; visible: self.x < parent.width; background: Palette.rule; }
+            }
+            title-w := Text { visible: false; text: root.plugin-name; font-size: 32px; font-weight: 800; letter-spacing: -0.5px; }
+            if root.editing-rack < 0 && !root.editing-insert: TouchArea {
+                x: 0;
+                y: 30px;
+                width: 332px;
+                height: 48px;
+                mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none;
+                clicked => {
+                    root.rename-layer = root.selected;
+                    root.rename-name = root.layers[root.selected].name;
+                    root.rename-from = root.rename-name;
+                    root.rename-open = true;
+                }
             }
             // Presets: the wheel steps through them; here too.
             Rectangle {
@@ -2387,6 +2630,97 @@ export component App inherits Window {
         }
     }
 
+    // ---------------------------------------------------------------- trying presets one by one
+    // The preset playing on this step while going through the library (Cmd::TryPresets): the
+    // wheel, + and − (and a footswitch) move on, SHIFT+wheel to the next letter. Nothing is saved
+    // until Add to song; Done puts the step back. Ours (2026-12-10).
+    if root.trying-name != "": Rectangle {
+        x: 0;
+        y: 556px;
+        width: parent.width;
+        height: 180px;
+        background: Palette.bg;
+        border-width: 2px;
+        border-color: Palette.amber;
+        TouchArea { mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none; }
+        Label {
+            x: 24px;
+            y: 14px;
+            text: (root.trying-tab == 0 ? "TRYING STEP PRESETS" : "TRYING SOUND PRESETS") + "  ·  " + root.trying-count + "  ·  " + root.trying-letter + "  ·  NOT SAVED";
+            color: Palette.amber-ink;
+        }
+        Text { x: 24px; y: 40px; width: 560px; text: root.trying-name; font-size: 40px; font-weight: 800; color: Palette.text; overflow: elide; }
+        Text { x: 24px; y: 96px; width: 560px; text: root.trying-sounds; font-size: 17px; color: Palette.text2; overflow: elide; }
+        Text { x: 24px; y: 124px; width: 560px; text: root.trying-from; font-size: 14px; color: Palette.muted; overflow: elide; }
+        Text { x: 24px; y: 150px; width: 560px; text: root.locked ? "Wheel or + / − : next  ·  SHIFT + wheel: next letter" : "Wheel or + / − : next  ·  SHIFT + wheel: next letter  ·  push: add to song"; font-size: 13px; color: Palette.muted; }
+        Pressable {
+            x: 600px;
+            y: 30px;
+            width: 110px;
+            height: 120px;
+            border-radius: Shape.key;
+            background: Palette.card;
+            border-width: 1px;
+            border-color: Palette.border;
+            clicked => { root.send("{\"cmd\":\"try_move\",\"delta\":-1}"); }
+            Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: "◀"; font-size: 34px; color: Palette.text; }
+        }
+        Pressable {
+            x: 718px;
+            y: 30px;
+            width: 110px;
+            height: 120px;
+            border-radius: Shape.key;
+            background: Palette.card;
+            border-width: 1px;
+            border-color: Palette.border;
+            clicked => { root.send("{\"cmd\":\"try_move\",\"delta\":1}"); }
+            Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: "▶"; font-size: 34px; color: Palette.text; }
+        }
+        Button {
+            x: 846px;
+            y: 30px;
+            width: 130px;
+            height: 56px;
+            label: "List";
+            clicked => {
+                root.send("{\"cmd\":\"library\"}");
+                root.bank-tab = root.trying-tab;
+                root.bank-letter = root.trying-letter;
+                root.bank-page = 0;
+                root.bank-confirm = -1;
+                root.bank-open = true;
+                root.bank-refresh();
+            }
+        }
+        Button {
+            x: 846px;
+            y: 94px;
+            width: 130px;
+            height: 56px;
+            label: "Letter ›";
+            clicked => { root.send("{\"cmd\":\"try_letter\",\"delta\":1}"); }
+        }
+        Button {
+            x: 994px;
+            y: 30px;
+            width: 262px;
+            height: 56px;
+            label: "Add to song";
+            accent: Palette.amber;
+            visible: !root.locked;
+            clicked => { root.send("{\"cmd\":\"try_keep\"}"); }
+        }
+        Button {
+            x: 994px;
+            y: 94px;
+            width: 262px;
+            height: 56px;
+            label: "Done";
+            clicked => { root.send("{\"cmd\":\"try_end\"}"); }
+        }
+    }
+
     // ---------------------------------------------------------------- my presets: the library
     // Step presets (a whole step's sounds and FX) and sound presets (one sound), saved from here
     // or by Claude, and imported programs (2026-12-08).
@@ -2404,7 +2738,21 @@ export component App inherits Window {
             text: root.bank-tab == 0 ? "MY PRESETS  ·  A WHOLE STEP ON STEP " + root.step-no : "MY PRESETS  ·  ADD A SOUND TO STEP " + root.step-no;
             color: Palette.amber-ink;
         }
-        Text { x: 24px; y: 36px; text: "Start from a preset"; font-size: 30px; font-weight: 800; color: Palette.text; }
+        Text { x: 24px; y: 36px; text: root.trying-name != "" ? "Jump to a preset" : "Start from a preset"; font-size: 30px; font-weight: 800; color: Palette.text; }
+        // One by one: the wheel, + and − step through them on this step; nothing is saved
+        // until Add to song (Ours, 2026-12-10).
+        if shown.length > 0 && root.trying-name == "": Button {
+            x: 330px;
+            y: 22px;
+            width: 180px;
+            label: "One by one ›";
+            accent: Palette.edit;
+            clicked => {
+                root.try-presets(root.bank-tab, root.bank-letter, root.bank-page > 0 ? shown[0].name : "");
+                root.bank-open = false;
+                root.bank-confirm = -1;
+            }
+        }
         IconButton {
             x: 520px;
             y: 16px;
@@ -2528,7 +2876,11 @@ export component App inherits Window {
                 border-width: root.bank-confirm == i ? 2px : 1px;
                 border-color: root.bank-confirm == i ? Palette.amber : Palette.border;
                 clicked => {
-                    if root.bank-tab == 0 && root.layers.length > 0 && root.bank-confirm != i {
+                    if root.trying-name != "" {
+                        root.try-presets(root.bank-tab, "", p.name);
+                        root.bank-open = false;
+                        root.bank-confirm = -1;
+                    } else if root.bank-tab == 0 && root.layers.length > 0 && root.bank-confirm != i {
                         root.bank-confirm = i;
                     } else {
                         root.load-preset(root.bank-tab, p.name);
@@ -2692,6 +3044,77 @@ export component App inherits Window {
         }
     }
 
+    // ---------------------------------------------------------------- a sound's name
+    if root.rename-open: Rectangle {
+        x: 0;
+        y: 72px;
+        width: parent.width;
+        height: 664px;
+        background: Palette.bg;
+        TouchArea { mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none; }
+        Label { x: 24px; y: 18px; text: "SOUND " + (root.rename-layer + 1) + "  ·  ITS NAME ON EVERY PAGE"; color: Palette.amber-ink; }
+        Text { x: 24px; y: 36px; text: "Name this sound"; font-size: 30px; font-weight: 800; color: Palette.text; }
+        Button {
+            x: 968px;
+            y: 14px;
+            width: 140px;
+            height: 56px;
+            label: "Cancel";
+            clicked => { root.rename-open = false; }
+        }
+        Button {
+            x: 1116px;
+            y: 14px;
+            width: 140px;
+            height: 56px;
+            label: "Done";
+            accent: Palette.amber;
+            active: true;
+            clicked => {
+                if (root.rename-name != root.rename-from) {
+                    root.rename(root.rename-layer, root.rename-name);
+                }
+                root.rename-open = false;
+            }
+        }
+        Rectangle {
+            x: 232px;
+            y: 100px;
+            width: 816px;
+            height: 64px;
+            border-radius: Shape.key;
+            background: Palette.well;
+            border-width: 1px;
+            border-color: Palette.edit;
+            Mono { x: 16px; width: parent.width - 72px; height: parent.height; vertical-alignment: center; text: root.rename-name + "▏"; font-size: 24px; overflow: elide; }
+            Pressable {
+                x: parent.width - 56px;
+                y: 4px;
+                width: 52px;
+                height: 56px;
+                border-radius: Shape.key;
+                clicked => { root.rename-name = ""; }
+                Icon { x: (parent.width - 22px) / 2; y: (parent.height - 22px) / 2; width: 22px; height: 22px; name: "close"; tint: Palette.text2; }
+            }
+        }
+        Text {
+            x: 232px;
+            y: 174px;
+            width: 816px;
+            text: "Left empty, the sound is called after its plugin again.";
+            font-size: 15px;
+            color: Palette.muted;
+        }
+        Keyboard {
+            x: 232px;
+            y: 214px;
+            width: 816px;
+            height: 426px;
+            typed(t) => { root.rename-name += t; }
+            erase => { root.rename-erase(); }
+        }
+    }
+
     // ---------------------------------------------------------------- picker: a plugin for a sound
     if root.picker-open: Rectangle {
         x: 0;
@@ -2809,6 +3232,29 @@ export component App inherits Window {
             font-size: 30px;
             font-weight: 800;
             color: Palette.text;
+        }
+        // The top bar's ? key, shown by default (owner, 2026-12-10).
+        IconButton {
+            x: 580px;
+            y: 18px;
+            width: 80px;
+            height: 56px;
+            icon: "help";
+            label: "HELP KEY";
+            active: root.help-key;
+            clicked => { root.send("{\"cmd\":\"help_key\",\"on\":" + (root.help-key ? "false" : "true") + "}"); }
+        }
+        // Simple or Full (docs/simple-mode.md): what the screen shows, never what the set holds.
+        // Lit in Simple; in Simple the footer's FULL key goes back too.
+        IconButton {
+            x: 668px;
+            y: 18px;
+            width: 80px;
+            height: 56px;
+            icon: "one";
+            label: "SIMPLE";
+            active: root.simple;
+            clicked => { root.send(root.simple ? "{\"cmd\":\"simple\",\"on\":false}" : "{\"cmd\":\"simple\",\"on\":true}"); }
         }
         // Feedback and crash reports (2026-12-10, docs/reporting.md).
         IconButton {
@@ -3182,7 +3628,10 @@ export component App inherits Window {
             width: 140px;
             height: 56px;
             label: "Done";
-            clicked => { root.midi-open = false; }
+            clicked => {
+                root.midi-open = false;
+                root.rig-dev = -1;
+            }
         }
         // Two tabs: the devices and their roles, and the program-change table (Follow PC).
         for t[j] in ["DEVICES", "PROGRAM CHANGES"]: Key {
@@ -3192,10 +3641,13 @@ export component App inherits Window {
             height: Shape.floor;
             on: root.rig-tab == j;
             tone: Palette.nav;
-            clicked => { root.rig-tab = j; }
+            clicked => {
+                root.rig-tab = j;
+                root.rig-dev = -1;
+            }
             Text { y: 6px; width: parent.width; height: parent.height - 6px; horizontal-alignment: center; vertical-alignment: center; text: t; font-size: Type.body; color: Palette.text; }
         }
-        if root.rig-tab == 0: Rectangle {
+        if root.rig-tab == 0 && root.rig-dev < 0: Rectangle {
             x: 0;
             y: 0;
             width: parent.width;
@@ -3208,11 +3660,20 @@ export component App inherits Window {
                 width: 1232px;
                 height: 66px;
                 Rectangle { y: parent.height - 1px; height: 1px; background: Palette.rule; }
+                // The name opens the device's sheet: its keys, pedal, clock and controls.
+                TouchArea {
+                    x: 0;
+                    width: 340px;
+                    clicked => {
+                        root.rig-dev = i;
+                        root.rig-map-page = 0;
+                    }
+                }
                 Text {
                     x: 0;
                     y: 6px;
                     width: 330px;
-                    text: d.name == "MIDI" ? "MIDI IN / OUT (DIN)" : d.name;
+                    text: (d.name == "MIDI" ? "MIDI IN / OUT (DIN)" : d.name) + "  ›";
                     font-size: Type.body;
                     font-weight: 700;
                     color: d.present ? Palette.text : Palette.muted;
@@ -3276,6 +3737,178 @@ export component App inherits Window {
                 height: Shape.floor;
                 clicked => { root.send("{\"cmd\":\"aux_keyboard\",\"field\":\"channel\",\"delta\":" + c + "}"); }
                 Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: c > 0 ? "CH +" : "CH −"; font-size: Type.body; color: Palette.text; }
+            }
+        }
+        // A device's sheet: a big keyboard's octave and touch, its sustain pedal, whether its
+        // clock has start/stop, and controls learned by moving them. Ours, 2026-12-10.
+        if root.rig-tab == 0 && root.rig-dev >= 0 && root.rig-dev < root.midi-devs.length: Rectangle {
+            property <MidiDevItem> d: root.midi-devs[root.rig-dev];
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            Key {
+                x: 24px;
+                y: 92px;
+                width: 160px;
+                height: Shape.floor;
+                clicked => { root.rig-dev = -1; }
+                Text { y: 6px; width: parent.width; height: parent.height - 6px; horizontal-alignment: center; vertical-alignment: center; text: "‹ DEVICES"; font-size: Type.body; color: Palette.text; }
+            }
+            Text {
+                x: 204px;
+                y: 92px;
+                width: 1050px;
+                height: Shape.floor;
+                vertical-alignment: center;
+                text: (d.name == "MIDI" ? "MIDI IN / OUT (DIN)" : d.name) + (d.present ? "" : "  ·  not plugged in");
+                font-size: Type.big;
+                font-weight: 800;
+                color: d.present ? Palette.text : Palette.muted;
+                overflow: elide;
+            }
+            if d.input: Rectangle {
+                x: 0;
+                y: 0;
+                width: 640px;
+                height: parent.height;
+                SectionLabel { x: 24px; y: 166px; width: 592px; text: "KEYBOARD  ·  FOR EVERY SOUND IT PLAYS"; }
+                Label { x: 24px; y: 190px; height: Shape.floor; vertical-alignment: center; text: "TRANSPOSE"; }
+                Readout {
+                    x: 130px;
+                    y: 190px;
+                    width: 150px;
+                    height: Shape.floor;
+                    text: d.transpose == 0 ? "0" : (d.transpose > 0 ? "+" : "") + d.transpose;
+                    horizontal-alignment: center;
+                }
+                for t[j] in [-12, -1, 1, 12]: Key {
+                    x: 290px + j * 82px;
+                    y: 190px;
+                    width: 76px;
+                    height: Shape.floor;
+                    clicked => { root.send("{\"cmd\":\"device_shape\",\"device\":\"" + d.name + "\",\"field\":\"transpose\",\"delta\":" + t + "}"); }
+                    Mono { y: 6px; width: parent.width; height: parent.height - 6px; horizontal-alignment: center; vertical-alignment: center; text: ["OCT −", "−1", "+1", "OCT +"][j]; font-size: 13px; color: Palette.text; }
+                }
+                Label { x: 24px; y: 256px; height: Shape.floor; vertical-alignment: center; text: "TOUCH"; }
+                for t[j] in ["SOFT", "NORMAL", "HARD", "FIXED"]: Key {
+                    x: 130px + j * 122px;
+                    y: 256px;
+                    width: 116px;
+                    height: Shape.floor;
+                    on: d.touch == j;
+                    tone: Palette.edit;
+                    clicked => { root.send("{\"cmd\":\"device_shape\",\"device\":\"" + d.name + "\",\"field\":\"touch_set\",\"delta\":" + j + "}"); }
+                    Mono { y: 8px; width: parent.width; height: parent.height - 8px; horizontal-alignment: center; vertical-alignment: center; text: t; font-size: 13px; color: d.touch == j ? Palette.text : Palette.muted; }
+                }
+                SectionLabel { x: 24px; y: 334px; width: 592px; text: "SUSTAIN PEDAL"; }
+                for t[j] in [{ f: "sustain_invert", t: "REVERSED", on: d.sustain-invert }, { f: "half_damper", t: "HALF-DAMPER", on: d.half-damper }]: Key {
+                    x: 24px + j * 300px;
+                    y: 358px;
+                    width: 292px;
+                    height: Shape.floor;
+                    on: t.on;
+                    tone: Palette.edit;
+                    clicked => { root.send("{\"cmd\":\"device_shape\",\"device\":\"" + d.name + "\",\"field\":\"" + t.f + "\"}"); }
+                    Mono { y: 8px; width: parent.width; height: parent.height - 8px; horizontal-alignment: center; vertical-alignment: center; text: t.t; font-size: 13px; color: t.on ? Palette.text : Palette.muted; }
+                }
+                Text {
+                    x: 24px;
+                    y: 422px;
+                    width: 592px;
+                    wrap: word-wrap;
+                    text: (d.sustain-invert ? "Down reads as up: for a pedal that works the wrong way round. " : "") + (d.half-damper ? "Half-pedalling goes through as played." : "Down or up only, for a plain footswitch.") + (d.keys ? " Splits: Touch › ZONE learns from this keyboard's keys." : "");
+                    font-size: Type.small + 1px;
+                    color: Palette.text2;
+                }
+            }
+            if d.output: Rectangle {
+                x: 0;
+                y: d.input ? 470px : 166px;
+                width: 640px;
+                height: 160px;
+                SectionLabel { x: 24px; y: 0; width: 592px; text: "CLOCK"; }
+                Key {
+                    x: 24px;
+                    y: 24px;
+                    width: 292px;
+                    height: Shape.floor;
+                    on: d.transport;
+                    tone: Palette.edit;
+                    enabled: d.clock;
+                    opacity: self.enabled ? 1 : 0.35;
+                    clicked => { root.send("{\"cmd\":\"device_shape\",\"device\":\"" + d.name + "\",\"field\":\"transport\"}"); }
+                    Mono { y: 8px; width: parent.width; height: parent.height - 8px; horizontal-alignment: center; vertical-alignment: center; text: "START / STOP"; font-size: 13px; color: d.transport ? Palette.text : Palette.muted; }
+                }
+                Text {
+                    x: 332px;
+                    y: 24px;
+                    width: 284px;
+                    height: Shape.floor;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                    text: !d.clock ? "Turn CLOCK on for this device on the list first." : (d.transport ? "Starts and stops with the song, at the setlist's tempo." : "Clock only: follows the tempo, never started or stopped.");
+                    font-size: Type.small + 1px;
+                    color: Palette.text2;
+                }
+            }
+            if d.input: Rectangle {
+                x: 640px;
+                y: 0;
+                width: 640px;
+                height: parent.height;
+                SectionLabel { x: 0; y: 166px; width: 616px; text: "CONTROLS  ·  TAP WHAT IT DOES, THEN MOVE IT"; }
+                for t[j] in [
+                    { n: "next_step", t: "NEXT STEP" }, { n: "prev_step", t: "PREV STEP" }, { n: "next_song", t: "NEXT SONG" }, { n: "prev_song", t: "PREV SONG" }, { n: "scene", t: "SCENE I/II" },
+                    { n: "rotary", t: "ROTARY" }, { n: "panic", t: "PANIC" }, { n: "perform1", t: "PERFORM Q1" }, { n: "perform2", t: "PERFORM Q2" }, { n: "perform3", t: "PERFORM Q3" },
+                    { n: "perform4", t: "PERFORM Q4" }, { n: "level1", t: "SOUND 1 LVL" }, { n: "level2", t: "SOUND 2 LVL" }, { n: "level3", t: "SOUND 3 LVL" }, { n: "level4", t: "SOUND 4 LVL" },
+                    { n: "level5", t: "SOUND 5 LVL" }, { n: "level6", t: "SOUND 6 LVL" }, { n: "level7", t: "SOUND 7 LVL" }, { n: "level8", t: "SOUND 8 LVL" }]: Key {
+                    x: mod(j, 5) * 124px;
+                    y: 190px + floor(j / 5) * 62px;
+                    width: 118px;
+                    height: Shape.floor;
+                    on: d.learning == t.n;
+                    tone: Palette.edit;
+                    enabled: d.present;
+                    opacity: self.enabled ? 1 : 0.35;
+                    clicked => { root.send("{\"cmd\":\"map_learn\",\"device\":\"" + d.name + "\",\"target\":\"" + t.n + "\"}"); }
+                    Mono { y: 8px; width: parent.width; height: parent.height - 8px; horizontal-alignment: center; vertical-alignment: center; text: t.t; font-size: 13px; color: t.n == "panic" ? Palette.act : Palette.text; }
+                }
+                SectionLabel { x: 0; y: 446px; width: 616px; text: d.learning != "" ? "MOVE A CONTROL ON THE DEVICE…" : "LEARNED"; tone: d.learning != "" ? Palette.edit : Palette.label; }
+                if root.dev-maps.length == 0: Label { x: 0; y: 476px; text: "Nothing learned yet."; }
+                for m[i] in root.dev-maps: Rectangle {
+                    visible: i >= root.rig-map-page * 3 && i < root.rig-map-page * 3 + 3;
+                    x: 0;
+                    y: 470px + (i - root.rig-map-page * 3) * 62px;
+                    width: 616px;
+                    height: 62px;
+                    Rectangle { y: parent.height - 1px; height: 1px; background: Palette.rule; }
+                    Mono { x: 0; width: 200px; height: parent.height; vertical-alignment: center; text: m.control; font-size: 13px; color: Palette.text2; overflow: elide; }
+                    Text { x: 200px; width: 230px; height: parent.height; vertical-alignment: center; text: m.target; font-size: Type.body; font-weight: 700; color: Palette.text; overflow: elide; }
+                    Key {
+                        x: 496px;
+                        y: 3px;
+                        width: 120px;
+                        height: Shape.floor;
+                        clicked => { root.send("{\"cmd\":\"map_remove\",\"device\":\"" + m.device + "\",\"row\":" + m.row + "}"); }
+                        Mono { y: 8px; width: parent.width; height: parent.height - 8px; horizontal-alignment: center; vertical-alignment: center; text: "REMOVE"; font-size: 13px; color: Palette.act; }
+                    }
+                }
+                // Three rows a page.
+                if root.dev-maps.length > 3: Rectangle {
+                    x: 0;
+                    y: 438px;
+                    width: 616px;
+                    height: 0;
+                    for s[j] in [-1, 1]: Key {
+                        x: 456px + j * 84px;
+                        y: -20px;
+                        width: 76px;
+                        height: Shape.floor;
+                        clicked => { root.rig-map-page = max(0, min(ceil(root.dev-maps.length / 3) - 1, root.rig-map-page + s)); }
+                        Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: s > 0 ? "▼" : "▲"; font-size: Type.body; color: Palette.text; }
+                    }
+                }
             }
         }
         // Follow PC: program changes from a controller (a pedal board, a setlist app, the aux
@@ -4221,7 +4854,7 @@ export component App inherits Window {
             y: 0;
             background: Palette.border;
         }
-        IconButton {
+        if !root.simple: IconButton {
             x: 24px;
             y: 4px;
             width: 96px;
@@ -4232,7 +4865,7 @@ export component App inherits Window {
             active: root.page == 0 && !root.pedals-open && !root.fx-open;
             clicked => { root.close-all(); root.page = 0; }
         }
-        IconButton {
+        if !root.simple: IconButton {
             x: 128px;
             y: 4px;
             width: 96px;
@@ -4243,7 +4876,7 @@ export component App inherits Window {
             active: root.page == 2 && !root.pedals-open && !root.fx-open;
             clicked => { root.close-all(); root.page = 2; }
         }
-        IconButton {
+        if !root.simple: IconButton {
             x: 232px;
             y: 4px;
             width: 96px;
@@ -4254,7 +4887,7 @@ export component App inherits Window {
             active: root.fx-open;
             clicked => { if (root.fx-open) { root.close-all(); } else { root.close-all(); root.fx-open = true; } }
         }
-        IconButton {
+        if !root.simple: IconButton {
             x: 336px;
             y: 4px;
             width: 96px;
@@ -4266,7 +4899,7 @@ export component App inherits Window {
             clicked => { if (root.pedals-open) { root.close-all(); } else { root.close-all(); root.pedals-open = true; } }
         }
         // Samples: import, chop, clean and send to pads (docs/samples.md).
-        IconButton {
+        if !root.simple: IconButton {
             x: 440px;
             y: 4px;
             width: 96px;
@@ -4275,6 +4908,44 @@ export component App inherits Window {
             label: "SAMPLES";
             active: root.samples-open;
             clicked => { if (root.samples-open) { root.close-all(); } else { root.close-all(); root.samples-open = true; } }
+        }
+        // Simple mode: Play and its Notes view, Songs, Settings; FULL at the right hand.
+        for b[i] in [
+            { icon: "perform", label: "PLAY", on: root.page == 0 && !root.notes && !root.pedals-open },
+            { icon: "note", label: "NOTES", on: root.page == 0 && root.notes && !root.pedals-open },
+            { icon: "setlist", label: "SONGS", on: root.page == 1 && !root.pedals-open },
+            { icon: "global", label: "SETTINGS", on: root.pedals-open },
+        ]: IconButton {
+            x: 24px + i * 104px;
+            y: 4px;
+            width: 96px;
+            height: 56px;
+            visible: root.simple;
+            icon: b.icon;
+            label: b.label;
+            accent: Palette.nav;
+            active: b.on;
+            clicked => {
+                if (i == 3) {
+                    if (root.pedals-open) { root.close-all(); } else { root.close-all(); root.pedals-open = true; }
+                } else {
+                    root.close-all();
+                    root.page = i == 2 ? 1 : 0;
+                    if (i < 2 && root.notes != (i == 1)) {
+                        root.send("{\"cmd\":\"notes\",\"on\":" + (i == 1 ? "true" : "false") + "}");
+                    }
+                }
+            }
+        }
+        if root.simple: IconButton {
+            x: 1160px;
+            y: 4px;
+            width: 96px;
+            height: 56px;
+            icon: "grid";
+            label: "FULL";
+            accent: Palette.nav;
+            clicked => { root.close-all(); root.send("{\"cmd\":\"simple\",\"on\":false}"); }
         }
         Text {
             x: 548px;
@@ -4323,7 +4994,7 @@ export component App inherits Window {
         }
         // The Mixer is a sheet over any page, not a page: its button sits apart from the pages
         // (2026-12-08), at the right hand, under the out meter (2026-12-09).
-        IconButton {
+        if !root.simple: IconButton {
             x: 1160px;
             y: 4px;
             width: 96px;
@@ -4338,8 +5009,8 @@ export component App inherits Window {
 
     // ---------------------------------------------------------------- edge swipes between pages
     // In from the right edge: the next page (Perform, Sound, Setlist); in from the left: back.
-    property <bool> edges-free: !root.library-open && !root.setups-open && !root.bank-open && !root.save-open && !root.mixer-open && !root.samples-open && !root.pedals-open && !root.fx-open && !root.picker-open && !root.presets-open && !root.touch-open;
-    if root.edges-free: Swipe {
+    property <bool> edges-free: !root.engine-open && !root.library-open && !root.rename-open && !root.setups-open && !root.bank-open && !root.save-open && !root.mixer-open && !root.samples-open && !root.pedals-open && !root.fx-open && !root.picker-open && !root.presets-open && !root.touch-open;
+    if root.edges-free && !root.simple: Swipe {
         x: 0;
         y: 72px;
         width: 18px;
@@ -4347,7 +5018,7 @@ export component App inherits Window {
         direction: 3;
         swiped => { root.close-all(); root.page = root.page == 1 ? 2 : 0; }
     }
-    if root.edges-free: Swipe {
+    if root.edges-free && !root.simple: Swipe {
         x: parent.width - 18px;
         y: 72px;
         width: 18px;
@@ -4896,6 +5567,7 @@ export component App inherits Window {
             add-sound => { root.mixer-open = false; root.page = 2; root.picker-replace = false; root.picker-open = true; }
             add-fx => { root.mixer-open = false; root.fx-open = true; }
             open-sound(i) => { root.open-plugin(i); }
+            open-engine => { root.engine-open = true; }
             scenes: root.scenes;
         }
         Rectangle {
@@ -5041,6 +5713,19 @@ export component App inherits Window {
         close => { root.setups-open = false; }
     }
 
+    if root.engine-open: EngineSheet {
+        x: 0;
+        y: 72px;
+        width: parent.width;
+        height: 664px;
+        summary: root.engine-summary;
+        memory: root.engine-memory;
+        memory-low: root.engine-memory-low;
+        cores: root.engine-cores;
+        hosts: root.engine-hosts;
+        close => { root.engine-open = false; }
+    }
+
     // ---------------------------------------------------------------- crash reports, asked once
     // The first start of a build that can send reports asks; nothing is sent before a yes.
     // Settings › Feedback changes the answer (2026-12-10, docs/reporting.md).
@@ -5098,6 +5783,23 @@ export component App inherits Window {
                 clicked => { root.reports-set(true); }
             }
         }
+    }
+
+    // ---------------------------------------------------------------- help, over every window
+    // The top bar stays live under it, so PANIC and the ? key stay where they are.
+    if root.help-open: HelpOverlay {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        title: root.help-title;
+        lead: root.help-lead;
+        topics: root.help-topics;
+        at <=> root.help-at;
+        hand-on: root.help-hand-on;
+        hand: root.help-hand;
+        done => { root.help-open = false; }
+        hand-off => { root.help-hand-on = false; }
     }
 
     // ---------------------------------------------------------------- power off, over everything

@@ -11,6 +11,8 @@ pub mod chords;
 pub mod control;
 pub mod demo;
 pub mod engine;
+pub mod enginestats;
+pub mod help;
 pub mod library;
 pub mod setups;
 pub mod panel;
@@ -273,29 +275,19 @@ pub fn apply(app: &App, stage: &Stage) {
     let knobs = has_perform_knobs(stage);
     app.set_show_perform_knobs(knobs);
     let lay = chords::layout(&v.chords, CHORD_W, if knobs { CHORD_H_WITH_KNOBS } else { CHORD_H });
-    let items: Vec<ChordItem> = lay
-        .items
-        .iter()
-        .map(|p| ChordItem {
-            kind: match p.kind {
-                chords::Kind::Chords => 0,
-                chords::Kind::Section => 1,
-                chords::Kind::Comment => 2,
-                _ => 3,
-            },
-            text: s(&p.text),
-            tone: if p.kind == chords::Kind::Section { rig::kind::StepKind::of(&p.text).index() } else { 0 },
-            current: p.kind == chords::Kind::Section && section_is_current(&p.text, &v.cur_name),
-            in_group: p.in_group,
-            x: p.x,
-            y: p.y,
-            w: p.width,
-            size: p.size,
-        })
-        .collect();
+    let items = chord_items(&lay, &v.cur_name);
     app.set_chords(keep(app.get_chords(), items));
     app.set_chords_cut(lay.cut);
     app.set_coming(keep_rows(app.get_coming(), v.coming.iter()));
+    // Play (simple mode): the chords over the whole left column, under the steps strip when the
+    // song has more than one step; the next song, and whether a break comes first.
+    let play_h = if v.steps.len() > 1 { PLAY_CHORD_H_STEPS } else { PLAY_CHORD_H };
+    let lay = chords::layout(&v.chords, CHORD_W, play_h);
+    app.set_play_chords(keep(app.get_play_chords(), chord_items(&lay, &v.cur_name)));
+    app.set_play_chords_cut(lay.cut);
+    let (title, detail) = next_song_line(&v.coming);
+    app.set_play_next_title(s(&title));
+    app.set_play_next_detail(s(&detail));
 
     let rows = view::setlist_rows(&stage.set, stage.pos);
     app.set_current_row(rows.iter().position(|r| r.current).unwrap_or(0) as i32);
@@ -315,6 +307,194 @@ pub fn apply(app: &App, stage: &Stage) {
     app.set_band_ok(false);
     app.set_syncing(stage.syncing);
     apply_sound(app, stage.sound.as_ref());
+}
+
+/// Play's chord sheet: the left column's height under the top margin, with and without the
+/// steps strip (ui/play.slint).
+pub const PLAY_CHORD_H: f32 = 638.0;
+pub const PLAY_CHORD_H_STEPS: f32 = 566.0;
+
+fn chord_items(lay: &chords::Layout, cur_name: &str) -> Vec<ChordItem> {
+    lay.items
+        .iter()
+        .map(|p| ChordItem {
+            kind: match p.kind {
+                chords::Kind::Chords => 0,
+                chords::Kind::Section => 1,
+                chords::Kind::Comment => 2,
+                _ => 3,
+            },
+            text: s(&p.text),
+            tone: if p.kind == chords::Kind::Section { rig::kind::StepKind::of(&p.text).index() } else { 0 },
+            current: p.kind == chords::Kind::Section && section_is_current(&p.text, cur_name),
+            in_group: p.in_group,
+            x: p.x,
+            y: p.y,
+            w: p.width,
+            size: p.size,
+        })
+        .collect()
+}
+
+/// The next song in the set and its key and tempo, "after the break" when a break comes first;
+/// empty at the end of the set.
+pub fn next_song_line(coming: &[view::Row]) -> (String, String) {
+    let Some(i) = coming.iter().position(|r| r.kind == view::RowKind::Song) else { return (String::new(), String::new()) };
+    let r = &coming[i];
+    let after = coming[..i].iter().any(|r| r.kind == view::RowKind::Break);
+    let detail = match (r.detail.is_empty(), after) {
+        (_, false) => r.detail.clone(),
+        (true, true) => "after the break".into(),
+        (false, true) => format!("{} · after the break", r.detail),
+    };
+    (r.title.clone(), detail)
+}
+
+/// What a step uses that Simple mode can't edit: it plays, so Play names it.
+pub fn play_extras(v: &rig::proto::View) -> Vec<String> {
+    let mut out = Vec::new();
+    for l in &v.layers {
+        let name = layer_title(l);
+        if l.arp.is_some() {
+            out.push(format!("Arp on {name}"));
+        }
+        if !l.morphs.is_empty() {
+            out.push(format!("Morph on {name}"));
+        }
+        if let Some(m) = &l.midi_out {
+            out.push(format!("MIDI out · {}", m.device));
+        }
+        if l.insert.is_some() {
+            out.push(format!("FX chain on {name}"));
+        }
+    }
+    if v.scene > 0 {
+        out.push("Scene II".into());
+    }
+    // Three fit beside OPEN IN FULL; the rest are counted in the third.
+    if out.len() > PLAY_EXTRAS {
+        let more = out.len() - (PLAY_EXTRAS - 1);
+        out.truncate(PLAY_EXTRAS - 1);
+        out.push(format!("+{more} more"));
+    }
+    out
+}
+
+/// The engine's name for what the screen shows (ui/app.slint, `shown`): a page, or the Mixer or
+/// Samples sheet over it; page 0 is Play in Simple mode.
+pub fn screen_name(shown: i32, simple: bool) -> &'static str {
+    match shown {
+        0 if simple => "play",
+        p => ["perform", "setlist", "sound", "mixer", "samples", "chop", "clean", "send"].get(p as usize).copied().unwrap_or("perform"),
+    }
+}
+
+/// What a new engine is told is up, so its wheel, pads and Q-Links act for that screen: the
+/// sheet that is open, not the page under it.
+pub fn screen_now(app: &App, simple: bool) -> &'static str {
+    screen_name(app.get_shown(), simple)
+}
+
+/// What Play's "Also on this step" line has room for.
+pub const PLAY_EXTRAS: usize = 3;
+
+/// Play's four Q-Links: the picked sound's first three on the page shown, then its level.
+pub fn play_knobs(v: &rig::proto::View) -> Vec<KnobItem> {
+    if v.play_fx {
+        // The FX row: the engine names all four (reverb, delay, decay, time).
+        return (0..4)
+            .map(|i| {
+                let k = v.knobs.get(i).cloned().unwrap_or_default();
+                KnobItem { name: s(&k.name), display: s(&k.display), value: k.value, touched: v.touched as usize == i + 1, ..Default::default() }
+            })
+            .collect();
+    }
+    let mut out: Vec<KnobItem> = (0..3)
+        .map(|i| {
+            let k = v.knobs.get(i).cloned().unwrap_or_default();
+            KnobItem { name: s(&k.name), display: s(&k.display), value: k.value, touched: v.touched as usize == i + 1, ..Default::default() }
+        })
+        .collect();
+    let level = v.layers.get(v.selected).map(|l| l.level_db);
+    out.push(KnobItem {
+        name: s(if level.is_some() { "Level" } else { "" }),
+        display: s(&level.map(sound::level_text).unwrap_or_default()),
+        value: level.map_or(0.0, |db| ((db + 40.0) / 52.0).clamp(0.0, 1.0)),
+        touched: v.touched == 4,
+        ..Default::default()
+    });
+    out
+}
+
+/// The FX row's line at rest: how much of the lit sounds goes to the step's reverb and delay.
+pub fn play_fx_line(v: &rig::proto::View) -> String {
+    let lit: Vec<&rig::proto::LayerView> = v.layers.iter().filter(|l| !l.mute).collect();
+    let amount = |u: usize, on: bool| {
+        let sum: f32 = lit.iter().map(|l| l.sends.get(u).copied().unwrap_or(0.0)).sum();
+        let avg = if lit.is_empty() { 0.0 } else { sum / lit.len() as f32 };
+        if !on || avg <= 0.0 { "off".to_string() } else { format!("{:.0}%", avg * 100.0) }
+    };
+    format!("Reverb {}   ·   Delay {}", amount(0, v.reverb_on), amount(1, v.delay_on))
+}
+
+thread_local! {
+    /// The position Play last showed: a step change folds the open sound.
+    static PLAY_AT: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+    /// The last view's hand on Play: the Q-Link touched, the sound picked, the FX row, the value.
+    static PLAY_HAND: std::cell::Cell<Option<(u8, usize, bool, Option<f32>)>> = const { std::cell::Cell::new(None) };
+    /// The last view's song, step and sounds (their plugins), for the name sheet.
+    static RENAME_FOR: RefCell<Option<RenameFor>> = const { RefCell::new(None) };
+}
+
+type RenameFor = (usize, usize, Vec<String>);
+
+/// A new app starts with no last view: what Play and the name sheet remember is per screen.
+fn forget_last_view() {
+    PLAY_AT.with(|p| p.set(None));
+    PLAY_HAND.with(|h| h.set(None));
+    RENAME_FOR.with(|r| *r.borrow_mut() = None);
+}
+
+fn apply_play(app: &App, v: &rig::proto::View) {
+    app.set_simple(v.simple);
+    app.set_notes(v.notes);
+    app.set_browse_name(s(v.browse.as_deref().unwrap_or("")));
+    let t = v.trying.clone().unwrap_or_default();
+    app.set_trying_name(s(&t.name));
+    app.set_trying_from(s(&t.from));
+    app.set_trying_sounds(s(&t.sounds.join("  ·  ")));
+    app.set_trying_count(s(&if t.total > 0 { format!("{} / {}", t.index, t.total) } else { String::new() }));
+    app.set_trying_tab(if t.kind == "sound" { 1 } else { 0 });
+    app.set_trying_letter(s(&t.letter));
+    app.set_play_knobs(keep(app.get_play_knobs(), play_knobs(v)));
+    app.set_play_fx(v.play_fx);
+    app.set_play_fx_line(s(&play_fx_line(v)));
+    app.set_play_extras(keep(app.get_play_extras(), play_extras(v).iter().map(|e| s(e)).collect()));
+    let at = (v.song, v.step);
+    if PLAY_AT.with(|p| p.replace(Some(at))).is_some_and(|was| was != at) {
+        app.set_play_open(false);
+    }
+    // The name sheet holds only a row number: when the step or the sound in that row changes
+    // under it, Done would name another sound, so it closes (2026-12-10).
+    // Views come every 80 ms, so the last one is what the sheet was opened on.
+    let now: RenameFor = (v.song, v.step, v.layers.iter().map(|l| l.plugin.clone()).collect());
+    let was = RENAME_FOR.with(|r| r.replace(Some(now.clone())));
+    if app.get_rename_open() {
+        let l = app.get_rename_layer().max(0) as usize;
+        if was.is_some_and(|w| (w.0, w.1, w.2.len(), w.2.get(l)) != (now.0, now.1, now.2.len(), now.2.get(l))) {
+            app.set_rename_open(false);
+        }
+    }
+    // A hand on a Q-Link opens the sound it turns: a new touch, or a turn. A hand only resting
+    // there doesn't, so a tap outside folds the sound for good (2026-12-10: every view, 80 ms
+    // apart, reopened it while the engine kept `touched`).
+    let hand = (v.touched, v.selected, v.play_fx, play_knobs(v).get((v.touched as usize).wrapping_sub(1)).map(|k| k.value));
+    let before = PLAY_HAND.with(|h| h.replace(Some(hand)));
+    let new_touch = before.is_none_or(|b| b.0 != hand.0);
+    let turned = before.is_some_and(|b| (b.1, b.2) == (hand.1, hand.2) && b.3 != hand.3);
+    if v.touched != 0 && !v.layers.is_empty() && (new_touch || turned) {
+        app.set_play_open(true);
+    }
 }
 
 /// The chain the Sound page edits, as a pedalboard: the units in use, the unit a new one goes
@@ -419,6 +599,7 @@ pub fn apply_sound(app: &App, v: Option<&rig::proto::View>) {
     app.set_zone_text(s(&sel.map(sound::zone_text).unwrap_or_default()));
     app.set_mem_text(s(&v.mem_free_mb.map(|mb| format!("{:.1} GB FREE", mb as f32 / 1024.0)).unwrap_or_default()));
     app.set_mem_low(v.mem_free_mb.is_some_and(|mb| mb < 700));
+    apply_engine_stats(app, v.engine_stats.as_ref());
     app.set_touch_text(s(&sel.map(sound::touch_text).unwrap_or_default()));
     app.set_vel_lo(sel.map_or(1, |l| l.vel_lo.max(1) as i32));
     app.set_vel_hi(sel.map_or(127, |l| if l.vel_hi == 0 { 127 } else { l.vel_hi as i32 }));
@@ -466,6 +647,7 @@ pub fn apply_sound(app: &App, v: Option<&rig::proto::View>) {
     app.set_level_text(s(&sel.map(|l| sound::level_text(l.level_db)).unwrap_or_default()));
     app.set_layer_mute(sel.is_some_and(|l| l.mute));
     app.set_shared_from(s(v.shared_from.as_deref().unwrap_or("")));
+    apply_play(app, v);
     app.set_same_as(v.same_as);
     let before = SoundStep { index: -1, name: "The step before".into() };
     let steps: Vec<SoundStep> = std::iter::once(before).chain(v.sound_steps.iter().filter(|(i, _)| *i != v.step).map(|(i, n)| SoundStep { index: *i as i32, name: s(n) })).collect();
@@ -535,6 +717,8 @@ pub fn apply_sound(app: &App, v: Option<&rig::proto::View>) {
         .collect();
     app.set_perform_knobs(keep(app.get_perform_knobs(), perform));
     app.set_keys_as_aux(v.keys_as_aux);
+    app.set_keybed_aux(v.keybed_aux);
+    app.set_keybed_auto(v.keybed_auto);
     let devs: Vec<MidiDevItem> = v
         .midi_devices
         .iter()
@@ -554,10 +738,22 @@ pub fn apply_sound(app: &App, v: Option<&rig::proto::View>) {
                 ctrl: has("controller"),
                 sound: has("sound"),
                 clock: has("clock"),
+                transpose: d.shape.transpose as i32,
+                touch: rig::midi::TOUCHES.iter().position(|t| *t == d.shape.touch).unwrap_or(1) as i32,
+                sustain_invert: d.shape.sustain_invert,
+                half_damper: d.shape.half_damper,
+                transport: d.shape.transport,
+                learning: s(&d.learning),
             }
         })
         .collect();
     app.set_midi_devs(keep(app.get_midi_devs(), devs));
+    // The open device sheet's learned controls.
+    let open = usize::try_from(app.get_rig_dev()).ok().and_then(|i| v.midi_devices.get(i));
+    let maps: Vec<MapItem> = open
+        .map(|d| d.maps.iter().enumerate().map(|(i, m)| MapItem { device: s(&d.name), row: i as i32, control: s(&m.control), target: s(&m.target) }).collect())
+        .unwrap_or_default();
+    app.set_dev_maps(keep(app.get_dev_maps(), maps));
     app.set_midi_missing(s(&v.midi_missing.join(", ")));
     app.set_follow_pc(v.follow_pc);
     let patches: Vec<PatchItem> = v.patches.iter().map(|p| PatchItem { label: s(&p.label), target: s(&p.target), here: p.here, learning: p.learning }).collect();
@@ -582,6 +778,7 @@ pub fn apply_sound(app: &App, v: Option<&rig::proto::View>) {
     app.set_out_meter(sound::meter(v.out_peak));
     app.set_limiter_on(v.limiter);
     app.global::<Palette>().set_light(v.light);
+    app.set_help_key(!v.hide_help);
     app.set_learning_cc(v.learning_cc);
     app.set_pedals(keep(app.get_pedals(), v.pedals.iter().map(|p| s(p)).collect::<Vec<_>>()));
     app.set_reverb_on(v.reverb_on);
@@ -1323,6 +1520,8 @@ fn render_with(
 ) -> Result<Snapshot, PlatformError> {
     use_offscreen_platform();
     let app = App::new()?;
+    forget_last_view();
+    help::wire(&app);
     app.set_sheet_anim(0); // headless: no time passes, so no animation
     let window = WINDOW.with(|cell| cell.borrow().clone()).ok_or(PlatformError::NoPlatform)?;
     window.set_size(PhysicalSize::new(LANDSCAPE_W, LANDSCAPE_H));
@@ -1391,6 +1590,8 @@ pub fn drag_sends(
     use slint::platform::{PointerEventButton, WindowEvent};
     use_offscreen_platform();
     let app = App::new()?;
+    forget_last_view();
+    help::wire(&app);
     app.set_sheet_anim(0); // headless: no time passes, so no animation
     let window = WINDOW.with(|cell| cell.borrow().clone()).ok_or(PlatformError::NoPlatform)?;
     window.set_size(PhysicalSize::new(LANDSCAPE_W, LANDSCAPE_H));
@@ -1428,6 +1629,56 @@ pub fn drag_sends(
     Ok(out)
 }
 
+/// Taps a page at each point in turn (press and release, a frame between), then returns what
+/// `read` finds on the app and every command the UI sent. `extra` sets more on the app first;
+/// `between` runs after each tap, as views from the engine arrive between taps on the unit.
+pub fn taps_then<T>(
+    stage: &Stage,
+    page: Page,
+    extra: impl Fn(&App),
+    between: impl Fn(&App, usize),
+    taps: &[(f32, f32)],
+    read: impl Fn(&App) -> T,
+) -> Result<(T, Vec<String>), PlatformError> {
+    use slint::platform::{PointerEventButton, WindowEvent};
+    use_offscreen_platform();
+    let app = App::new()?;
+    forget_last_view();
+    help::wire(&app);
+    app.set_sheet_anim(0);
+    let window = WINDOW.with(|cell| cell.borrow().clone()).ok_or(PlatformError::NoPlatform)?;
+    window.set_size(PhysicalSize::new(LANDSCAPE_W, LANDSCAPE_H));
+    apply(&app, stage);
+    set_page(&app, page);
+    extra(&app);
+    let sent = std::rc::Rc::new(RefCell::new(Vec::new()));
+    let s = sent.clone();
+    app.on_send(move |c| s.borrow_mut().push(c.to_string()));
+    app.show()?;
+    let frame = || {
+        window.draw_if_needed(|renderer| {
+            let mut scratch = vec![Rgb8Pixel::new(0, 0, 0); (LANDSCAPE_W * LANDSCAPE_H) as usize];
+            renderer.render(&mut scratch, LANDSCAPE_W as usize);
+        });
+        slint::platform::update_timers_and_animations();
+    };
+    frame();
+    for (n, &(x, y)) in taps.iter().enumerate() {
+        let position = slint::LogicalPosition::new(x, y);
+        window.dispatch_event(WindowEvent::PointerMoved { position });
+        window.dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
+        window.dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
+        window.dispatch_event(WindowEvent::PointerExited);
+        frame();
+        between(&app, n);
+        frame();
+    }
+    let out = read(&app);
+    app.hide()?;
+    let sent = sent.borrow().clone();
+    Ok((out, sent))
+}
+
 /// The rows for a list on screen, kept in the model that is already there: changed rows are replaced one by
 /// one, and the whole list only when its length changes. A fresh model makes Slint rebuild every row, which on
 /// the unit (a view every 80 ms) dropped a finger's press before its release: taps and drags were lost.
@@ -1448,6 +1699,50 @@ pub fn apply_presets(app: &App, lib: &[rig::proto::PresetView]) {
     app.set_bank_page(sh.page as i32);
     let items: Vec<PresetItem> = sh.shown.iter().map(|p| PresetItem { name: s(&p.name), sounds: s(&p.sounds.join("  ·  ")), from: s(&p.from) }).collect();
     app.set_bank_shown(keep(app.get_bank_shown(), items));
+}
+
+/// The engine stats sheet's text (`enginestats`), while the engine sends it.
+fn apply_engine_stats(app: &App, st: Option<&rig::proto::EngineStatsView>) {
+    let Some(st) = st else {
+        app.set_engine_summary(SharedString::new());
+        return;
+    };
+    app.set_engine_summary(s(&enginestats::summary(st)));
+    let (mem, low) = enginestats::memory(st);
+    app.set_engine_memory(s(&mem));
+    app.set_engine_memory_low(low);
+    let cores: Vec<EngineCoreRow> = st
+        .cores
+        .iter()
+        .map(|c| {
+            let l = enginestats::core_line(c);
+            EngineCoreRow { name: s(&l.name), hosts: s(&l.hosts), now_pct: l.now_pct as i32, now: s(&l.now), worst_pct: l.worst_pct as i32, worst: s(&l.worst), r#use: s(&l.use_) }
+        })
+        .collect();
+    app.set_engine_cores(keep(app.get_engine_cores(), cores));
+    let hosts: Vec<EngineHostRow> = st
+        .hosts
+        .iter()
+        .map(|h| {
+            let l = enginestats::host_line(h);
+            EngineHostRow {
+                name: s(&l.name),
+                core: s(&l.core),
+                playing: l.playing,
+                now_pct: l.now_pct as i32,
+                now: s(&l.now),
+                worst_pct: l.worst_pct as i32,
+                worst: s(&l.worst),
+                p99: s(&l.p99),
+                late: s(&l.late),
+                late_warn: l.late_warn,
+                mem: s(&l.mem),
+                faults: s(&l.faults),
+                faults_warn: l.faults_warn,
+            }
+        })
+        .collect();
+    app.set_engine_hosts(keep(app.get_engine_hosts(), hosts));
 }
 
 pub fn keep<T: Clone + PartialEq + 'static>(current: ModelRc<T>, rows: Vec<T>) -> ModelRc<T> {
@@ -1538,6 +1833,11 @@ fn apply_parts(app: &App, v: &rig::proto::View) {
         .collect();
     app.set_part_lanes(keep(app.get_part_lanes(), lanes));
     app.set_part_files(keep(app.get_part_files(), p.files.iter().map(|f| s(f)).collect()));
+    let vars: Vec<i32> = if v.parts.is_some() { (0..4).map(|i| p.variations.get(i).copied().unwrap_or(-1)).collect() } else { Vec::new() };
+    app.set_part_variations(keep(app.get_part_variations(), vars));
+    app.set_part_variation(p.variation);
+    app.set_parts_fill(p.fill);
+    app.set_parts_vamp(p.vamp);
 }
 
 /// What a sound is called on screen: its plugin, or for a MIDI out layer its own name ("Keys out").

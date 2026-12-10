@@ -226,10 +226,16 @@ pub enum Dropped {
     TooMany,
     /// Feedback with no text.
     Empty,
+    /// This build has nowhere to send (no DSN): nothing is kept.
+    NoDsn,
 }
 
-/// Puts a report in the outbox. Crashes and panics only with the player's yes.
+/// Puts a report in the outbox. Crashes and panics only with the player's yes, and nothing at
+/// all in a build with nowhere to send it (docs/reporting.md).
 pub fn queue(root: &Path, r: &Report) -> Result<Result<PathBuf, Dropped>, std::io::Error> {
+    if dsn(root).is_none() {
+        return Ok(Err(Dropped::NoDsn));
+    }
     if r.kind == Kind::Feedback {
         if r.what.is_empty() {
             return Ok(Err(Dropped::Empty));
@@ -499,7 +505,9 @@ pub fn answer(status: Option<u16>) -> Answer {
         Some(429) | Some(500..=599) | None => Answer::Later,
         // 401/403: a revoked key; keep the reports, a new build or report.dsn may fix it.
         Some(401) | Some(403) => Answer::Later,
-        Some(_) => Answer::Refused,
+        Some(400..=499) => Answer::Refused,
+        // Anything else is no real answer (curl's 000, a proxy's odd code): keep it, try later.
+        Some(_) => Answer::Later,
     }
 }
 
@@ -562,7 +570,15 @@ pub fn random_hex(n: usize) -> String {
 mod tests {
     use super::*;
 
+    /// A root with somewhere to send to.
     fn tmp(name: &str) -> PathBuf {
+        let d = bare(name);
+        std::fs::write(d.join("live/report.dsn"), "https://k@example.invalid/1\n").unwrap();
+        d
+    }
+
+    /// A root without a DSN.
+    fn bare(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("liveos-reports-{name}-{}", random_hex(4)));
         std::fs::create_dir_all(d.join("live")).unwrap();
         d
@@ -692,15 +708,23 @@ mod tests {
     }
 
     #[test]
-    fn without_a_dsn_nothing_is_sent() {
-        let root = tmp("nodsn");
+    fn without_a_dsn_nothing_is_queued_or_sent() {
         if option_env!("LIVEOS_REPORT_DSN").is_some() {
             return; // a release build: the built-in DSN applies
         }
-        queue(&root, &Report::new(Kind::Feedback, "mpc-ui", "hi")).unwrap().unwrap();
-        let (sent, retry) = send_pending(&root, &Unit::default(), &mut |_, _, _| panic!("no DSN, no request"));
+        // docs/reporting.md: a build with nowhere to send keeps nothing, crashes or feedback.
+        let root = bare("nodsn");
+        set_crashes(&root, true).unwrap();
+        assert_eq!(queue(&root, &crash("SIGSEGV")).unwrap(), Err(Dropped::NoDsn));
+        assert_eq!(queue(&root, &Report::new(Kind::Feedback, "mpc-ui", "hi")).unwrap(), Err(Dropped::NoDsn));
+        assert!(pending(&root).is_empty());
+        // What waits from a build that had one is kept, unsent, until one comes back.
+        let with = tmp("hadone");
+        queue(&with, &Report::new(Kind::Feedback, "mpc-ui", "hi")).unwrap().unwrap();
+        std::fs::remove_file(with.join("live/report.dsn")).unwrap();
+        let (sent, retry) = send_pending(&with, &Unit::default(), &mut |_, _, _| panic!("no DSN, no request"));
         assert_eq!((sent, retry), (0, false));
-        assert_eq!(pending(&root).len(), 1);
+        assert_eq!(pending(&with).len(), 1);
     }
 
     #[test]
@@ -714,6 +738,16 @@ mod tests {
         assert!(take_panic(&run, 77).is_none(), "the note is used once");
         let r = crash_report("lived", "safe", &signal_name(11), None);
         assert_eq!((r.kind, r.what.as_str()), (Kind::Crash, "SIGSEGV"));
+    }
+
+    #[test]
+    fn only_a_real_client_error_drops_a_report() {
+        assert_eq!(answer(Some(200)), Answer::Sent);
+        assert_eq!(answer(Some(400)), Answer::Refused);
+        assert_eq!(answer(Some(413)), Answer::Refused);
+        for s in [None, Some(0), Some(301), Some(401), Some(403), Some(429), Some(503), Some(999)] {
+            assert_eq!(answer(s), Answer::Later, "{s:?}");
+        }
     }
 
     #[test]

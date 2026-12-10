@@ -2,48 +2,68 @@
 // Copyright (C) 2026 Gigmeister
 //! Q-Link acceleration, and what a double tap brings a parameter back to.
 //!
-//! Seen (docs/HARDWARE.md): the Q-Links send relative ticks, one per message when turned slowly
-//! and larger counts when turned fast; the surface accelerates by itself. What it cannot do is
-//! go finer than one tick, and at `KNOB_STEP` a tick was too coarse to land on an exact value.
-//! Ours: a single tick that comes slowly (a careful turn) moves a fraction of a step; ticks that
-//! come quickly move a whole step each, and the surface's own multi-tick messages are left as
-//! they are, so a fast sweep still covers the range. SHIFT held is finer still and ignores speed.
+//! Seen (docs/HARDWARE.md, dumps/step2/live3-2026-12-07/midi.log): the Q-Links report every
+//! 10 ms or so, one tick per message when turned slowly and counts of 2 to 4 when turned fast.
+//! The surface accelerates by itself (its counts), but cannot go finer than one tick. Ours: how
+//! fast single ticks come, measured over the last `WINDOW_MS`, sets what each moves: a careful
+//! turn a fraction of a step (to land on 0 dB), a normal one a whole step; the surface's own
+//! counts move a whole step a tick, so a fast sweep still covers the range as before. SHIFT held
+//! is finest at any speed.
+//! Stepped parameters (a program, a choice) move by counted ticks (`Brain::nudge`), so a fine
+//! tick never rounds back to where it was.
+//! Tried first (2026-12-09): a fifth of a step for any tick 120 ms after the last, the first tick
+//! of every turn included, with no care for stepped parameters: on the unit (2026-12-10) stepped
+//! parameters never moved up and the Q-Links felt dead.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-/// A single tick this long or more after the last one on the same Q-Link is a careful turn.
-pub const SLOW_MS: f32 = 120.0;
-/// Single ticks this close together move a whole step each.
-pub const FAST_MS: f32 = 30.0;
-/// What a careful tick moves, as a share of a whole step.
-pub const FINE: f32 = 0.2;
+/// How far back a Q-Link's speed is measured.
+pub const WINDOW_MS: u64 = 250;
+/// The shortest time a speed is measured over.
+pub const MIN_SPAN_MS: f32 = 100.0;
+/// At or below this speed (ticks a second) a tick moves `FINE` of a step: a careful turn.
+pub const SLOW_RATE: f32 = 12.0;
+/// At this speed a tick moves a whole step.
+pub const NORMAL_RATE: f32 = 60.0;
+/// What a careful tick moves, as a share of a whole step (about 0.05 dB on a level).
+pub const FINE: f32 = 0.15;
 /// SHIFT held: what any tick moves, as a share of a whole step, whatever the speed.
 pub const SHIFT_FINE: f32 = 0.05;
 
-/// When each Q-Link last ticked.
+/// The ticks each Q-Link turned lately, for its speed.
 #[derive(Default)]
 pub struct Accel {
-    last: [Option<Instant>; 4],
+    recent: [Vec<(Instant, i32)>; 4],
 }
 
 impl Accel {
     /// The share of a whole step that each of `ticks` moves, for a turn of Q-Link `knob` (1..=4)
     /// that arrived at `now`.
     pub fn gain(&mut self, knob: u8, ticks: i32, now: Instant) -> f32 {
-        let Some(last) = self.last.get_mut(usize::from(knob).wrapping_sub(1)) else { return 1.0 };
-        let prev = last.replace(now);
+        let Some(r) = self.recent.get_mut(usize::from(knob).wrapping_sub(1)) else { return 1.0 };
+        let window = Duration::from_millis(WINDOW_MS);
+        // A turn back the other way starts afresh: its speed is its own.
+        r.retain(|&(t, d)| now.saturating_duration_since(t) < window && d.signum() == ticks.signum());
+        r.push((now, ticks));
         if ticks.abs() >= 2 {
             return 1.0; // the surface already says it is a fast turn
         }
-        let Some(prev) = prev else { return FINE };
-        let ms = now.saturating_duration_since(prev).as_secs_f32() * 1000.0;
-        if ms >= SLOW_MS {
-            FINE
-        } else if ms <= FAST_MS {
-            1.0
-        } else {
-            FINE + (1.0 - FINE) * (SLOW_MS - ms) / (SLOW_MS - FAST_MS)
-        }
+        // Ticks over the time they took, at least `MIN_SPAN_MS`: a turn reaches its speed within
+        // a few ticks, and a single quick pair in a careful turn does not jump to a whole step.
+        let n: i32 = r.iter().map(|&(_, d)| d.abs()).sum();
+        let span = r.first().map_or(0.0, |&(t, _)| now.saturating_duration_since(t).as_secs_f32() * 1000.0);
+        gain_at(n as f32 * 1000.0 / span.max(MIN_SPAN_MS))
+    }
+}
+
+/// What a tick moves, in whole steps, at `rate` ticks a second.
+pub fn gain_at(rate: f32) -> f32 {
+    if rate <= SLOW_RATE {
+        FINE
+    } else if rate < NORMAL_RATE {
+        FINE + (1.0 - FINE) * (rate - SLOW_RATE) / (NORMAL_RATE - SLOW_RATE)
+    } else {
+        1.0
     }
 }
 
@@ -65,46 +85,28 @@ pub fn generic_centre(name: &str, display: &str) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
-    fn ms(t: Instant, n: u64) -> Instant {
-        t + Duration::from_millis(n)
+    fn at(t: Instant, ms: u64) -> Instant {
+        t + Duration::from_millis(ms)
     }
 
     #[test]
-    fn a_careful_turn_moves_a_fraction_of_a_step() {
+    fn a_careful_turn_moves_fine_steps() {
         let mut a = Accel::default();
         let t = Instant::now();
         assert_eq!(a.gain(1, 1, t), FINE, "the first tick after a rest");
-        assert_eq!(a.gain(1, 1, ms(t, 200)), FINE);
-        assert_eq!(a.gain(1, -1, ms(t, 400)), FINE, "back the other way, as carefully");
+        assert_eq!(a.gain(1, 1, at(t, 200)), FINE, "two ticks in a quarter second");
+        assert_eq!(a.gain(1, 1, at(t, 500)), FINE);
     }
 
     #[test]
-    fn quick_ticks_move_a_whole_step() {
+    fn a_turn_picks_up_speed_within_a_few_ticks() {
+        // Single ticks 15 ms apart (seen at a brisk turn): a whole step by the sixth.
         let mut a = Accel::default();
         let t = Instant::now();
-        a.gain(2, 1, t);
-        assert_eq!(a.gain(2, 1, ms(t, 10)), 1.0);
-        assert_eq!(a.gain(2, 1, ms(t, 40)), 1.0, "30 ms apart");
-    }
-
-    #[test]
-    fn speed_in_between_blends() {
-        let mut a = Accel::default();
-        let t = Instant::now();
-        a.gain(1, 1, t);
-        let g = a.gain(1, 1, ms(t, 75)); // half way from 30 to 120 ms
-        assert!((g - (FINE + 1.0) / 2.0).abs() < 0.01, "{g}");
-        // Slower is never more.
-        let mut last = 2.0;
-        for gap in [20, 40, 60, 80, 100, 120, 200] {
-            let mut a = Accel::default();
-            a.gain(1, 1, t);
-            let g = a.gain(1, 1, ms(t, gap));
-            assert!(g <= last, "{gap} ms: {g} after {last}");
-            last = g;
-        }
+        let g: Vec<f32> = (0..6).map(|i| a.gain(2, 1, at(t, i * 15))).collect();
+        assert!(g[5] >= 1.0, "{g:?}");
+        assert!(g.windows(2).all(|w| w[1] >= w[0]), "never slower while speeding up: {g:?}");
     }
 
     #[test]
@@ -112,30 +114,38 @@ mod tests {
         let mut a = Accel::default();
         let t = Instant::now();
         assert_eq!(a.gain(3, 5, t), 1.0);
-        assert_eq!(a.gain(3, -8, ms(t, 500)), 1.0);
+        assert_eq!(a.gain(3, -8, at(t, 500)), 1.0);
     }
 
     #[test]
-    fn each_qlink_keeps_its_own_time() {
+    fn a_turn_back_starts_afresh() {
         let mut a = Accel::default();
         let t = Instant::now();
-        a.gain(1, 1, t);
-        assert_eq!(a.gain(1, 1, ms(t, 5)), 1.0);
-        assert_eq!(a.gain(4, 1, ms(t, 6)), FINE, "Q4 was at rest");
+        for i in 0..20 {
+            a.gain(1, 1, at(t, i * 10));
+        }
+        assert_eq!(a.gain(1, -1, at(t, 205)), FINE, "the other way, carefully");
+    }
+
+    #[test]
+    fn each_qlink_keeps_its_own_speed() {
+        let mut a = Accel::default();
+        let t = Instant::now();
+        for i in 0..20 {
+            a.gain(1, 1, at(t, i * 10));
+        }
+        assert_eq!(a.gain(4, 1, at(t, 200)), FINE, "Q4 was at rest");
         assert_eq!(a.gain(9, 1, t), 1.0, "no such Q-Link: left alone");
     }
 
     #[test]
-    fn a_full_sweep_still_fits_a_turn() {
-        // A careful tick is a fifth of a step, so the fine end is five times finer, and a quick
-        // sweep is as before.
-        let mut a = Accel::default();
-        let t = Instant::now();
-        let mut moved = 0.0;
-        for i in 0..200 {
-            moved += a.gain(1, 1, ms(t, i * 15));
+    fn the_speeds_blend_without_jumps() {
+        let mut last = FINE;
+        for r in 0..100 {
+            let g = gain_at(r as f32);
+            assert!(g >= last && g - last < 0.05, "{r}: {g} after {last}");
+            last = g;
         }
-        assert!(moved > 199.0, "{moved}");
     }
 
     #[test]

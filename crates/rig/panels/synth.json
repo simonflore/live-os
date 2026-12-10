@@ -1,5 +1,10 @@
 {
  "api": 1,
+ "hero": [
+  "Cutoff",
+  "Resonance",
+  "Osc Ctrl"
+ ],
  "prefixes": [
   "Synth {layer} "
  ],

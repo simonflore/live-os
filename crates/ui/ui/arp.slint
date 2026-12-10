@@ -56,11 +56,12 @@ component ArpField inherits Rectangle {
         color: root.on ? Palette.edit : Palette.text;
         overflow: elide;
     }
+    // Stage size: 60 px each way (2026-12-10: they were 55 wide).
     for d[j] in [-1, 1]: Key {
-        x: 6px + j * (parent.width - 12px) / 2;
-        y: parent.height - Shape.floor - 4px;
-        width: (parent.width - 18px) / 2;
-        height: Shape.floor;
+        x: 4px + j * (parent.width - 4px) / 2;
+        y: parent.height - 62px;
+        width: (parent.width - 12px) / 2;
+        height: 60px;
         clicked => { root.step(d); }
         Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: d > 0 ? "+" : "−"; font-size: Type.body; color: Palette.text; }
     }
@@ -123,7 +124,7 @@ export component ArpTab inherits Rectangle {
     }
     property <int> s: min(root.sel, root.lane.length - 1);
     // Where the rows under the lane start: one row of steps up to 16, two past that.
-    property <length> below: root.lane.length > 16 ? 398px : 338px;
+    property <length> below: root.lane.length > 16 ? 402px : 342px;
 
     // No arp yet: what it is and one key to add it.
     if !root.has: Rectangle {
@@ -207,8 +208,8 @@ export component ArpTab inherits Rectangle {
     ] : []: ArpField {
         x: i * 136px;
         y: 112px;
-        width: 128px;
-        height: 112px;
+        width: 132px;
+        height: 116px;
         name: f.name;
         value: f.value;
         q: f.q;
@@ -216,10 +217,10 @@ export component ArpTab inherits Rectangle {
     }
 
     // The lane: tap a step to pick it, tap it again for rest, then tie.
-    if root.has: SectionLabel { x: 0; y: 238px; width: parent.width - 440px; text: "LANE  ·  " + root.lane.length + " STEPS  ·  TAP AGAIN: REST, TIE"; }
+    if root.has: SectionLabel { x: 0; y: 242px; width: parent.width - 440px; text: "LANE  ·  " + root.lane.length + " STEPS  ·  TAP AGAIN: REST, TIE"; }
     for k[j] in root.has ? [{ label: "PATTERNS", lib: 1 }, { label: "FROM MIDI", lib: 2 }] : []: Key {
         x: parent.width - 430px + j * 140px;
-        y: 228px;
+        y: 232px;
         width: 132px;
         height: 40px;
         clicked => {
@@ -231,7 +232,7 @@ export component ArpTab inherits Rectangle {
     }
     for d[j] in root.has ? [-1, 1] : []: Key {
         x: parent.width - 140px + j * 72px;
-        y: 228px;
+        y: 232px;
         width: 66px;
         height: 40px;
         clicked => { root.edit("length", d); }
@@ -239,7 +240,7 @@ export component ArpTab inherits Rectangle {
     }
     for st[i] in root.has ? root.lane : []: Pressable {
         x: mod(i, 16) * 50.75px;
-        y: 272px + floor(i / 16) * 60px;
+        y: 276px + floor(i / 16) * 60px;
         width: 46px;
         height: 56px;
         border-radius: Shape.key;

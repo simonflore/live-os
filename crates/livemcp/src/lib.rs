@@ -29,7 +29,7 @@ find parameters, set_params to change them (values are 0..1; the answer shows th
 play_notes to hear the result, undo to take an edit back. Edits apply to the step playing now and are heard at once. status shows \
 save_mode: auto writes them two seconds later like a screen edit; manual waits for save; locked (playing live) never saves, \
 refuses save and preset writes, and drops a song's edits once the set moves to another song. goto moves the whole MPC to another step (what the \
-keybed plays changes), so ask before using it while the player may be playing. remove_sound and set_plugin cannot be undone.\n\
+keybed plays changes), so ask before using it while the player may be playing. set_plugin cannot be undone.\n\
 Beyond the sounds: set_arp (arpeggiator, list_arp_patterns), set_morph (wheel, aftertouch, pedal or Q-Link sweeps), set_perform_knob (what the Perform \
 Q-Links turn), set_step (scenes I/II, which step's sounds play), set_song (transpose, timing, swing), MIDI out layers (add_midi_out, set_midi_out), \
 midi_status/set_midi/set_patch (device roles, Follow PC and its program-change table), list_device_sounds/pick_device_sound (a device's pianos and samples) \
@@ -72,7 +72,7 @@ fn page(list: Vec<Value>, a: &Value) -> (Vec<Value>, Value) {
     let total = list.len();
     let offset = a.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
     let limit = a.get("limit").and_then(Value::as_u64).map(|l| (l as usize).clamp(1, PAGE_MAX)).unwrap_or(PAGE);
-    let end = (offset + limit).min(total);
+    let end = offset.saturating_add(limit).min(total);
     let items: Vec<Value> = list.into_iter().skip(offset).take(limit).collect();
     let next = if end < total { json!(end) } else { Value::Null };
     (items, json!({ "total": total, "offset": offset, "next_offset": next }))
@@ -132,7 +132,7 @@ fn tools() -> Vec<Tool> {
     };
     let sound_fields = props(vec![
         ("layer", int("The sound's place in the current step (0-based).")),
-        ("name", json!({ "type": "string", "description": "What the player calls it." })),
+        ("name", json!({ "type": "string", "description": "What the player calls it: 1 to 24 characters, as on the screen." })),
         ("level_db", num("Level in the mix, dB, -40..12.")),
         ("lo", int("Lowest key, MIDI note (60 = C4).")),
         ("hi", int("Highest key, MIDI note.")),
@@ -192,7 +192,7 @@ fn tools() -> Vec<Tool> {
         t("set_preset", "Loads preset `index` (from list_presets) on a plugin of the current step.", schema(with_target(props(vec![("index", int("Preset index."))])), &["index"]), true),
         t("set_sound", "Changes a sound's settings on the current step; the ones left out stay.", schema(sound_fields, &["layer"]), true),
         t("add_sound", "Adds a sound with this plugin (folder or short name from list_plugins) to the current step, full keyboard.", schema(props(vec![("plugin", json!({ "type": "string" }))]), &["plugin"]), true),
-        t("remove_sound", "Removes a sound from the current step. Cannot be undone.", schema(props(vec![("layer", int("The sound's place."))]), &["layer"]), true),
+        t("remove_sound", "Removes a sound from the current step. Undo puts it back.", schema(props(vec![("layer", int("The sound's place."))]), &["layer"]), true),
         t("set_plugin", "Puts another plugin on a sound (starting from its default sound). Cannot be undone.", schema(props(vec![("layer", int("The sound's place.")), ("plugin", json!({ "type": "string" }))]), &["layer", "plugin"]), true),
         t("set_own_fx", "Gives a sound its own FX chain (on) or takes it away.", schema(props(vec![("layer", int("The sound's place.")), ("on", json!({ "type": "boolean" }))]), &["layer", "on"]), true),
         t(
@@ -365,10 +365,12 @@ send (more messages on its step: [[status, number, value], ...], e.g. [[176, 74,
         t(
             "set_midi",
             "follow_pc: program changes coming in move the set (the program-change table). role: {device, role, on} turns a device's role on or off \
-(keys: plays what the MPC keys play; aux: the aux keyboard, one device; pedals; controller: its knobs move morphs; sound: an instrument for MIDI out layers; clock: gets the clock).",
+(keys: plays what the MPC keys play; aux: the aux keyboard, one device; pedals; controller: its knobs move morphs; sound: an instrument for MIDI out layers; clock: gets the clock). \
+keybed_aux: the MPC's own keys play the aux sounds (as the aux keyboard would) instead of the main ones; alone this is saved, with a KEYS keyboard plugged in they go to aux by themselves.",
             schema(
                 props(vec![
                     ("follow_pc", json!({ "type": "boolean" })),
+                    ("keybed_aux", json!({ "type": "boolean" })),
                     ("role", json!({ "type": "object", "properties": { "device": { "type": "string" }, "role": { "type": "string", "enum": ["keys", "aux", "pedals", "controller", "sound", "clock"] }, "on": { "type": "boolean" } }, "required": ["device", "role", "on"] })),
                 ]),
                 &[],
@@ -441,12 +443,24 @@ pub fn tool_list(read_only: bool) -> Value {
 }
 
 fn target_of(a: &Map<String, Value>) -> Result<Value, String> {
-    if let Some(r) = a.get("rack").and_then(Value::as_u64) {
+    // A rack or own_fx of the wrong type is refused: read as left out, the edit would land on
+    // the sound's plugin instead. A null is an argument left out.
+    if let Some(r) = a.get("rack").filter(|v| !v.is_null()) {
+        let r = r.as_u64().ok_or("rack is a whole number, 0 or more")?;
         return Ok(json!({ "kind": "rack", "rack": r }));
     }
     let layer = a.get("layer").and_then(Value::as_u64).ok_or("Say which sound (layer) or rack")?;
-    let own = a.get("own_fx").and_then(Value::as_bool).unwrap_or(false);
+    let own = match a.get("own_fx").filter(|v| !v.is_null()) {
+        None => false,
+        Some(v) => v.as_bool().ok_or("own_fx is true or false")?,
+    };
     Ok(json!({ "kind": if own { "insert" } else { "sound" }, "layer": layer }))
+}
+
+/// A question that only reads, so it can be asked again on a new line when the old one broke
+/// (the MPC restarted lived, or the SSH login dropped) without anything happening twice.
+pub fn retry_safe(q: &Value) -> bool {
+    q.get("ask").and_then(Value::as_str).is_some_and(|a| matches!(a, "status" | "set" | "step" | "params" | "presets" | "plugins" | "fx_types" | "library" | "preset" | "arp_patterns" | "midi" | "device_sounds"))
 }
 
 /// The control question a tool call becomes.
@@ -456,6 +470,17 @@ pub fn question(name: &str, args: &Value, read_only: bool) -> Result<Value, Stri
     let tool = tools().into_iter().find(|t| t.name == name).ok_or_else(|| format!("No tool {name}"))?;
     if read_only && tool.writes {
         return Err("live-mcp runs read-only (--read-only): no edits".into());
+    }
+    // A misspelt argument would otherwise be dropped and the call carried out without it.
+    let known = tool.schema["properties"].as_object().cloned().unwrap_or_default();
+    let unknown: Vec<&str> = a.keys().map(String::as_str).filter(|k| !known.contains_key(*k)).collect();
+    if !unknown.is_empty() {
+        let takes: Vec<&str> = known.keys().map(String::as_str).collect();
+        return Err(format!(
+            "{name} has no argument {}: nothing was done. It takes {}",
+            unknown.iter().map(|k| format!("'{k}'")).collect::<Vec<_>>().join(", "),
+            if takes.is_empty() { "none".to_string() } else { takes.join(", ") }
+        ));
     }
     let pass = |ask: &str, keys: &[&str]| {
         let mut q = Map::new();
@@ -515,7 +540,7 @@ pub fn question(name: &str, args: &Value, read_only: bool) -> Result<Value, Stri
         "add_midi_out" => json!({ "ask": "add_midi_out" }),
         "set_midi_out" => pass("set_midi_out", &["layer", "settings"]),
         "midi_status" => json!({ "ask": "midi" }),
-        "set_midi" => pass("set_midi", &["follow_pc", "role"]),
+        "set_midi" => pass("set_midi", &["follow_pc", "keybed_aux", "role"]),
         "set_patch" => pass("set_patch", &["song", "step", "program", "msb", "lsb", "channel", "device"]),
         "remove_patch" => pass("remove_patch", &["row"]),
         "list_device_sounds" => pass("device_sounds", &["layer", "category"]),
@@ -601,6 +626,23 @@ mod tests {
     }
 
     #[test]
+    fn a_huge_offset_gives_an_empty_page_not_a_crash() {
+        let (items, info) = page(vec![json!(1), json!(2)], &json!({ "offset": u64::MAX }));
+        assert!(items.is_empty());
+        assert_eq!(info["total"], 2);
+        assert_eq!(info["next_offset"], Value::Null);
+    }
+
+    #[test]
+    fn remove_sound_is_not_said_to_be_final_when_undo_puts_it_back() {
+        let list = tool_list(false);
+        let t = list["tools"].as_array().unwrap().iter().find(|t| t["name"] == "remove_sound").unwrap();
+        assert!(!t["description"].as_str().unwrap().contains("Cannot be undone"), "{}", t["description"]);
+        assert!(!INSTRUCTIONS.contains("remove_sound and set_plugin cannot be undone"));
+        assert!(INSTRUCTIONS.contains("set_plugin cannot be undone"));
+    }
+
+    #[test]
     fn initialize_and_list_tools() {
         let mut s = Server::new(Echo(vec![]), false);
         let r = s.handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-03-26" } })).unwrap();
@@ -626,10 +668,40 @@ mod tests {
         assert_eq!(s.link.0[1], json!({ "ask": "params", "filter": "decay", "target": { "kind": "rack", "rack": 0 }, "id": 2 }));
         call(&mut s, "set_fx_unit", json!({ "rack": 1, "unit": 2, "type": "Hall" }));
         assert_eq!(s.link.0[2]["kind"], "Hall");
-        call(&mut s, "set_sound", json!({ "layer": 0, "level_db": -4, "bogus": 1 }));
+        call(&mut s, "set_sound", json!({ "layer": 0, "level_db": -4 }));
         assert_eq!(s.link.0[3], json!({ "ask": "set_sound", "layer": 0, "level_db": -4, "id": 4 }));
         let r = call(&mut s, "list_params", json!({}));
         assert_eq!(r["isError"], true, "a target is needed");
+    }
+
+    #[test]
+    fn a_misspelt_argument_is_refused_by_name_not_dropped() {
+        let mut s = Server::new(Echo(vec![]), false);
+        let r = call(&mut s, "set_sound", json!({ "layer": 0, "level_bd": -4, "bogus": 1 }));
+        assert_eq!(r["isError"], true);
+        let text = r["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("level_bd") && text.contains("bogus") && text.contains("level_db"), "{text}");
+        let r = call(&mut s, "list_params", json!({ "layer": 0, "fliter": "cut" }));
+        assert_eq!(r["isError"], true);
+        assert!(s.link.0.is_empty(), "nothing reached the engine");
+    }
+
+    #[test]
+    fn a_target_of_the_wrong_type_is_refused_not_aimed_at_the_sound() {
+        let mut s = Server::new(Echo(vec![]), false);
+        let params = json!([{ "param": 0, "value": 0 }]);
+        for args in [
+            json!({ "rack": 1.5, "layer": 0, "params": params }),
+            json!({ "rack": "1", "layer": 0, "params": params }),
+            json!({ "rack": -1, "layer": 0, "params": params }),
+            json!({ "layer": 0, "own_fx": "yes", "params": params }),
+        ] {
+            let r = call(&mut s, "set_params", args.clone());
+            assert_eq!(r["isError"], true, "{args}");
+        }
+        assert!(s.link.0.is_empty(), "nothing reached the engine");
+        call(&mut s, "set_params", json!({ "rack": null, "layer": 2, "own_fx": null, "params": params }));
+        assert_eq!(s.link.0[0]["target"], json!({ "kind": "sound", "layer": 2 }), "a null is an argument left out");
     }
 
     #[test]
@@ -654,6 +726,9 @@ mod tests {
             if t.name == "play_notes" {
                 args["notes"] = json!([60]);
             }
+            // Only the tool's own arguments (any other is refused).
+            let props = t.schema["properties"].as_object().unwrap();
+            args.as_object_mut().unwrap().retain(|k, _| props.contains_key(k));
             let mut q = question(t.name, &args, false).unwrap();
             q["id"] = 1.into();
             serde_json::from_value::<rig::control::Request>(q.clone()).unwrap_or_else(|e| panic!("{}: {e} in {q}", t.name));
@@ -707,5 +782,44 @@ mod tests {
         assert_eq!((r["presets"].as_array().unwrap().len(), r["total"].clone(), r["next_offset"].clone(), r["current"].clone()), (50, json!(1739), json!(50), json!(717)));
         let r = result_of(&call(&mut s, "list_presets", json!({ "layer": 0, "filter": "papil" })));
         assert_eq!(r["presets"], json!([[717, "Papillon"]]));
+    }
+
+    #[test]
+    fn every_reading_question_is_tried_again_after_the_line_broke_and_no_edit_is() {
+        for t in tools() {
+            let props = t.schema["properties"].as_object().unwrap();
+            let args = if props.contains_key("layer") { json!({ "layer": 0 }) } else { json!({}) };
+            let mut q = question(t.name, &args, false).unwrap_or_else(|e| panic!("{}: {e}", t.name));
+            assert_eq!(retry_safe(&q), !t.writes, "{}", t.name);
+            q["id"] = 1.into();
+            if let Ok(r) = serde_json::from_value::<rig::control::Request>(q) {
+                assert_eq!(retry_safe(&json!({ "ask": serde_json::to_value(&r.ask).unwrap()["ask"] })), !r.ask.writes(), "{}: as the engine counts it", t.name);
+            }
+        }
+    }
+}
+
+/// Lived closes a control connection idle for 12 hours (`live::control::Limits::DEFAULT`).
+/// live-mcp opens a line idle for this long afresh before it asks, so an edit never meets a
+/// closed line (it could not be sent again safely).
+pub const REOPEN_AFTER_IDLE: std::time::Duration = std::time::Duration::from_secs(11 * 3600);
+
+/// Whether a line idle for `idle` is opened afresh before the next question.
+pub fn stale(idle: std::time::Duration) -> bool {
+    idle >= REOPEN_AFTER_IDLE
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_line_idle_close_to_the_engines_limit_is_opened_again() {
+        assert!(!stale(Duration::from_secs(60)));
+        assert!(!stale(Duration::from_secs(10 * 3600)));
+        assert!(stale(Duration::from_secs(11 * 3600)));
+        // Well before the engine's 12 hours, so the engine never closes it first.
+        assert!(REOPEN_AFTER_IDLE <= Duration::from_secs(12 * 3600 - 30 * 60));
     }
 }

@@ -45,6 +45,7 @@ fi
 systemctl stop acvs
 # OOMPolicy=continue: when the kernel stops a plugin host for memory, systemd must not stop all
 # of Live OS with it (seen 9 Dec: one host killed, the whole unit stopped, the screen went dark).
-systemd-run --quiet --unit=mpc-live --collect -p KillMode=mixed -p TimeoutStopSec=15 -p OOMPolicy=continue \
+# TimeoutStopSec: longer than superd's grace (30 s), which is longer than lived's save on a stop.
+systemd-run --quiet --unit=mpc-live --collect -p KillMode=mixed -p TimeoutStopSec=35 -p OOMPolicy=continue \
     "$RUN/bin/superd" "$LIVE/live.conf"
 echo "mpc-live started; logs: journalctl -u mpc-live -f"

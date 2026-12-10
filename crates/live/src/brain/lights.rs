@@ -8,8 +8,14 @@ impl Brain {
     /// Pads 1-8 show the step's layers in their colours (bright the selected one, dim the
     /// others, faint red a muted one), pads 9-16 the parameter sections (bright the current one).
     pub(super) fn pad_lights(&self, o: &mut dyn Out) {
+        if self.seq.held {
+            return self.parts_pad_lights(o);
+        }
         if self.sample_pad_lights(o) {
             return;
+        }
+        if self.screen == "play" {
+            return self.play_pad_lights(o);
         }
         if self.screen != "sound" {
             return self.step_lights(o);
@@ -57,20 +63,23 @@ impl Brain {
             (Button::Menu, false),
             (Button::TrackEdit, false),
             (Button::FullLevel, false),
-            (Button::Erase, self.erase_at.is_some()),
+            // Panic stays lit as the engine lit it at the start (HARDWARE.md: value 1 showed
+            // nothing on ERASE).
+            (Button::Erase, true),
             (Button::Rec, self.learning_cc),
             (Button::SampleEdit, self.editing_insert),
             (Button::TapTempo, self.tapped.is_some()),
             (Button::TrackMute, false),
             (Button::Copy, false),
             (Button::Sounds, self.screen == "sound"),
-            (Button::Main, self.screen == "perform"),
+            (Button::Main, self.screen == "perform" || self.screen == "play"),
             (Button::NextSeq, self.screen == "setlist"),
             (Button::Browser, false),
             (Button::NoteRepeat, self.rotary_fast),
             (Button::TcOnOff, self.on_ii()),
             (Button::Arp, self.arp_lamps().0),
             (Button::Latch, self.arp_lamps().1),
+            (Button::Levels16, self.midi.keybed_aux()),
         ] {
             o.led(Led::Button { note: button.note(), value: if on { 3 } else { 1 } });
         }

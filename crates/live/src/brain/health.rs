@@ -72,6 +72,13 @@ impl Brain {
         if self.is_insert(s) {
             return "Own FX".into();
         }
+        // A device holds whichever step's sound plays now, so it goes by its plugin, numbered
+        // when there are more of that plugin.
+        if let Some(d) = self.device_slot.iter().position(|&x| x == s).filter(|&d| d < self.devices.len()) {
+            let name = sounds::short_name(&self.devices[d]);
+            let same = self.devices.iter().filter(|p| **p == self.devices[d]).count();
+            return if same > 1 { format!("{name} {}", self.devices[..=d].iter().filter(|p| **p == self.devices[d]).count()) } else { name };
+        }
         match self.shapes.get(&s) {
             Some((plugin, _)) => sounds::short_name(plugin),
             None => format!("Slot {}", s + 1),

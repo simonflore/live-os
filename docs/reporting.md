@@ -1,7 +1,7 @@
 # Crash reports and feedback
 
 Status: 2026-12-10. Built and tested on the Mac (hardware-free tests, screenshots). Not on the unit
-yet, and no report has reached Sentry yet: the Sentry project is still to be made.
+yet, and no report has reached Sentry yet. The Sentry project `live-os` exists (10 Dec 20:35 UTC).
 
 Testers' units tell us when something crashes, and testers can type feedback in Settings and send
 it. Both go to one Sentry project when the unit is on Wi-Fi.
@@ -33,7 +33,11 @@ could in principle quote a value; it is cut at 1000 characters.
   survives a reboot and waits while offline. It never touches the network.
 - Who writes: the panic hook of every binary (`common::panic`), queued when the player said yes;
   `superd` when its engine dies by a signal, an unexpected exit or a watchdog kill; the plugin host
-  manager when a `vsthost` dies by a signal. A process that panics and aborts leaves
+  manager when a `vsthost` dies by a signal (on a thread of its own, so the restart and the
+  brain's questions never wait on the disk); the engine's brain keeper when the brain process dies
+  by a signal (the signal's name and number, thread `brain`, written once the next brain is
+  started; how long that brain lived and its log lines go to the journal only, so the same death
+  is one issue whatever its age). A process that panics and aborts leaves
   `/run/mpc-live/panic-<pid>.json` so whoever reaps it doesn't report it twice.
 - Limits: the same fault waits only once; at most 10 crash reports a day (sent or not, kept in
   `outbox/sent.log`); at most 50 files waiting (100 with feedback).
@@ -54,6 +58,10 @@ Linear issues from its side later.
 
 The DSN is not in the repository (open-sourcing is planned). It reaches a unit as
 `/storage/mpc-live-os/live/report.dsn`: `tools/release/package.sh` and `tools/boot/deploy.sh`
-copy it from `LIVEOS_REPORT_DSN` or `~/.config/mpc-live-os/report.dsn` on the Mac. A build can
+copy it from `LIVEOS_REPORT_DSN` or `~/.config/mpc-live-os/report.dsn` on the Mac. The tester
+repository's release workflow (`docs/release/release.yml`) passes the `LIVEOS_REPORT_DSN`
+repository secret; a release built without it has no `live/report.dsn` in the tarball. A build can
 also carry it from `LIVEOS_REPORT_DSN` at compile time. Without one, the consent sheet never
-shows, Settings says the build sends nowhere, and nothing is queued.
+shows, Settings says the build sends nowhere, and nothing is queued: `common::reports::queue` keeps
+no crash, panic or feedback without a DSN. Reports kept by a build that had one wait, unsent, until
+one is back.

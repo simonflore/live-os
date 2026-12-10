@@ -26,6 +26,22 @@ export struct MidiDevItem {
     ctrl: bool,
     sound: bool,
     clock: bool,
+    // Its profile (the device sheet): semitones, touch 0 soft 1 normal 2 hard 3 fixed, the
+    // sustain pedal, start/stop with the clock, the target it is learning a control for.
+    transpose: int,
+    touch: int,
+    sustain-invert: bool,
+    half-damper: bool,
+    transport: bool,
+    learning: string,
+}
+
+// A learned control of a device (the device sheet): its row among that device's.
+export struct MapItem {
+    device: string,
+    row: int,
+    control: string,
+    target: string,
 }
 
 // A row of the program-change table (Follow PC).

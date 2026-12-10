@@ -69,12 +69,55 @@ impl Brain {
         }
         st.remove_layer(sel);
         let s = slots.remove(sel);
+        self.solo.remove(&s); // a sound added next may take this slot: it must not start soloed
+        self.move_out_solos(sel, None);
         if self.drop_slot(s, h) {
             o.render(ToRender::Silence { slot: s as u8 });
         }
         self.mark = Mark::Step;
         self.edited();
         self.apply(h, o);
+    }
+
+    /// The current step's sound `from` to place `to`; the selection stays on the sound it was on.
+    pub(super) fn move_layer(&mut self, from: usize, to: usize, h: &mut dyn Hosts, o: &mut dyn Out) {
+        let Some(g) = self.song().map(|s| s.song_id.clone()) else { return };
+        let Some(src) = self.source() else { return };
+        let picked = self.selected;
+        let l = self.loaded.get_mut(&g).expect("current song is loaded");
+        let (Some(st), Some(slots)) = (l.sounds.steps.get_mut(&src), l.slots.get_mut(&src)) else { return };
+        let n = st.layers.len().min(slots.len());
+        if from >= n || from == to.min(n - 1) {
+            return;
+        }
+        let to = to.min(n - 1);
+        st.move_layer(from, to);
+        let s = slots.remove(from);
+        slots.insert(to, s);
+        self.move_out_solos(from, Some(to));
+        self.selected = if picked == from {
+            to
+        } else if from < to && picked > from && picked <= to {
+            picked - 1
+        } else if to < from && picked >= to && picked < from {
+            picked + 1
+        } else {
+            picked
+        };
+        self.mark = Mark::Step;
+        self.edited();
+        self.apply(h, o);
+        self.pad_lights(o);
+    }
+
+    /// Sound `layer` of the current step gets the name `name`; empty gives it its plugin's.
+    pub(super) fn rename_layer(&mut self, layer: usize, name: &str) {
+        let Some(g) = self.song().map(|s| s.song_id.clone()) else { return };
+        let Some(src) = self.source() else { return };
+        let Some(l) = self.loaded.get_mut(&g).and_then(|l| l.sounds.steps.get_mut(&src)).and_then(|st| st.layers.get_mut(layer)) else { return };
+        let name: String = name.trim().chars().take(24).collect();
+        l.name = if name.is_empty() { sounds::short_name(&l.plugin).to_string() } else { name };
+        self.edited();
     }
 
     pub(super) fn set_plugin(&mut self, plugin: &str, h: &mut dyn Hosts, o: &mut dyn Out) {
@@ -90,18 +133,14 @@ impl Brain {
             let before = self.cur_layers().map_or(0, |(l, _)| l.len());
             self.add_layer(plugin, h, o);
             if self.cur_layers().map_or(0, |(l, _)| l.len()) > before {
-                self.edit_layer(o, |l| {
-                    (l.lo, l.hi, l.transpose, l.level_db, l.mute, l.mute_ii) = (old.lo, old.hi, old.transpose, old.level_db, old.mute, old.mute_ii);
-                    (l.vel_lo, l.vel_hi, l.curve) = (old.vel_lo, old.vel_hi, old.curve);
-                });
+                self.edit_layer(o, |l| keep_unplugged(&old, l));
             }
             return;
         }
         let mut fresh = None;
         if let Some(l) = self.sel_layer_mut() {
-            let keep = (l.lo, l.hi, l.transpose, l.level_db, l.mute, l.mute_ii);
-            *l = Layer::new(plugin);
-            (l.lo, l.hi, l.transpose, l.level_db, l.mute, l.mute_ii) = keep;
+            let old = std::mem::replace(l, Layer::new(plugin));
+            keep_unplugged(&old, l);
             fresh = Some(l.clone());
         }
         let Some(fresh) = fresh else { return };
@@ -200,5 +239,23 @@ impl Brain {
             self.refresh(h);
             self.pad_lights(o);
         }
+    }
+}
+
+/// A sound given another plugin keeps what does not depend on the plugin: where and how it
+/// plays (zone, transpose, level, mutes, velocities, fade, sustain, pedal), what it listens to
+/// (channel, input, aux, audio in), its sends and own chain (and the morphs on them), its arp,
+/// and a name the player gave it. The sound itself, its quick page, its morphs on the plugin's
+/// parameters and its preset go: they belong to the old plugin.
+fn keep_unplugged(old: &Layer, l: &mut Layer) {
+    (l.lo, l.hi, l.transpose, l.level_db, l.mute, l.mute_ii) = (old.lo, old.hi, old.transpose, old.level_db, old.mute, old.mute_ii);
+    (l.vel_lo, l.vel_hi, l.curve, l.fade, l.sustain, l.expression) = (old.vel_lo, old.vel_hi, old.curve, old.fade, old.sustain, old.expression);
+    (l.channel, l.input, l.aux, l.aux_keys, l.audio_in) = (old.channel, old.input.clone(), old.aux, old.aux_keys, old.audio_in);
+    (l.sends, l.rack_sends, l.racks_only) = (old.sends, old.rack_sends.clone(), old.racks_only);
+    (l.insert, l.insert_kept) = (old.insert.clone(), old.insert_kept.clone());
+    l.morphs = old.morphs.iter().filter(|m| m.on != sounds::MorphOn::Sound).cloned().collect();
+    l.arp = old.arp.clone();
+    if old.name != sounds::short_name(&old.plugin) {
+        l.name = old.name.clone();
     }
 }

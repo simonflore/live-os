@@ -1,5 +1,10 @@
 {
  "api": 1,
+ "hero": [
+  "Rotary Speed",
+  "Rotary Drive",
+  "Perc On"
+ ],
  "prefixes": [
   "Organ {layer} ",
   "Rotary ",

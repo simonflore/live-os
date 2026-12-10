@@ -10,7 +10,7 @@
 // memory key keys-split warn wave reset down up sun moon scene, and the FX families: fx-reverb
 // wifi fx-delay fx-chorus fx-trem fx-amp fx-comp fx-eq fx-rotary, and for the library: library group note,
 // and for samples: usb sd tap transient grid even trim silence normalize gain fade-in fade-out
-// reverse mono stretch pads one loop undo redo snap zoom check send folder stop import
+// reverse mono stretch pads one loop undo redo snap zoom check send folder stop import, and help
 
 import { Palette } from "theme.slint";
 
@@ -103,6 +103,7 @@ export component Icon inherits Rectangle {
         : root.name == "send" ? "M4 12 H19 M13 6 L19 12 L13 18"
         : root.name == "folder" ? "M3 6 H9.5 L11.5 8.5 H21 V19 H3 Z"
         : root.name == "stop" ? "M6 6 H18 V18 H6 Z"
+        : root.name == "help" ? "M12 3 A9 9 0 1 0 12.01 3 M9.3 9.6 A2.8 2.8 0 1 1 13.3 12.1 C12.4 12.6 12 13.1 12 14.2 M12 17.3 L12 17.31"
         : "";
 
     Path {

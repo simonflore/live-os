@@ -37,7 +37,17 @@ pub(super) struct Seq {
     /// MIDI files found for an import.
     files: Vec<(std::path::PathBuf, String)>,
     stop_pressed: Option<Instant>,
+    /// TRACK MUTE is held: the pads are the parts pads (1-8 mutes, 9-12 variations, 13 fill,
+    /// 14-16 sections). `pad_used`: a pad was pressed in this hold (no Mute on release).
+    pub(super) held: bool,
+    pad_used: bool,
+    fill: bool,
+    /// NEXT SEQ is held while the parts play: they vamp.
+    pub(super) vamp: bool,
 }
+
+/// The pads' colours for parts 1-8, as the screen's part colours (`Palette.part1`..).
+const PART_RGB: [[u8; 3]; MAX_PARTS] = [[40, 70, 127], [71, 61, 127], [0, 112, 102], [77, 112, 46], [127, 47, 81], [96, 48, 127], [115, 105, 37], [92, 94, 99]];
 
 impl Brain {
     /// The current song's parts, when the sequencer is on and the song has any.
@@ -70,14 +80,19 @@ impl Brain {
             // Another song: its parts start from PLAY, never from where the last song's were.
             o.render(ToRender::PartsStop { now: true });
             self.seq.playing = false;
+            self.seq.vamp = false;
+            self.seq.fill = false;
         }
         if self.seq.told != Some((song.clone(), self.seq.gen, transpose)) {
             o.render(ToRender::Parts { addr: crate::parts::to_addr(Box::new(parts.clone())), transpose });
             self.seq.told = Some((song.clone(), self.seq.gen, transpose));
             if new_song {
-                for (p, part) in parts.list.iter().enumerate().take(MAX_PARTS) {
-                    self.seq.mute[p] = part.mute;
-                    o.render(ToRender::PartMute { part: p as u8, mute: part.mute });
+                // Every mute, past the song's parts too: one left from the last song would keep
+                // its variations from matching and mute a part added later.
+                for p in 0..MAX_PARTS {
+                    let mute = parts.list.get(p).is_some_and(|part| part.mute);
+                    self.seq.mute[p] = mute;
+                    o.render(ToRender::PartMute { part: p as u8, mute });
                 }
             }
         }
@@ -168,6 +183,143 @@ impl Brain {
         self.changed = true;
     }
 
+    /// The parts' mutes as variation bits (bit 0 part 1).
+    fn mute_bits(&self) -> u8 {
+        self.seq.mute.iter().enumerate().fold(0u8, |b, (i, &m)| if m { b | 1 << i } else { b })
+    }
+
+    /// TRACK MUTE held or let go in a song with parts: while it is held the pads are the parts
+    /// pads, whatever they were (steps, samples). A tap with no pad is TRACK MUTE as before.
+    pub(super) fn parts_hold(&mut self, down: bool, h: &mut dyn Hosts, o: &mut dyn Out) {
+        if down {
+            self.seq.held = true;
+            self.seq.pad_used = false;
+            self.message = "Parts pads: 1-8 mute · 9-12 variations (SHIFT: keep) · 13 fill · 14-16 back, again, next".into();
+        } else {
+            self.seq.held = false;
+            if self.seq.fill {
+                self.seq.fill = false;
+                o.render(ToRender::PartsFill(false));
+            }
+            if !self.seq.pad_used {
+                self.command(Cmd::Mute, h, o);
+            } else if self.message.starts_with("Parts pads") {
+                self.message.clear();
+            }
+        }
+        self.refresh_pads(false, o);
+        self.changed = true;
+    }
+
+    /// A pad while TRACK MUTE is held.
+    pub(super) fn parts_pad(&mut self, pad: u8, velocity: u8, h: &mut dyn Hosts, o: &mut dyn Out) {
+        if velocity == 0 {
+            if pad == 13 && self.seq.fill {
+                self.seq.fill = false;
+                o.render(ToRender::PartsFill(false));
+                self.pad_lights(o);
+            }
+            return;
+        }
+        self.seq.pad_used = true;
+        match pad {
+            1..=8 => self.toggle_part_mute(pad as usize - 1, o),
+            9..=12 => self.variation((pad - 9) as usize, self.shift, o),
+            13 => {
+                self.seq.fill = true;
+                o.render(ToRender::PartsFill(true));
+                self.message = "Fill".into();
+            }
+            14 => self.pedal_action(rig::pedals::Action::PrevStep, h, o),
+            15 => self.section_again(o),
+            16 => self.pedal_action(rig::pedals::Action::NextStep, h, o),
+            _ => {}
+        }
+        self.pad_lights(o);
+        self.changed = true;
+    }
+
+    /// Variation `v` (A-D): its mutes at each part's boundary; `store`: keep the mutes now as it.
+    pub(super) fn variation(&mut self, v: usize, store: bool, o: &mut dyn Out) {
+        if v >= rig::parts::VARIATIONS || self.parts().is_none() {
+            return;
+        }
+        let letter = (b'A' + v as u8) as char;
+        if store {
+            let bits = self.mute_bits();
+            let Some(g) = self.song().map(|s| s.song_id.clone()) else { return };
+            let Some(l) = self.loaded.get_mut(&g) else { return };
+            l.sounds.parts.set_variation(v, bits);
+            self.seq.gen += 1;
+            self.mark = Mark::Nothing;
+            self.edited();
+            self.tell_parts(o);
+            self.say(&format!("Variation {letter} kept"));
+            return;
+        }
+        let Some(bits) = self.parts().and_then(|p| p.variation(v)) else {
+            return self.say(&format!("Variation {letter} is empty: SHIFT + its pad keeps the mutes now"));
+        };
+        let n = self.parts().map_or(0, |p| p.list.len()).min(MAX_PARTS);
+        for p in 0..n {
+            let mute = bits & 1 << p != 0;
+            if self.seq.mute[p] != mute {
+                self.seq.mute[p] = mute;
+                o.render(ToRender::PartMute { part: p as u8, mute });
+            }
+        }
+        self.say(&format!("Variation {letter}"));
+    }
+
+    /// The step's section from its start again, at each part's boundary.
+    fn section_again(&mut self, o: &mut dyn Out) {
+        let Some(song) = self.song() else { return };
+        let Some(parts) = self.parts() else { return };
+        let now = parts.playing_at(&Self::sequence(song), self.pos.step);
+        let cue: [i16; MAX_PARTS] = std::array::from_fn(|p| match now.get(p) {
+            Some(Some(c)) => *c as i16,
+            Some(None) => -2,
+            None => -1,
+        });
+        o.render(ToRender::PartsCue(cue));
+        self.message = "Section again from the next bar".into();
+    }
+
+    /// NEXT SEQ held while the parts play: vamp (the bar just played repeats) until let go.
+    pub(super) fn vamp_button(&mut self, down: bool, o: &mut dyn Out) {
+        if down == self.seq.vamp {
+            return;
+        }
+        self.seq.vamp = down;
+        o.render(ToRender::PartsVamp(down));
+        self.message = if down { "Vamp: this bar again until NEXT SEQ is let go".into() } else { "Vamp off".into() };
+        self.changed = true;
+    }
+
+    /// The pads while TRACK MUTE is held: parts in their colours (dim when muted), the stored
+    /// variations (bright: the one the mutes match), fill, and the three section pads.
+    pub(super) fn parts_pad_lights(&self, o: &mut dyn Out) {
+        let n = self.parts().map_or(0, |p| p.list.len()).min(MAX_PARTS);
+        for p in 0..MAX_PARTS {
+            let c = PART_RGB[p];
+            let rgb = if p >= n { [0, 0, 0] } else if self.seq.mute[p] { [c[0] / 10, c[1] / 10, c[2] / 10] } else { c };
+            o.led(engine::leds::Led::Pad { index: p as u8, rgb });
+        }
+        let bits = self.mute_bits();
+        for v in 0..rig::parts::VARIATIONS {
+            let rgb = match self.parts().and_then(|p| p.variation(v)) {
+                None => [0, 0, 0],
+                Some(b) if b == bits => [110, 110, 110],
+                Some(_) => [24, 24, 24],
+            };
+            o.led(engine::leds::Led::Pad { index: 8 + v as u8, rgb });
+        }
+        o.led(engine::leds::Led::Pad { index: 12, rgb: if self.seq.fill { [127, 127, 127] } else { [40, 40, 40] } });
+        for i in 13..16u8 {
+            o.led(engine::leds::Led::Pad { index: i, rgb: [20, 20, 20] });
+        }
+    }
+
     /// The render loop's report (`lived`'s meters).
     pub fn set_parts_meters(&mut self, reports: &[u32; MAX_PARTS], beat: f64, playing: bool, running: bool) {
         if self.parts().is_none() {
@@ -194,6 +346,9 @@ impl Brain {
 
     /// A part muted or unmuted (the PARTS tab, at its boundary); not saved.
     pub(super) fn toggle_part_mute(&mut self, p: usize, o: &mut dyn Out) {
+        if p >= MAX_PARTS {
+            return; // a hand-edited song may list more parts than play
+        }
         let Some(name) = self.parts().and_then(|ps| ps.list.get(p)).map(|pt| pt.name.clone()) else { return };
         self.seq.mute[p] = !self.seq.mute[p];
         o.render(ToRender::PartMute { part: p as u8, mute: self.seq.mute[p] });
@@ -243,7 +398,10 @@ impl Brain {
             }
         }
         let layers: Vec<String> = self.cur_layers().map(|(ls, _)| ls.iter().map(|l| l.name.clone()).collect()).unwrap_or_default();
-        let got = rig::parts::from_smf(&smf, &steps, &layers);
+        let got = match rig::parts::from_smf(&smf, &steps, &layers) {
+            Ok(got) => got,
+            Err(e) => return self.say(&format!("Can't use {name}: {e}")),
+        };
         if got.parts.is_empty() {
             return self.say(&format!("{name} has no notes"));
         }
@@ -322,7 +480,14 @@ impl Brain {
                 rig::proto::PartLane { name: part.name.clone(), target: layer(p).unwrap_or_else(|| part.target.clone()), clip, state: state.into(), permille: r.permille, clips: part.clips.len() as u16 }
             })
             .collect();
+        let bits = self.mute_bits();
+        let variations: Vec<i32> = (0..rig::parts::VARIATIONS).map(|v| parts.variation(v).map_or(-1, |b| b as i32)).collect();
         Some(rig::proto::PartsView {
+            variation: variations.iter().position(|&b| b == bits as i32).map_or(-1, |v| v as i32),
+            variations,
+            held: self.seq.held,
+            fill: self.seq.fill,
+            vamp: self.seq.vamp,
             playing: self.seq.playing,
             grid: l.sounds.timing == sounds::Timing::Grid,
             count_in: song.count_in(),

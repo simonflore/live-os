@@ -7,9 +7,9 @@
 use super::*;
 use crate::midiout::{OutTarget, MAX_OUT};
 use crate::ports::PortInfo;
-use crate::zone::{PORT_DIN, PORT_KEYS, PORT_NONE};
-use rig::midi::{DeviceRoles, MidiOut, Role, PASS_NAMES};
-use rig::proto::{MidiDeviceView, MidiOutView};
+use crate::zone::{PORT_DIN, PORT_KEYBED_AUX, PORT_KEYS, PORT_NONE};
+use rig::midi::{ControlMap, DeviceRoles, MidiOut, Role, Shape, Target, PASS_NAMES};
+use rig::proto::{MapView, MidiDeviceView, MidiOutView};
 
 /// The brain's MIDI state.
 pub(super) struct MidiState {
@@ -22,6 +22,10 @@ pub(super) struct MidiState {
     pub slots: [Option<(String, u8)>; MAX_OUT],
     /// The out slots the step plays (bits `SLOTS + k`).
     pub mask: u64,
+    /// Per out slot: when it last played (`plays` then), so a slot is taken over from the
+    /// layer played longest ago, whose notes are the least likely to be still held.
+    pub played: [u64; MAX_OUT],
+    pub plays: u64,
     /// Per (port, channel): the bank and program last sent, and the volume.
     pub programs: HashMap<(u8, u8), Vec<[u8; 3]>>,
     pub volumes: HashMap<(u8, u8), u8>,
@@ -44,6 +48,16 @@ pub(super) struct MidiState {
     pub bank: HashMap<(u8, u8), (Option<u8>, Option<u8>)>,
     /// The row waiting for a program to come in.
     pub pc_learning: Option<usize>,
+    /// The device and target waiting for a control to move (`Cmd::MapLearn`).
+    pub map_learning: Option<(String, Target)>,
+    /// Per (port, channel, note, number): a learned button is down, so a press fires once.
+    pub map_down: HashMap<(u8, u8, bool, u8), bool>,
+    /// The MPC's keys play the aux sounds while no KEYS keyboard is plugged in (saved,
+    /// `Global::keybed_aux`); and the swap made while one is (until it comes or goes).
+    pub keybed_aux: bool,
+    pub keybed_held: Option<bool>,
+    /// A KEYS keyboard was plugged in when last looked.
+    pub had_main: bool,
 }
 
 impl MidiState {
@@ -54,6 +68,8 @@ impl MidiState {
             aux_channel: g.aux_channel.clamp(1, 16),
             slots: Default::default(),
             mask: 0,
+            played: [0; MAX_OUT],
+            plays: 0,
             programs: HashMap::new(),
             volumes: HashMap::new(),
             knob_ticks: [0; 4],
@@ -67,7 +83,31 @@ impl MidiState {
             patches: g.patches.clone(),
             bank: HashMap::new(),
             pc_learning: None,
+            map_learning: None,
+            map_down: HashMap::new(),
+            keybed_aux: g.keybed_aux,
+            keybed_held: None,
+            had_main: false,
         }
+    }
+
+    /// Device `name`'s profile as set, if any.
+    pub fn profile(&self, name: &str) -> Option<&DeviceRoles> {
+        self.roles.iter().find(|d| d.name == name)
+    }
+
+    pub fn shape_of(&self, name: &str) -> Shape {
+        self.profile(name).map_or_else(Shape::default, |d| d.shape)
+    }
+
+    /// Device `name`'s profile to change, made with the roles it has now when it has none.
+    fn profile_mut(&mut self, name: &str) -> &mut DeviceRoles {
+        if self.profile(name).is_none() {
+            let (input, output) = self.port_of(name).map_or((true, true), |p| (p.input, p.output));
+            let roles = self.roles_of(name, input, output).into_iter().filter(|r| *r != Role::Aux).collect();
+            self.roles.push(DeviceRoles { name: name.to_string(), roles, ..DeviceRoles::default() });
+        }
+        self.roles.iter_mut().find(|d| d.name == name).expect("just made")
     }
 
     /// Device `name`'s roles: those set, else its defaults, with Aux when it is the aux keyboard.
@@ -82,6 +122,31 @@ impl MidiState {
         v.retain(|r| if r.is_input() { input } else { output });
         v.sort_by_key(|r| rig::midi::ROLES.iter().position(|x| x == r));
         v
+    }
+
+    /// A keyboard with the KEYS role is plugged in: it plays the main sounds.
+    pub fn main_keyboard(&self) -> bool {
+        self.ports.iter().any(|p| p.present && p.input && p.id != PORT_KEYS && self.has(p, Role::Keys))
+    }
+
+    /// The MPC's keys play the aux sounds now: by themselves while a KEYS keyboard is plugged
+    /// in (unless swapped back), else as the player last left them.
+    pub fn keybed_aux(&self) -> bool {
+        if self.main_keyboard() {
+            self.keybed_held.unwrap_or(true)
+        } else {
+            self.keybed_aux
+        }
+    }
+
+    /// Where the keys' messages come from while they play the aux sounds (`ToRender::KeybedAs`):
+    /// the aux keyboard's input when it is plugged in, else an input of their own.
+    pub fn keybed_as(&self) -> Option<(u8, u8)> {
+        if !self.keybed_aux() {
+            return None;
+        }
+        let port = self.port_of(&self.aux_device).filter(|p| p.present && !self.aux_device.is_empty()).map_or(PORT_KEYBED_AUX, |p| p.id);
+        Some((port, self.aux_channel.clamp(1, 16)))
     }
 
     fn has(&self, p: &PortInfo, r: Role) -> bool {
@@ -134,7 +199,11 @@ impl Brain {
         let m = &self.midi;
         let mut z = Zone::of_in(l, self.song_transpose());
         let named = |name: &str| if name.is_empty() { None } else { Some(m.port_of(name).map_or(PORT_NONE, |p| p.id)) };
-        if l.aux {
+        if l.aux && m.keybed_aux() {
+            // The keys stand in for the aux keyboard (`MidiState::keybed_as`).
+            let port = if m.aux_device.is_empty() { None } else { Some(m.keybed_as().map_or(PORT_KEYBED_AUX, |k| k.0)) };
+            (z.port, z.channel) = (port, m.aux_channel);
+        } else if l.aux {
             if l.aux_keys {
                 (z.port, z.channel) = (Some(PORT_KEYS), 0);
             } else {
@@ -155,19 +224,26 @@ impl Brain {
         let soloing = self.soloing();
         let outs: Vec<(Layer, MidiOut)> = self
             .cur_layers()
-            .map(|(ls, _)| ls.iter().filter_map(|l| Some((l.clone(), l.out.clone()?))).filter(|(l, _)| !l.muted(on_ii) && !soloing).collect())
+            .map(|(ls, _)| {
+                ls.iter()
+                    .enumerate()
+                    .filter(|&(i, l)| !l.muted(on_ii) && (!soloing || self.solo.contains(&solo_key(i, l, NO_SLOT))))
+                    .filter_map(|(_, l)| Some((l.clone(), l.out.clone()?)))
+                    .collect()
+            })
             .unwrap_or_default();
         let want: Vec<(String, u8)> = outs.iter().map(|(_, m)| (m.device.clone(), m.channel.clamp(1, 16))).collect();
         let mut mask = 0u64;
         let mut taken = [false; MAX_OUT];
         for (i, (l, m)) in outs.iter().enumerate() {
             let key = &want[i];
-            // Its slot: the one that plays this device and channel already, else one that plays
-            // nothing the step wants.
+            // Its slot: the one that plays this device and channel already, else a free one,
+            // else the one played longest ago of those that play nothing the step wants. The
+            // render thread ends what that slot still holds before it moves (`Outs::set`).
             let k = (0..MAX_OUT)
                 .find(|&k| !taken[k] && self.midi.slots[k].as_ref() == Some(key))
                 .or_else(|| (0..MAX_OUT).find(|&k| !taken[k] && self.midi.slots[k].is_none()))
-                .or_else(|| (0..MAX_OUT).find(|&k| !taken[k] && !self.midi.slots[k].as_ref().is_some_and(|s| want.contains(s))));
+                .or_else(|| (0..MAX_OUT).filter(|&k| !taken[k] && !self.midi.slots[k].as_ref().is_some_and(|s| want.contains(s))).min_by_key(|&k| self.midi.played[k]));
             let Some(k) = k else {
                 self.message = format!("More than {MAX_OUT} MIDI out layers on one step: {} is left out", l.name);
                 continue;
@@ -195,7 +271,7 @@ impl Brain {
             if fresh {
                 sent.clear();
             }
-            for c in m.send.iter().filter(|c| (0x80..0xF0).contains(&c[0])) {
+            for c in m.send.iter().filter(|c| rig::midi::is_channel_message(**c)) {
                 if !sent.contains(c) {
                     o.midi(port, &c[..rig::midi::msg_len(c[0]) as usize]);
                     sent.retain(|x| x[..2] != c[..2]);
@@ -209,6 +285,10 @@ impl Brain {
                     self.midi.volumes.insert((port, key.1), v);
                 }
             }
+        }
+        self.midi.plays += 1;
+        for k in (0..MAX_OUT).filter(|k| mask & 1 << (SLOTS + k) != 0) {
+            self.midi.played[k] = self.midi.plays;
         }
         self.midi.mask = mask;
         mask
@@ -229,9 +309,18 @@ impl Brain {
     /// The devices lived knows changed (one was plugged in or out).
     pub fn set_ports(&mut self, ports: Vec<PortInfo>, o: &mut dyn Out) {
         if ports != self.midi.ports {
+            // A device that went away or came back (unplugged, or switched off and on) is at
+            // its own program and settings again: what it was sent is forgotten, so the step
+            // sends its program, settings and volume once more when it is there.
+            let flipped: Vec<u8> = ports.iter().filter(|p| self.midi.ports.iter().find(|q| q.id == p.id).is_none_or(|q| q.present != p.present)).map(|p| p.id).collect();
+            self.midi.programs.retain(|k, _| !flipped.contains(&k.0));
+            self.midi.volumes.retain(|k, _| !flipped.contains(&k.0));
+            self.midi.sent.retain(|k, _| !flipped.contains(&k.0));
             self.midi.ports = ports;
+            self.keybed_follow();
             self.tell_port_roles(o);
             self.refresh_midi(o);
+            self.button_lights(o);
         }
     }
 
@@ -239,12 +328,21 @@ impl Brain {
     /// it changed.
     pub(super) fn tell_port_roles(&mut self, o: &mut dyn Out) {
         let m = &self.midi;
-        let want: Vec<ToRender> = m
+        let mut want: Vec<ToRender> = m
             .ports
             .iter()
             .filter(|p| p.id != PORT_KEYS)
-            .map(|p| ToRender::PortRoles { port: p.id, keys: m.has(p, Role::Keys), pedals: m.has(p, Role::Pedals), controller: m.has(p, Role::Controller), clock: m.has(p, Role::Clock) })
+            .map(|p| ToRender::PortRoles {
+                port: p.id,
+                keys: m.has(p, Role::Keys),
+                pedals: m.has(p, Role::Pedals),
+                controller: m.has(p, Role::Controller),
+                clock: m.has(p, Role::Clock),
+                shape: m.shape_of(&p.name),
+                mapped: m.profile(&p.name).is_some_and(|d| !d.maps.is_empty()) || m.map_learning.as_ref().is_some_and(|(d, _)| *d == p.name),
+            })
             .collect();
+        want.push(ToRender::KeybedAs(m.keybed_as()));
         for t in &want {
             if !self.midi.told.contains(t) {
                 o.render(t.clone());
@@ -288,9 +386,9 @@ impl Brain {
             if r == Role::Pedals && now.contains(&Role::Pedals) {
                 now.retain(|x| *x != Role::Keys);
             }
-            self.midi.roles.retain(|d| d.name != device);
-            self.midi.roles.push(DeviceRoles { name: device.to_string(), roles: now });
+            self.midi.profile_mut(device).roles = now;
         }
+        self.keybed_follow();
         self.save_global();
         self.tell_port_roles(o);
         self.refresh_midi(o);
@@ -326,9 +424,21 @@ impl Brain {
         let program = msg[1];
         let device = self.midi.ports.iter().find(|p| p.id == port).map_or(String::new(), |p| p.name.clone());
         if let Some(row) = self.midi.pc_learning.take() {
-            if let Some(p) = self.midi.patches.get_mut(row) {
+            if row < self.midi.patches.len() {
+                // One program moves the set to one place, as one control does one thing: a row
+                // that answers the same program loses it (it shows "PC –" until learned again).
+                let others: Vec<usize> = (0..self.midi.patches.len()).filter(|&i| i != row && self.midi.patches[i].matches(&device, ch, msb, lsb, program)).collect();
+                let view = if others.is_empty() { Vec::new() } else { self.patches_view() };
+                let names: Vec<String> = others.iter().map(|&i| view[i].target.clone()).collect();
+                for &i in &others {
+                    self.midi.patches[i].program = None;
+                }
+                let p = &mut self.midi.patches[row];
                 (p.device, p.channel, p.msb, p.lsb, p.program) = (device, ch, msb, lsb, Some(program));
                 self.message = format!("Learned {}", p.label());
+                if !names.is_empty() {
+                    self.message += &format!(" (taken off {})", names.join(", "));
+                }
                 self.save_global();
             }
             self.changed = true;
@@ -350,17 +460,20 @@ impl Brain {
         }
     }
 
-    /// Where row `p` points in this set.
+    /// Where row `p` points in this set: the first place in the song's step order that plays
+    /// its step. A position counts places in the order (`Song::step_sequence`), which may use
+    /// a step more than once, not the song's list of steps.
     fn patch_position(&self, p: &rig::midi::Patch) -> Option<Position> {
         let (song, s) = self.set.songs().enumerate().find(|(_, s)| s.song_id == p.song_id)?;
-        let step = if p.step_id.is_empty() { 0 } else { s.steps.iter().position(|st| st.step_id == p.step_id)? };
+        let step = if p.step_id.is_empty() { 0 } else { s.step_sequence.iter().position(|id| *id == p.step_id)? };
         Some(Position { song, step })
     }
 
     /// A row for the current step, learning (`Cmd::PatchAdd`). The step's own row when it has one.
     pub(super) fn patch_add(&mut self) {
         let Some(song) = self.set.song(self.pos.song) else { return };
-        let step_id = song.steps.get(self.pos.step).map_or(String::new(), |s| s.step_id.clone());
+        // The step at this place of the order; empty for a song without steps (its first step).
+        let step_id = song.step_sequence.get(self.pos.step).cloned().unwrap_or_default();
         let row = rig::midi::Patch { song_id: song.song_id.clone(), step_id, ..Default::default() };
         let at = self.midi.patches.iter().position(|p| p.song_id == row.song_id && p.step_id == row.step_id);
         let i = at.unwrap_or_else(|| {
@@ -405,7 +518,7 @@ impl Brain {
                 let at = self.patch_position(p);
                 let target = match at.and_then(|pos| self.set.song(pos.song).map(|s| (s, pos))) {
                     Some((s, pos)) => {
-                        let step = s.steps.get(pos.step).and_then(|st| st.name.clone()).unwrap_or_else(|| format!("Step {}", pos.step + 1));
+                        let step = s.step_at(pos.step).and_then(|st| st.name.clone()).unwrap_or_else(|| format!("Step {}", pos.step + 1));
                         format!("{} · {}", s.title, step)
                     }
                     None => "Not in this set".into(),
@@ -423,7 +536,7 @@ impl Brain {
         for l in ls.iter().filter(|l| !l.muted(on_ii)) {
             let need = if let Some(m) = &l.out {
                 Some(m.device.clone())
-            } else if l.aux && !l.aux_keys {
+            } else if l.aux && !l.aux_keys && !self.midi.keybed_aux() {
                 Some(self.midi.aux_device.clone())
             } else if l.channel > 0 {
                 Some(l.input.clone())
@@ -534,7 +647,35 @@ impl Brain {
             _ => return,
         }
         self.save_global();
+        self.tell_port_roles(o);
         self.refresh_midi(o);
+    }
+
+    /// A KEYS keyboard came or went: the keys go to aux with it, back to the player's pick
+    /// without it, and a swap made meanwhile is forgotten.
+    fn keybed_follow(&mut self) {
+        let now = self.midi.main_keyboard();
+        if now != self.midi.had_main {
+            self.midi.had_main = now;
+            self.midi.keybed_held = None;
+        }
+    }
+
+    /// 16 LEVELS or the KEYS key (`Cmd::KeybedAux`): the keys swap between the main sounds and
+    /// the aux sounds. Alone the pick is saved; with a KEYS keyboard it holds while it stays.
+    pub(super) fn keybed_swap(&mut self, o: &mut dyn Out) {
+        self.keybed_follow();
+        let aux = !self.midi.keybed_aux();
+        if self.midi.main_keyboard() {
+            self.midi.keybed_held = Some(aux);
+        } else {
+            self.midi.keybed_aux = aux;
+            self.save_global();
+        }
+        self.say(if aux { "KEYS: AUX (the MPC's keys play the aux sounds)" } else { "KEYS: MAIN (the MPC's keys play the main sounds)" });
+        self.tell_port_roles(o);
+        self.refresh_midi(o);
+        self.button_lights(o);
     }
 
     pub(super) fn toggle_learn_cc(&mut self) {
@@ -616,14 +757,124 @@ impl Brain {
                     rx: m.rx.get(i).copied().unwrap_or(false),
                     tx: m.tx.get(i).copied().unwrap_or(false),
                     last: m.last.get(i).copied().flatten().map(rig::midi::describe).unwrap_or_default(),
+                    shape: m.shape_of(&p.name),
+                    maps: m.profile(&p.name).map_or_else(Vec::new, |d| d.maps.iter().map(|c| MapView { control: c.control_label(), target: c.target.label() }).collect()),
+                    learning: m.map_learning.as_ref().filter(|(d, _)| *d == p.name).map(|(_, t)| t.name()).unwrap_or_default(),
                 }
             })
             .collect()
     }
 
+    /// Changes a device's profile (`Cmd::DeviceShape`), saved.
+    pub(super) fn device_shape(&mut self, device: &str, field: &str, delta: i32, o: &mut dyn Out) {
+        let sh = &mut self.midi.profile_mut(device).shape;
+        match field {
+            "transpose" => sh.transpose = (sh.transpose as i32 + delta).clamp(-36, 36) as i8,
+            "touch" => {
+                let i = rig::midi::TOUCHES.iter().position(|t| *t == sh.touch).unwrap_or(1);
+                sh.touch = rig::midi::TOUCHES[(i + 1) % rig::midi::TOUCHES.len()];
+            }
+            "touch_set" => sh.touch = rig::midi::TOUCHES[delta.clamp(0, 3) as usize],
+            "sustain_invert" => sh.sustain_invert = !sh.sustain_invert,
+            "half_damper" => sh.half_damper = !sh.half_damper,
+            "transport" => sh.transport = !sh.transport,
+            _ => return,
+        }
+        let sh = *sh;
+        self.message = match field {
+            "transpose" => format!("{device}: notes {}{} semitones", if sh.transpose > 0 { "+" } else { "" }, sh.transpose),
+            "touch" | "touch_set" => format!("{device}: {} touch", sh.touch.name()),
+            "sustain_invert" if sh.sustain_invert => format!("{device}: sustain pedal reversed"),
+            "sustain_invert" => format!("{device}: sustain pedal as it comes"),
+            "half_damper" if sh.half_damper => format!("{device}: sustain pedal half-damper"),
+            "half_damper" => format!("{device}: sustain pedal down or up"),
+            _ if sh.transport => format!("{device}: clock with start and stop"),
+            _ => format!("{device}: clock only, never started or stopped"),
+        };
+        self.save_global();
+        self.tell_port_roles(o);
+        self.changed = true;
+    }
+
+    /// The next control moved on `device` does `target` (`Cmd::MapLearn`); asked again, stops.
+    pub(super) fn map_learn(&mut self, device: &str, target: &str, o: &mut dyn Out) {
+        let Some(t) = Target::parse(target) else { return };
+        if self.midi.map_learning.as_ref() == Some(&(device.to_string(), t)) {
+            self.midi.map_learning = None;
+            self.message = "Learning stopped".into();
+        } else {
+            self.midi.map_learning = Some((device.to_string(), t));
+            self.message = format!("Move a control on {device}: it will do {}", t.label());
+        }
+        self.tell_port_roles(o);
+        self.changed = true;
+    }
+
+    pub(super) fn map_remove(&mut self, device: &str, row: usize, o: &mut dyn Out) {
+        let d = self.midi.profile_mut(device);
+        if row < d.maps.len() {
+            let c = d.maps.remove(row);
+            self.message = format!("{}: {} forgotten", device, c.control_label());
+            self.save_global();
+            self.tell_port_roles(o);
+            self.changed = true;
+        }
+    }
+
+    /// A message as `port`'s device sent it, for its learned controls (`rig::midi::ControlMap`):
+    /// learned when one is waiting, else what it is mapped to happens. True when it was taken.
+    pub(super) fn device_control(&mut self, port: u8, m: [u8; 3], h: &mut dyn Hosts, o: &mut dyn Out) -> bool {
+        let Some(name) = self.midi.ports.iter().find(|p| p.id == port).map(|p| p.name.clone()) else { return false };
+        let Some((ch, note, num)) = ControlMap::control_of(m) else { return false };
+        if let Some((dev, t)) = self.midi.map_learning.clone().filter(|(d, _)| *d == name) {
+            if note && (m[0] & 0xF0 == 0x80 || m[2] == 0) {
+                return true; // a key or pad is learned by its press
+            }
+            let d = self.midi.profile_mut(&dev);
+            d.maps.retain(|c| (c.channel, c.note, c.num) != (ch, note, num));
+            let c = ControlMap { channel: ch, note, num, target: t };
+            self.message = format!("{}: {} = {}", dev, c.control_label(), t.label());
+            d.maps.push(c);
+            self.midi.map_learning = None;
+            self.midi.map_down.insert((port, ch, note, num), true);
+            self.save_global();
+            self.tell_port_roles(o);
+            self.changed = true;
+            return true;
+        }
+        let hits: Vec<(Target, u8)> = self.midi.profile(&name).map_or_else(Vec::new, |d| d.maps.iter().filter_map(|c| c.value(m).map(|v| (c.target, v))).collect());
+        if hits.is_empty() {
+            return false;
+        }
+        for (t, v) in hits {
+            if t.is_press() {
+                let down = if note { v > 0 } else { v >= 64 };
+                let was = self.midi.map_down.insert((port, ch, note, num), down).unwrap_or(false);
+                if down && !was {
+                    match t {
+                        Target::Action(a) => self.pedal_action(a, h, o),
+                        _ => {
+                            self.midi_panic();
+                            o.render(ToRender::Panic);
+                            self.message = "Panic: all notes off".into();
+                        }
+                    }
+                }
+                continue;
+            }
+            match t {
+                Target::Perform(k) => self.perform_set(k, v as f32 / 127.0, h),
+                Target::Level(l) => self.edit_layer_at(l as usize - 1, o, |x| x.level_db = rig::midi::fader_db(v)),
+                _ => {}
+            }
+        }
+        self.changed = true;
+        true
+    }
+
     /// A sound of the step is an aux sound on the MPC's keys.
     pub(super) fn keys_as_aux(&self) -> bool {
-        self.cur_layers().is_some_and(|(ls, _)| ls.iter().any(|l| l.aux && l.aux_keys))
+        !self.midi.keybed_aux() && self.cur_layers().is_some_and(|(ls, _)| ls.iter().any(|l| l.aux && l.aux_keys))
     }
 
     pub(super) fn aux_present(&self) -> bool {

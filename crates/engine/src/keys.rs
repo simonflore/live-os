@@ -20,6 +20,10 @@ pub struct Router {
     /// Per channel: the pedal is down (CC 64 at 64 or more). Only the press marks slots, so a
     /// continuous pedal's values while held go to the slots it was pressed for.
     pedal_down: [bool; 16],
+    /// Per channel: the slots whose last pedal value was a half one (1 to 63). They get every
+    /// value below 64 until a 0, whatever step is current, so a step change never leaves an old
+    /// sound half-damped.
+    half: [u64; 16],
     bend: [Option<[u8; 2]>; 16],
     cc1: [Option<u8>; 16],
     cc11: [Option<u8>; 16],
@@ -49,6 +53,7 @@ impl Router {
             held: [[0; 128]; 16],
             sustained: [0; 16],
             pedal_down: [false; 16],
+            half: [0; 16],
             bend: [None; 16],
             cc1: [None; 16],
             cc11: [None; 16],
@@ -91,11 +96,13 @@ impl Router {
                     cur
                 }
                 (true, true) => self.sustained[ch],
-                (false, true) => {
+                (false, down) => {
                     self.pedal_down[ch] = false;
-                    std::mem::take(&mut self.sustained[ch]) | cur
+                    let released = if down { std::mem::take(&mut self.sustained[ch]) } else { 0 };
+                    let to = released | cur | self.half[ch];
+                    self.half[ch] = if msg[2] > 0 { to } else { 0 };
+                    to
                 }
-                (false, false) => cur,
             },
             0xB0 | 0xD0 | 0xE0 => {
                 match (msg[0] & 0xF0, n) {
@@ -171,6 +178,7 @@ impl Router {
         self.held = [[0; 128]; 16];
         self.sustained = [0; 16];
         self.pedal_down = [false; 16];
+        self.half = [0; 16];
     }
 }
 
@@ -356,6 +364,25 @@ mod tests {
         assert_eq!(run(&mut r, [0xB0, 64, 90]), vec![(0, [0xB0, 64, 90])]);
         assert_eq!(run(&mut r, [0xB0, 64, 0]), vec![(0, [0xB0, 64, 0]), (1, [0xB0, 64, 0])]);
         assert_eq!(run(&mut r, [0xB0, 64, 80]), vec![(1, [0xB0, 64, 80])]);
+    }
+
+    #[test]
+    fn a_half_pedal_value_left_on_the_old_step_follows_the_pedal_down_to_zero() {
+        // Lifted through half (50) after the change, then all the way: the old step's sounds get
+        // every value until 0, so none is left half-damped.
+        let mut r = two();
+        run(&mut r, [0xB0, 64, 100]);
+        nxt(&mut r);
+        assert_eq!(run(&mut r, [0xB0, 64, 50]), vec![(0, [0xB0, 64, 50]), (1, [0xB0, 64, 50])]);
+        assert_eq!(run(&mut r, [0xB0, 64, 20]), vec![(0, [0xB0, 64, 20]), (1, [0xB0, 64, 20])]);
+        assert_eq!(run(&mut r, [0xB0, 64, 0]), vec![(0, [0xB0, 64, 0]), (1, [0xB0, 64, 0])]);
+        assert_eq!(run(&mut r, [0xB0, 64, 10]), vec![(1, [0xB0, 64, 10])], "at 0 the old step is let go");
+
+        // Ridden below 64 only (never a press), then a change: the old step still gets the 0.
+        let mut r = two();
+        assert_eq!(run(&mut r, [0xB0, 64, 30]), vec![(0, [0xB0, 64, 30])]);
+        nxt(&mut r);
+        assert_eq!(run(&mut r, [0xB0, 64, 0]), vec![(0, [0xB0, 64, 0]), (1, [0xB0, 64, 0])]);
     }
 
     #[test]

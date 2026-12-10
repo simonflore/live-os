@@ -195,6 +195,9 @@ pub struct MidiEdit {
     /// Follow PC: program changes coming in move the set (the program-change table).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub follow_pc: Option<bool>,
+    /// The MPC's keys play the aux sounds (`proto::Cmd::KeybedAux`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keybed_aux: Option<bool>,
     /// A device's role (`midi::Role::name`) on or off. Aux is one device at a time.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<RoleEdit>,
@@ -293,7 +296,9 @@ pub enum Ask {
     },
     RemoveMorph { target: Target, source: String, param: ParamRef },
     /// The morphs of a sound (its plugin and its own chain), or of the step's racks, put back
-    /// (how `Undo` takes back a morph edit).
+    /// (how `Undo` takes back a morph edit). Never read from the socket, like the other
+    /// inverses: their contents are the brain's own and are not checked again.
+    #[serde(skip_deserializing)]
     RestoreMorphs { target: Target, morphs: Vec<crate::sounds::Morph> },
     SetStep(StepEdit),
     SetSong(SongEdit),
@@ -311,6 +316,7 @@ pub enum Ask {
         keep: Option<bool>,
     },
     /// Perform Q-Link `knob` put back as it was (how `Undo` takes back `SetPerformKnob`).
+    #[serde(skip_deserializing)]
     RestorePerformKnob { knob: u8, value: Option<crate::sounds::PerformKnob> },
     /// A MIDI out layer on the current step: its notes go to an instrument on a MIDI device.
     AddMidiOut,
@@ -339,6 +345,10 @@ pub enum Ask {
         device: String,
     },
     RemovePatch { row: usize },
+    /// The row that is `patch`, wherever it is now, taken out of the table (how `Undo` takes back
+    /// a new row: rows before it may have gone since). Never read from the socket.
+    #[serde(skip_deserializing)]
+    RemovePatchRow { patch: crate::midi::Patch },
     /// A device sound (`layer`) plays piano or sample `item` (its id from
     /// `DeviceSounds`; not `id`, which is the request's).
     PickDeviceSound { layer: usize, item: String },
@@ -348,6 +358,7 @@ pub enum Ask {
     /// Takes back the last edit made through this socket.
     Undo,
     /// A target's whole sound put back (how `Undo` takes back a preset or parameter edit).
+    #[serde(skip_deserializing)]
     RestoreState { target: Target, state: PluginState },
     // The preset library (`library`).
     /// The presets, of one kind ("sound", "step") or both, optionally only those whose name,
@@ -401,6 +412,7 @@ pub enum Ask {
     DeletePreset { kind: String, name: String },
     /// The current step's sounds put back as they were (how `Undo` takes back a step preset or a
     /// removed sound): its own `layers`, or none of its own (`own` false: it plays another step's).
+    #[serde(skip_deserializing)]
     RestoreStep {
         own: bool,
         layers: Vec<crate::sounds::Layer>,
@@ -513,5 +525,20 @@ mod tests {
     fn replies_carry_a_result_or_an_error() {
         assert_eq!(serde_json::to_string(&Reply::of(1, Ok(serde_json::json!({"a":1})))).unwrap(), r#"{"id":1,"ok":true,"result":{"a":1}}"#);
         assert_eq!(serde_json::to_string(&Reply::of(2, Err("no".into()))).unwrap(), r#"{"id":2,"ok":false,"error":"no"}"#);
+    }
+
+    #[test]
+    fn the_undo_inverses_are_not_questions_a_client_can_send() {
+        // Their contents are trusted (the brain made them): from a client, a Q-Link aimed at
+        // sound 99 was saved with the step.
+        for line in [
+            r#"{"id":1,"ask":"restore_perform_knob","knob":1,"value":{"layer":99,"param":0,"name":"X"}}"#,
+            r#"{"id":2,"ask":"restore_morphs","target":{"kind":"sound","layer":0},"morphs":[{"source":"wheel","param":9999,"from":0,"to":1}]}"#,
+            r#"{"id":3,"ask":"restore_state","target":{"kind":"sound","layer":0},"state":{"program":0}}"#,
+            r#"{"id":4,"ask":"restore_step","own":true,"layers":[]}"#,
+            r#"{"id":5,"ask":"remove_patch_row","patch":{"song_id":"s","step_id":""}}"#,
+        ] {
+            assert!(serde_json::from_str::<Request>(line).is_err(), "{line}");
+        }
     }
 }

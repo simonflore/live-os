@@ -10,7 +10,7 @@ impl Brain {
             self.message = format!("Global settings not saved: {e} could not be read. Fix or remove it, then restart.");
             return;
         }
-        let g = rig::sounds::Global { line_db: self.line_db, limiter: self.limiter, pedals: self.pedals.bindings.clone(), eq: self.eq, devices: Some(self.devices_cfg.clone()), fx: self.fx, racks: self.racks_cfg.clone(), rack_kept: self.rack_kept.clone(), expression_cc: self.expression_cc, light: self.light, scenes: self.scenes, clock_out: self.clock_out, autosave: self.save_mode == SaveMode::Auto, save_mode: Some(self.save_mode), aux_device: self.midi.aux_device.clone(), aux_channel: self.midi.aux_channel, voice_in: self.voice_in, midi_roles: self.midi.roles.clone(), follow_pc: self.midi.follow_pc, patches: self.midi.patches.clone(), sequencer: self.sequencer };
+        let g = rig::sounds::Global { line_db: self.line_db, limiter: self.limiter, pedals: self.pedals.bindings.clone(), eq: self.eq, devices: Some(self.devices_cfg.clone()), fx: self.fx, racks: self.racks_cfg.clone(), rack_kept: self.rack_kept.clone(), expression_cc: self.expression_cc, light: self.light, scenes: self.scenes, clock_out: self.clock_out, autosave: self.save_mode == SaveMode::Auto, save_mode: Some(self.save_mode), aux_device: self.midi.aux_device.clone(), aux_channel: self.midi.aux_channel, voice_in: self.voice_in, midi_roles: self.midi.roles.clone(), follow_pc: self.midi.follow_pc, patches: self.midi.patches.clone(), simple: self.simple, notes_songs: self.notes_songs.clone(), sequencer: self.sequencer, hide_help: self.hide_help, keybed_aux: self.midi.keybed_aux };
         if let Err(e) = g.save(&self.paths.sounds) {
             self.message = format!("Not saved: {e}");
         }
@@ -39,11 +39,15 @@ impl Brain {
         }
     }
 
-    /// Writes every held song's edits (at shutdown); saving by hand or Locked, they are not.
+    /// Writes every held song's edits (at shutdown), and with autosave those kept of songs let
+    /// go whose write failed; saving by hand or Locked, they are not.
     pub fn save_all(&mut self, h: &mut dyn Hosts) {
         let songs: Vec<String> = self.loaded.keys().cloned().collect();
         for g in songs {
             self.persist(&g, h);
+        }
+        if self.save_mode == SaveMode::Auto && !self.faulted {
+            self.write_kept();
         }
     }
 
@@ -51,7 +55,9 @@ impl Brain {
     /// into its layers (so they survive the song being let go); Locked, nothing.
     pub(super) fn persist(&mut self, g: &str, h: &mut dyn Hosts) {
         match self.save_mode {
-            SaveMode::Auto if !self.faulted => self.save_song(g, h),
+            SaveMode::Auto if !self.faulted => {
+                self.save_song(g, h);
+            }
             SaveMode::Auto | SaveMode::Manual => {
                 self.capture(g, h);
             }
@@ -70,17 +76,30 @@ impl Brain {
         for g in held {
             self.save_song(&g, h);
         }
+        self.write_kept();
+        if self.rack_dirty {
+            self.save_racks(h);
+        }
+    }
+
+    /// Writes the edits kept of songs let go before they were written (`unsaved`: saving by
+    /// hand, or an autosave that failed). False when one could not be written: it stays kept.
+    pub(super) fn write_kept(&mut self) -> bool {
+        let mut ok = true;
         for (g, s) in std::mem::take(&mut self.unsaved) {
             if self.unreadable.contains(&g) {
+                // Never written over (it may still be rescued); the edits stay kept and listed.
+                self.message = format!("Not saved: the sounds file of {} could not be read, and is kept as it is", s.title);
+                self.unsaved.insert(g, s);
                 continue;
             }
             if let Err(e) = sounds::save(&self.paths.sounds, &s) {
                 self.message = format!("Not saved: {e}");
+                self.unsaved.insert(g, s); // not written: it waits for the next try
+                ok = false;
             }
         }
-        if self.rack_dirty {
-            self.save_racks(h);
-        }
+        ok
     }
 
     /// A new way of keeping song edits. Into Locked, what waits is written first (autosave) or
@@ -135,12 +154,15 @@ impl Brain {
         self.save_global();
     }
 
-    /// The titles of the songs with edits not saved yet (saving by hand).
+    /// The titles of the songs with edits not saved yet: saving by hand, every song with edits;
+    /// with autosave, those let go whose write failed (kept in memory, tried again).
     pub(super) fn unsaved_titles(&self) -> Vec<String> {
-        if self.save_mode != SaveMode::Manual {
-            return Vec::new();
-        }
-        let mut v: Vec<String> = self.loaded.values().filter(|l| l.edited).map(|l| l.sounds.title.clone()).chain(self.unsaved.values().map(|s| s.title.clone())).collect();
+        let held = match self.save_mode {
+            SaveMode::Manual => true,
+            SaveMode::Auto => false,
+            SaveMode::Locked => return Vec::new(),
+        };
+        let mut v: Vec<String> = self.loaded.values().filter(|l| held && l.edited).map(|l| l.sounds.title.clone()).chain(self.unsaved.values().map(|s| s.title.clone())).collect();
         v.sort();
         v
     }
@@ -159,28 +181,39 @@ impl Brain {
         self.message = "Back to the saved sounds".into();
     }
 
-    /// Asks every running host of the song for its sound and writes the song's file.
-    pub(super) fn save_song(&mut self, song_id: &str, h: &mut dyn Hosts) {
+    /// Asks every running host of the song for its sound and writes the song's file. False only
+    /// when the file could not be written: the edits stay, and autosave tries again (`tick`).
+    pub(super) fn save_song(&mut self, song_id: &str, h: &mut dyn Hosts) -> bool {
+        if self.trying.as_ref().is_some_and(|t| t.song_id == song_id) {
+            return true; // a preset being tried is never written (`trying`)
+        }
         if self.unreadable.contains(song_id) {
             self.message = format!("Not saved: the sounds file of {song_id} could not be read, and is kept as it is");
             if self.song().is_some_and(|s| s.song_id == song_id) {
                 self.dirty_since = None;
             }
-            return;
+            return true;
         }
         if !self.capture(song_id, h) {
-            return;
+            return true;
         }
-        let Some(l) = self.loaded.get_mut(song_id) else { return };
+        let Some(l) = self.loaded.get_mut(song_id) else { return true };
         match sounds::save(&self.paths.sounds, &l.sounds) {
             Ok(()) => {
                 l.edited = false;
-                self.message = "Saved".into()
+                self.message = "Saved".into();
+                if self.song().is_some_and(|s| s.song_id == song_id) {
+                    self.dirty_since = None;
+                }
+                true
             }
-            Err(e) => self.message = format!("Not saved: {e}"),
-        }
-        if self.song().is_some_and(|s| s.song_id == song_id) {
-            self.dirty_since = None;
+            Err(e) => {
+                self.message = format!("Not saved: {e}");
+                if self.save_mode == SaveMode::Auto {
+                    self.dirty_since.get_or_insert_with(Instant::now); // so the tick tries again
+                }
+                false
+            }
         }
     }
 

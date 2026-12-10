@@ -29,6 +29,11 @@ export component PartsTab inherits Rectangle {
     in property <int> beat;
     in property <[PartLaneItem]> lanes;
     in property <[string]> files;
+    // Variations A-D: -1 not kept, else the parts it mutes; the one in use (-1 none).
+    in property <[int]> variations;
+    in property <int> variation;
+    in property <bool> fill;
+    in property <bool> vamp;
     property <bool> import-open;
     callback send(string);
 
@@ -37,7 +42,7 @@ export component PartsTab inherits Rectangle {
         x: 0;
         y: 0;
         width: 132px;
-        height: 52px;
+        height: 60px;
         border-radius: Shape.key;
         background: Palette.well;
         border-width: 1px;
@@ -55,23 +60,46 @@ export component PartsTab inherits Rectangle {
     }
     Label {
         x: 146px;
-        y: 4px;
+        y: 8px;
         text: root.grid ? "GRID  ·  COUNT-IN " + root.count-in + (root.count-in == 1 ? " BAR" : " BARS") : "FREE  ·  STARTS ON PLAY";
     }
     Mono {
         x: 146px;
-        y: 22px;
-        width: 300px;
-        text: !root.playing ? "Stopped" : (root.bar < 1 ? "Count-in" : "Playing");
+        y: 26px;
+        width: 180px;
+        text: !root.playing ? "Stopped" : (root.bar < 1 ? "Count-in" : (root.vamp ? "Vamp" : (root.fill ? "Fill" : "Playing")));
         font-size: 24px;
         font-weight: 700;
         color: root.playing ? Palette.amber-ink : Palette.text2;
     }
-    Button {
-        x: root.width - 412px;
+    // Variations: which parts play (SHIFT + pad 9-12 with TRACK MUTE held keeps them).
+    for v[i] in root.variations: Key {
+        x: 334px + i * 64px;
         y: 0;
-        width: 144px;
-        height: 52px;
+        width: 60px;
+        height: 60px;
+        on: root.variation == i;
+        tone: Palette.nav;
+        opacity: v < 0 ? 0.45 : 1.0;
+        clicked => { root.send("{\"cmd\":\"parts_variation\",\"v\":" + i + "}"); }
+        Text {
+            width: parent.width;
+            height: parent.height;
+            y: parent.on ? 4px : 0px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            text: ["A", "B", "C", "D"][i];
+            font-family: Type.face;
+            font-size: 20px;
+            font-weight: 700;
+            color: Palette.ink;
+        }
+    }
+    Button {
+        x: root.width - 300px;
+        y: 0;
+        width: 124px;
+        height: 60px;
         label: root.grid ? "▶  Count in" : "▶  Play";
         enabled: root.lanes.length > 0;
         active: root.playing;
@@ -79,19 +107,19 @@ export component PartsTab inherits Rectangle {
         clicked => { root.send("{\"cmd\":\"parts_play\",\"count_in\":true}"); }
     }
     Button {
-        x: root.width - 260px;
+        x: root.width - 168px;
         y: 0;
-        width: 124px;
-        height: 52px;
+        width: 84px;
+        height: 60px;
         label: "■  Stop";
         enabled: root.playing;
         clicked => { root.send("{\"cmd\":\"parts_stop\"}"); }
     }
     Button {
-        x: root.width - 128px;
+        x: root.width - 76px;
         y: 0;
-        width: 128px;
-        height: 52px;
+        width: 76px;
+        height: 60px;
         label: "Import";
         active: root.import-open;
         accent: Palette.edit;
@@ -104,9 +132,9 @@ export component PartsTab inherits Rectangle {
     // ---- no parts yet
     if root.lanes.length == 0 && !root.import-open: Rectangle {
         x: 0;
-        y: 64px;
+        y: 68px;
         width: root.width;
-        height: min(root.height - 64px, 180px);
+        height: min(root.height - 68px, 180px);
         border-radius: Shape.key;
         background: Palette.card;
         border-width: 1px;
@@ -123,9 +151,9 @@ export component PartsTab inherits Rectangle {
         }
         Button {
             x: 20px;
-            y: parent.height - 72px;
+            y: parent.height - 76px;
             width: 260px;
-            height: 56px;
+            height: 60px;
             label: "Import a MIDI file  ›";
             accent: Palette.edit;
             clicked => {
@@ -135,12 +163,17 @@ export component PartsTab inherits Rectangle {
         }
     }
 
-    // ---- the parts: two columns of four
+    // ---- the parts: two columns, or three when two don't fit. Cards are 60 px high, a stage
+    // key (2026-12-10: they were 48).
+    property <int> cols: root.lanes.length <= 2 * floor((root.height - 60px) / 66px) ? 2 : 3;
+    property <length> card-w: (root.width - (root.cols - 1) * 8px) / root.cols;
+    // Where the clip and state start on a card.
+    property <length> mid: root.cols == 2 ? 214px : 150px;
     for l[i] in root.lanes: Pressable {
-        x: mod(i, 2) * (root.width / 2 + 4px);
-        y: 62px + floor(i / 2) * 54px;
-        width: root.width / 2 - 4px;
-        height: 48px;
+        x: mod(i, root.cols) * (root.card-w + 8px);
+        y: 66px + floor(i / root.cols) * 66px;
+        width: root.card-w;
+        height: 60px;
         visible: !root.import-open;
         border-radius: Shape.key;
         background: l.state == "playing" ? Palette.key-on : Palette.key;
@@ -151,8 +184,8 @@ export component PartsTab inherits Rectangle {
         Rectangle { x: 0; y: 0; width: 6px; height: parent.height; background: Palette.part(i); }
         Text {
             x: 16px;
-            y: 4px;
-            width: 190px;
+            y: 8px;
+            width: root.mid - 24px;
             text: l.name;
             font-family: Type.face;
             font-size: 18px;
@@ -162,8 +195,8 @@ export component PartsTab inherits Rectangle {
         }
         Text {
             x: 16px;
-            y: 26px;
-            width: 190px;
+            y: 32px;
+            width: root.mid - 24px;
             text: "→ " + l.target;
             font-family: Type.face;
             font-size: 14px;
@@ -171,9 +204,9 @@ export component PartsTab inherits Rectangle {
             overflow: elide;
         }
         Text {
-            x: 214px;
-            y: 4px;
-            width: parent.width - 214px - 60px;
+            x: root.mid;
+            y: 8px;
+            width: parent.width - root.mid - 68px;
             text: l.clip != "" ? l.clip : (l.clips == 1 ? "1 clip" : l.clips + " clips");
             font-family: Type.face;
             font-size: 16px;
@@ -182,8 +215,10 @@ export component PartsTab inherits Rectangle {
             overflow: elide;
         }
         Label {
-            x: 214px;
-            y: 26px;
+            x: root.mid;
+            y: 34px;
+            width: parent.width - root.mid - 68px;
+            overflow: elide;
             text: l.state == "queued" ? "NEXT BAR" : (l.state == "no layer" ? "NO LAYER HERE" : (l.state == "muted" ? "MUTED" : (l.state == "playing" ? "PLAYING" : "STOPPED")));
             color: l.state == "queued" ? Palette.orange : (l.state == "playing" ? Palette.as-text(Palette.part(i)) : Palette.muted);
         }
@@ -197,10 +232,10 @@ export component PartsTab inherits Rectangle {
         }
         // The next layer of the step for this part.
         Pressable {
-            x: parent.width - 52px;
-            y: 4px;
-            width: 48px;
-            height: 40px;
+            x: parent.width - 60px;
+            y: 0;
+            width: 60px;
+            height: parent.height;
             border-radius: Shape.key;
             background: Palette.card;
             border-width: 1px;
@@ -221,9 +256,9 @@ export component PartsTab inherits Rectangle {
     // ---- import: the MIDI files found
     if root.import-open: Rectangle {
         x: 0;
-        y: 62px;
+        y: 68px;
         width: root.width;
-        height: root.height - 62px;
+        height: root.height - 68px;
         border-radius: Shape.key;
         background: Palette.card;
         border-width: 1px;
@@ -247,13 +282,13 @@ export component PartsTab inherits Rectangle {
             x: 16px;
             y: 36px;
             width: parent.width - 32px;
-            height: parent.height - 36px - 64px;
-            content-height: root.files.length * 50px;
+            height: parent.height - 36px - 76px;
+            content-height: ceil(root.files.length / 2) * 66px;
             for f[i] in root.files: Pressable {
                 x: mod(i, 2) * (parent.width / 2 + 4px);
-                y: floor(i / 2) * 50px;
+                y: floor(i / 2) * 66px;
                 width: parent.width / 2 - 4px;
-                height: 44px;
+                height: 60px;
                 border-radius: Shape.key;
                 background: Palette.key;
                 border-width: 1px;
@@ -262,7 +297,7 @@ export component PartsTab inherits Rectangle {
                     root.import-open = false;
                     root.send("{\"cmd\":\"parts_import\",\"file\":" + i + "}");
                 }
-                Icon { x: 12px; y: 11px; width: 22px; height: 22px; name: "import"; tint: Palette.text2; }
+                Icon { x: 12px; y: 19px; width: 22px; height: 22px; name: "import"; tint: Palette.text2; }
                 Text {
                     x: 44px;
                     width: parent.width - 56px;
@@ -279,9 +314,9 @@ export component PartsTab inherits Rectangle {
         }
         Button {
             x: 16px;
-            y: parent.height - 56px;
+            y: parent.height - 68px;
             width: 220px;
-            height: 44px;
+            height: 60px;
             label: "Remove this song's parts";
             size: 15;
             enabled: root.lanes.length > 0;
@@ -292,9 +327,9 @@ export component PartsTab inherits Rectangle {
         }
         Button {
             x: parent.width - 156px;
-            y: parent.height - 56px;
+            y: parent.height - 68px;
             width: 140px;
-            height: 44px;
+            height: 60px;
             label: "Close";
             clicked => { root.import-open = false; }
         }

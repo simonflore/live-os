@@ -7,7 +7,8 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use rig::control::{Ask, Reply, Request};
@@ -40,23 +41,105 @@ pub fn answer_next(asks: &mpsc::Receiver<Asked>, answer: impl FnOnce(Ask) -> Res
     true
 }
 
+/// What one client may hold of the socket.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// Connections served at once; one more is told so and closed.
+    pub conns: usize,
+    /// A request line, once its first byte came, must end within this.
+    pub line_within: Duration,
+    /// A connection with no request for this long is closed.
+    pub idle: Duration,
+    /// How often a waiting read looks at the clock.
+    pub poll: Duration,
+}
+
+impl Limits {
+    pub const DEFAULT: Limits = Limits { conns: 8, line_within: Duration::from_secs(60), idle: Duration::from_secs(12 * 3600), poll: Duration::from_secs(1) };
+}
+
 /// Opens the socket at `path` (a stale one is removed first) and serves it on its own thread.
 pub fn serve(path: &Path, to_brain: mpsc::Sender<Asked>) -> std::io::Result<()> {
+    serve_with(path, to_brain, Limits::DEFAULT)
+}
+
+/// How long a reply may wait for its reader to take it.
+const WRITE_WITHIN: Duration = Duration::from_secs(30);
+
+/// One connection served, counted while it lives.
+struct Held(Arc<AtomicUsize>);
+
+impl Held {
+    fn new(open: &Arc<AtomicUsize>) -> Held {
+        open.fetch_add(1, Ordering::SeqCst);
+        Held(open.clone())
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Reads one request line into `buf` (more than `MAX_LINE` stops there, for the caller to
+/// refuse). False when the connection ends: closed, broken, idle past `limits.idle`, or a line
+/// begun and not ended within `limits.line_within`. Waiting with nothing begun is no fault:
+/// livectl --pipe keeps its connection open between Claude's questions.
+fn read_line(reader: &mut impl BufRead, buf: &mut Vec<u8>, limits: &Limits) -> bool {
+    let waiting = Instant::now();
+    let mut begun: Option<Instant> = None;
+    loop {
+        let room = MAX_LINE + 1 - buf.len() as u64;
+        let r = reader.take(room).read_until(b'\n', buf);
+        if !buf.is_empty() && begun.is_none() {
+            begun = Some(Instant::now());
+        }
+        match r {
+            Ok(0) => return false,
+            Ok(_) if buf.ends_with(b"\n") || buf.len() as u64 > MAX_LINE => return true,
+            Ok(_) => {} // the end of a line not yet come: read on (a closed socket ends it as Ok(0))
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {}
+            Err(_) => return false,
+        }
+        let late = match begun {
+            Some(t) => t.elapsed() > limits.line_within,
+            None => waiting.elapsed() > limits.idle,
+        };
+        if late {
+            return false;
+        }
+    }
+}
+
+/// `serve` with other limits (tests).
+pub fn serve_with(path: &Path, to_brain: mpsc::Sender<Asked>, limits: Limits) -> std::io::Result<()> {
     let _ = std::fs::remove_file(path);
     let listener = UnixListener::bind(path)?;
+    let open = Arc::new(AtomicUsize::new(0));
     std::thread::spawn(move || {
         for conn in listener.incoming() {
             let Ok(mut conn) = conn else { continue };
+            if open.load(Ordering::SeqCst) >= limits.conns {
+                let _ = conn.set_write_timeout(Some(Duration::from_secs(1)));
+                let _ = writeln!(conn, "{}", serde_json::to_string(&Reply::of(0, Err(format!("too many connections to the control socket (at most {}): close one", limits.conns)))).unwrap_or_default());
+                continue;
+            }
             let Ok(reader) = conn.try_clone() else { continue };
+            // A slow sender times out between polls; a reader that stops reading, on writing.
+            if reader.set_read_timeout(Some(limits.poll)).is_err() || conn.set_write_timeout(Some(WRITE_WITHIN)).is_err() {
+                continue;
+            }
             let to_brain = to_brain.clone();
+            let held = Held::new(&open);
             std::thread::spawn(move || {
+                let _held = held;
                 let mut reader = BufReader::new(reader);
                 let mut buf = Vec::new();
                 loop {
                     buf.clear();
-                    match (&mut reader).take(MAX_LINE + 1).read_until(b'\n', &mut buf) {
-                        Ok(0) | Err(_) => return,
-                        Ok(_) => {}
+                    if !read_line(&mut reader, &mut buf, &limits) {
+                        return;
                     }
                     if buf.len() as u64 > MAX_LINE {
                         let _ = writeln!(conn, "{}", serde_json::to_string(&Reply::of(0, Err("request too long".into()))).unwrap_or_default());
@@ -158,6 +241,68 @@ mod tests {
         let mut answer = String::new();
         let _ = BufReader::new(c).read_line(&mut answer);
         assert!(answer.contains("too long"), "{answer}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn quick(name: &str, limits: Limits) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("live-control-{name}-{}.sock", std::process::id()));
+        let (tx, rx) = mpsc::channel::<Asked>();
+        std::mem::forget(rx); // the brain never answers: these tests ask nothing it would
+        serve_with(&path, tx, limits).unwrap();
+        path
+    }
+
+    /// The next line from `c`, "" when the socket closed, None when nothing came in 3 s.
+    fn line_of(c: &UnixStream) -> Option<String> {
+        c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut l = String::new();
+        match BufReader::new(c).read_line(&mut l) {
+            Ok(_) => Some(l),
+            Err(_) => None,
+        }
+    }
+
+    #[test]
+    fn connections_past_the_cap_are_told_so_and_closed() {
+        let path = quick("cap", Limits { conns: 2, ..Limits::DEFAULT });
+        let a = UnixStream::connect(&path).unwrap();
+        let mut b = UnixStream::connect(&path).unwrap();
+        let c = UnixStream::connect(&path).unwrap();
+        let told = line_of(&c).expect("an answer, not a hang");
+        assert!(told.contains("too many"), "{told:?}");
+        // The two served still are.
+        writeln!(b, "not json").unwrap();
+        assert!(line_of(&b).unwrap().contains("not understood"));
+        // One closed makes room.
+        drop(a);
+        std::thread::sleep(Duration::from_millis(200));
+        let mut d = UnixStream::connect(&path).unwrap();
+        writeln!(d, "not json").unwrap();
+        assert!(line_of(&d).unwrap().contains("not understood"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_line_left_unfinished_is_dropped_but_an_idle_connection_stays() {
+        let limits = Limits { line_within: Duration::from_millis(300), idle: Duration::from_secs(30), poll: Duration::from_millis(50), ..Limits::DEFAULT };
+        let path = quick("slow", limits);
+        // Idle past line_within (as livectl --pipe sits between Claude's questions): still served.
+        let mut idle = UnixStream::connect(&path).unwrap();
+        std::thread::sleep(Duration::from_millis(700));
+        writeln!(idle, "not json").unwrap();
+        assert!(line_of(&idle).unwrap().contains("not understood"));
+        // A line started and never ended: the connection is closed.
+        let mut slow = UnixStream::connect(&path).unwrap();
+        write!(slow, "{{\"id\":1,").unwrap();
+        assert_eq!(line_of(&slow).as_deref(), Some(""), "closed, not held");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_connection_idle_past_the_limit_is_closed() {
+        let path = quick("idle", Limits { idle: Duration::from_millis(300), poll: Duration::from_millis(50), ..Limits::DEFAULT });
+        let c = UnixStream::connect(&path).unwrap();
+        assert_eq!(line_of(&c).as_deref(), Some(""), "closed, not held");
         let _ = std::fs::remove_file(&path);
     }
 

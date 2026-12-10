@@ -52,7 +52,11 @@ mod sharing;
 mod surface;
 mod view;
 mod arp;
+mod play;
+mod trying;
 mod parts;
+mod stats;
+pub use stats::{RawSlot, RawStats};
 pub use remote::Remote;
 
 /// The quick page's section name.
@@ -68,18 +72,32 @@ pub const SLOTS: usize = 32;
 /// such a sound is silent, but every sound keeps its place: the layers and their slots are paired
 /// by position everywhere, and a sound left out would hand the next one's slot to it.
 pub const NO_SLOT: usize = SLOTS - 1;
+
+/// Solo keys past every slot: a MIDI out layer's is this plus its place in the step's layers.
+const OUT_SOLO: usize = 1 << 20;
+
+/// What layer `l`, at place `i` on slot `s`, is soloed by (`Brain::solo`).
+fn solo_key(i: usize, l: &Layer, s: usize) -> usize {
+    if l.is_midi_out() { OUT_SOLO + i } else { s }
+}
 /// The built-in FX units, on buses 0 and 1; rack r takes bus `FX_UNITS + r`.
 pub const FX_UNITS: usize = 2;
 /// The sends a slot has: the built-in units', then one per rack.
 pub const SENDS: usize = 16;
 /// The buses the sounds' own chains (inserts) take, after the racks'.
 const INSERT_BUSES: std::ops::Range<usize> = FX_UNITS + sounds::MAX_RACKS..SENDS;
+/// Help open on the screen holds the MPC's buttons this long after the last thing done in it.
+const HELP_IDLE: Duration = Duration::from_secs(300);
 /// Edits are written this long after the last one.
 const AUTOSAVE_AFTER: Duration = Duration::from_secs(2);
+/// After an autosave that could not write, the next try waits this much longer, doubling up to
+/// `SAVE_WAIT_MAX` while writes keep failing.
+const SAVE_WAIT_FIRST: Duration = Duration::from_secs(2);
+const SAVE_WAIT_MAX: Duration = Duration::from_secs(60);
 /// What a save asked for while Locked answers.
 pub(crate) const LOCKED: &str = "Locked: nothing is saved (Settings › Saving)";
-/// A quick Q-Link tick moves a parameter this much (0..1); a careful one or SHIFT less
-/// (`accel`).
+/// A Q-Link tick at a normal speed moves a parameter this much (0..1); slower less, faster more,
+/// SHIFT least (`accel`).
 const KNOB_STEP: f32 = 0.005;
 /// The name a Perform Q-Link shows when it turns morphs (`MorphSource::Knob`) instead of a
 /// pinned parameter.
@@ -141,6 +159,9 @@ pub enum ToRender {
     TransportStop,
     /// The keybed moved this many octaves (before any zone, MIDI OUT too).
     KeybedOctave(i8),
+    /// The keybed stands in for the aux keyboard: its messages come from this input on this
+    /// channel 1-16 (`crate::zone::keybed_from`); None: it is the MPC's keys.
+    KeybedAs(Option<(u8, u8)>),
     /// A new sample kit (`crate::pads::kit_to_addr`); the one it replaces comes back as
     /// `FromRender::Retire`.
     Kit(usize),
@@ -154,7 +175,10 @@ pub enum ToRender {
     /// What a device's MIDI is for (`rig::midi::Role`): its notes play the keys' sounds, it is a
     /// pedal box (pedal actions only, no notes), its controllers go up for morphs and learning,
     /// it gets the clock.
-    PortRoles { port: u8, keys: bool, pedals: bool, controller: bool, clock: bool },
+    /// `shape` is how its notes and sustain come in, and whether its clock has start/stop;
+    /// `mapped`: it has learned controls (or is learning one), so its notes and controllers go
+    /// up too (`FromRender::PortCc`).
+    PortRoles { port: u8, keys: bool, pedals: bool, controller: bool, clock: bool, shape: rig::midi::Shape, mapped: bool },
     /// The song's sequencer parts (`crate::parts::to_addr`, 0: none) and its transpose; the
     /// parts they replace come back as `FromRender::RetireParts`.
     Parts { addr: usize, transpose: i8 },
@@ -169,6 +193,10 @@ pub enum ToRender {
     PartsStop { now: bool },
     /// A part muted or unmuted at its boundary.
     PartMute { part: u8, mute: bool },
+    /// FILL held (pad 13) or let go: from the next beat.
+    PartsFill(bool),
+    /// Vamp held (NEXT SEQ) or let go: the bar just played repeats from the next bar line.
+    PartsVamp(bool),
 }
 
 /// What the render thread hands up from the surface.
@@ -192,7 +220,8 @@ pub enum FromRender {
     /// The keybed's mod wheel or aftertouch, for morphs.
     Control([u8; 3]),
     /// A controller or channel aftertouch from a USB MIDI device (`crate::ports`), for morphs
-    /// and learning. Nothing uses it yet.
+    /// and learning; notes too from a device with learned controls (`rig::midi::ControlMap`).
+    /// As the device sent it (before its `rig::midi::Shape`).
     PortCc { port: u8, msg: [u8; 3] },
     /// A program change, or a bank select (CC 0, 32), from any MIDI input (Follow PC).
     PortProgram { port: u8, msg: [u8; 3] },
@@ -241,6 +270,10 @@ pub trait Hosts {
     }
     /// Restarts the slot's host with the state it was last told to remember.
     fn restart(&mut self, _slot: usize) {}
+    /// The engine stats as they are now (None: not known here).
+    fn engine_stats(&self) -> Option<RawStats> {
+        None
+    }
 }
 
 /// Seen 2026-12-08: browsing twelve presets of a large stage-keyboard plugin grew its host from about 570 MB to 1.2 GB
@@ -367,6 +400,9 @@ pub struct Brain {
     keybed_oct: i8,
     learning: Option<Option<u8>>,
     dirty_since: Option<Instant>,
+    /// How much longer than `AUTOSAVE_AFTER` the next autosave waits: zero, or growing while
+    /// writes keep failing (a full card), so they are tried again without a new edit.
+    save_wait: Duration,
     /// Songs whose sounds file (and its backup) could not be read: never saved over, so the
     /// file can still be rescued. Played as empty until then.
     unreadable: HashSet<String>,
@@ -380,9 +416,25 @@ pub struct Brain {
     light: bool,
     /// Scenes in use (`sounds::Global::scenes`).
     scenes: bool,
+    /// Simple mode (`sounds::Global::simple`) and the songs whose Play page shows their chords.
+    simple: bool,
+    notes_songs: Vec<String>,
+    /// The Play page's wheel: the preset it has turned to, loaded on a push (None: not browsing).
+    browse: Option<i32>,
+    /// Presets being tried one by one on the current step (`trying`).
+    trying: Option<trying::Trying>,
+    /// The Play page's FX row is open: Q1-Q4 turn reverb and delay for the lit sounds.
+    play_fx: bool,
+    /// Q4 ticks on the FX row toward the delay's next note value.
+    fx_time_ticks: i32,
+    /// The slot the Play page last looked for hero knobs on (`rig::panel::Panel::hero`).
+    hero_for: Option<usize>,
     /// Sequencer in use (`sounds::Global::sequencer`).
     sequencer: bool,
-    /// The soloed sounds, by slot: with any of the step's on, only those play. Not saved.
+    /// The top bar's ? key hidden (`sounds::Global::hide_help`).
+    hide_help: bool,
+    /// The soloed sounds, by slot (a MIDI out layer, which has no slot, by `OUT_SOLO` plus its
+    /// place in the step): with any of the step's on, only those play. Not saved.
     solo: std::collections::HashSet<usize>,
     limit_db: f32,
     mix: MixMeters,
@@ -396,6 +448,10 @@ pub struct Brain {
     wheel: Option<(String, f32)>,
     screen_ask: String,
     screen_seq: u32,
+    /// Help is open on the screen (`Cmd::Help`): the MPC's buttons and pads explain themselves
+    /// instead of acting, until this time (help that is never closed, a screen that died with it
+    /// open, must not leave the buttons dead).
+    help_until: Option<Instant>,
     /// Something in the view changed since the last `take_view`.
     changed: bool,
     mem_checked: Option<Instant>,
@@ -403,9 +459,12 @@ pub struct Brain {
     perform: Vec<KnobView>,
     /// SHIFT was down when this Q-Link was touched and it has not turned since: a pin on release.
     pin_touch: Option<u8>,
-    /// When each Q-Link last ticked, for its acceleration.
+    /// Per Q-Link: what its last turn moved, and the share of a tick that a stepped parameter
+    /// has not yet taken (`Brain::nudge`).
+    carry: [knobs::Carry; 4],
+    /// How fast each Q-Link turns, for its acceleration.
     accel: accel::Accel,
-    /// The share of a step each tick of the Q-Link turn being handled moves (`accel`); 1 for a
+    /// What each tick of the Q-Link turn being handled moves, in whole steps (`accel`); 1 for a
     /// turn from the screen or a remote.
     knob_gain: f32,
     /// Each slot's preset name as last read, for the layers not selected.
@@ -419,10 +478,14 @@ pub struct Brain {
     late_lately: [u64; SLOTS],
     late_at: Option<Instant>,
     late_who: String,
+    /// The engine stats sheet, while it is open.
+    stats_sheet: Option<stats::StatsSheet>,
     /// What the current step plays (the render thread's mask).
     current_mask: u64,
     /// When each slot last played the current step.
     heard_at: HashMap<usize, Instant>,
+    /// Slots set to no level and no sends by `quiet_idle`, until a step plays them again.
+    muted: u64,
     /// Each running host's lean size, MB: measured after it starts, before it is browsed.
     rss_base: HashMap<usize, u64>,
     tidy_checked: Option<Instant>,
@@ -511,8 +574,6 @@ pub struct Brain {
     lists_sent: Option<(Vec<String>, Vec<String>)>,
     /// The song and tempo the MIDI clock was last started or set for (None: stopped).
     clock_told: Option<(String, f64)>,
-    /// ERASE was pressed once: a second press soon after removes the sound.
-    erase_at: Option<Instant>,
     /// Where each morph source is (`MorphSource::index`), 0..1, and which moved since their
     /// morphs were last applied.
     morph_pos: HashMap<sounds::MorphSource, f32>,
@@ -537,8 +598,8 @@ pub struct Brain {
     /// The sequencer (`brain::parts`).
     seq: parts::Seq,
     arp_midi_bar: u32,
-    /// The song and tempo the transport was last told.
-    transport_told: Option<(String, f64, bool, f32)>,
+    /// The song, tempo, Grid, swing and meter (beats, unit) the transport was last told.
+    transport_told: Option<(String, f64, bool, f32, (u8, u8))>,
     rotary_param: HashMap<usize, Option<i32>>,
     /// The step is on scene II (when it has one). Ours: every step starts on scene I.
     scene_ii: bool,
@@ -595,6 +656,7 @@ impl Brain {
             keybed_oct: 0,
             learning: None,
             dirty_since: None,
+            save_wait: Duration::ZERO,
             unreadable: HashSet::new(),
             global_unreadable,
             plugins,
@@ -603,7 +665,15 @@ impl Brain {
             limiter: global.limiter,
             light: global.light,
             scenes: global.scenes,
+            simple: global.simple,
+            notes_songs: global.notes_songs.clone(),
+            browse: None,
+            trying: None,
+            play_fx: false,
+            fx_time_ticks: 0,
+            hero_for: None,
             sequencer: global.sequencer,
+            hide_help: global.hide_help,
             solo: Default::default(),
             limit_db: 0.0,
             mix: MixMeters::default(),
@@ -614,10 +684,12 @@ impl Brain {
             wheel: None,
             screen_ask: String::new(),
             screen_seq: 0,
+            help_until: None,
             changed: true,
             mem_checked: None,
             perform: vec![KnobView::default(); PERFORM_KNOBS],
             pin_touch: None,
+            carry: Default::default(),
             accel: accel::Accel::default(),
             knob_gain: 1.0,
             names: HashMap::new(),
@@ -628,8 +700,10 @@ impl Brain {
             late_lately: [0; SLOTS],
             late_at: None,
             late_who: String::new(),
+            stats_sheet: None,
             current_mask: 0,
             heard_at: HashMap::new(),
+            muted: 0,
             rss_base: HashMap::new(),
             tidy_checked: None,
             devices: Vec::new(),
@@ -678,7 +752,6 @@ impl Brain {
             library_send: true,
             lists_sent: None,
             clock_told: None,
-            erase_at: None,
             // Every source at rest until it moves, the pedal too: a step plays its sounds as set
             // when no pedal is plugged in, as stage pianos do.
             morph_pos: HashMap::new(),
@@ -732,7 +805,27 @@ impl Brain {
 
     /// Some sound of the step is soloed.
     fn soloing(&self) -> bool {
-        self.cur_layers().is_some_and(|(_, slots)| slots.iter().any(|s| self.solo.contains(s)))
+        self.cur_layers().is_some_and(|(ls, slots)| ls.iter().zip(slots).enumerate().any(|(i, (l, &s))| self.solo.contains(&solo_key(i, l, s))))
+    }
+
+    /// The solo keys of the step's MIDI out layers, moved as the layer at `i` is removed (None) or
+    /// moved to `to`, so a solo stays on its layer.
+    fn move_out_solos(&mut self, i: usize, to: Option<usize>) {
+        let keys: Vec<usize> = self.solo.iter().copied().filter(|&k| k >= OUT_SOLO).collect();
+        for k in keys {
+            self.solo.remove(&k);
+            let j = k - OUT_SOLO;
+            let moved = match to {
+                None if j == i => continue,
+                None if j > i => j - 1,
+                None => j,
+                Some(t) if j == i => t,
+                Some(t) if i < t && j > i && j <= t => j - 1,
+                Some(t) if t < i && j >= t && j < i => j + 1,
+                Some(_) => j,
+            };
+            self.solo.insert(OUT_SOLO + moved);
+        }
     }
 
     /// The level and sends of the sound on slot `s`: straight to the mix, or, with its own
@@ -885,10 +978,19 @@ impl Brain {
     /// Moves to `p`: songs loaded and let go around it, its step applied.
     pub fn go(&mut self, p: Position, h: &mut dyn Hosts, o: &mut dyn Out) {
         let p = self.set.clamp_position(p);
+        if p != self.pos {
+            self.try_end(h, o); // the step trying borrowed is put back before leaving it
+        }
         let song_changed = p.song != self.pos.song;
         if p != self.pos {
             self.scene_ii = false;
             self.solo.clear();
+            self.browse = None;
+            if self.screen == "play" {
+                self.section = 0;
+                self.page = 0;
+                self.play_fx = false;
+            }
         }
         self.pos = p;
         // Warm: the song before (its tails ring out, going back is instant), this one and the next.
@@ -916,6 +1018,42 @@ impl Brain {
         if here_held {
             self.hold_around(p, &keep, h, o);
         }
+        self.quiet_idle(o, Instant::now()); // what was just loaded ahead is not heard
+    }
+
+    /// The current step's slots and their own chains.
+    fn playing_mask(&self) -> u64 {
+        let mut m = self.current_mask;
+        for s in 0..SLOTS {
+            if self.current_mask & (1 << s) != 0 {
+                if let Some(&(r, _)) = self.inserts.get(&s) {
+                    m |= 1 << r;
+                }
+            }
+        }
+        m
+    }
+
+    /// Mutes the sounds no step plays: those loaded ahead for the songs around, at once, and
+    /// those the set moved away from once `TIDY_QUIET` has let their tails ring out. Every slot
+    /// is in the mix at its last level, so a plugin that sounds without notes (a noise or LFO
+    /// patch, a vocoder) was heard on songs that have no such sound. The racks stay: steps
+    /// reach them through sends. Ours (2026-12-10, the player heard a noise sweep on Domino and
+    /// Shallow; seen on the unit: about -75 dB out with nothing on the step). Called often.
+    pub fn quiet_idle(&mut self, o: &mut dyn Out, now: Instant) {
+        let keep = self.playing_mask();
+        for s in 0..SLOTS {
+            let bit = 1u64 << s;
+            if keep & bit != 0 || self.muted & bit != 0 || !self.used[s] || self.is_rack(s) {
+                continue;
+            }
+            if self.heard_at.get(&s).is_some_and(|t| now.saturating_duration_since(*t) < TIDY_QUIET) {
+                continue;
+            }
+            o.render(ToRender::Gain { slot: s as u8, gain: 0.0 });
+            o.render(ToRender::Sends { slot: s as u8, sends: [0.0; SENDS] });
+            self.muted |= bit;
+        }
     }
 
     fn load_song(&mut self, song: &Song, h: &mut dyn Hosts) {
@@ -923,7 +1061,9 @@ impl Brain {
         let edited = kept.is_some();
         let sounds = match kept.map(Ok).unwrap_or_else(|| sounds::load(&self.paths.sounds, &song.song_id, &song.title)) {
             Ok(s) => {
-                self.unreadable.remove(&song.song_id);
+                if !edited {
+                    self.unreadable.remove(&song.song_id); // only a file that read: kept edits say nothing of it
+                }
                 s
             }
             Err(e) => {
@@ -1086,6 +1226,7 @@ impl Brain {
             }
         }
         self.current_mask = mask;
+        self.muted &= !self.playing_mask(); // `route` gave them their level again
         o.render(ToRender::LineDirect(line_direct));
         let n = self.cur_layers().map_or(0, |(l, _)| l.len());
         if self.selected >= n {
@@ -1127,6 +1268,10 @@ impl Brain {
     fn refresh(&mut self, h: &mut dyn Hosts) {
         self.knobs.clear();
         self.refresh_morph_views(h);
+        if self.play_fx && self.screen == "play" {
+            self.knobs = self.play_fx_knobs();
+            return;
+        }
         let Some(s) = self.sel_slot() else {
             self.pages = 0;
             self.sections.clear();
@@ -1171,6 +1316,9 @@ impl Brain {
                     self.chain_types = fxunits::unit_types(&values);
                 }
             }
+        }
+        if self.screen == "play" {
+            self.play_hero(s, h);
         }
         if self.s4.is_some() && self.refresh_s4(s, h) {
             return;
@@ -1294,21 +1442,30 @@ impl Brain {
             self.tidy_checked = Some(now);
             self.tidy(h, now);
         }
-        if self.dirty_since.is_some_and(|t| now.duration_since(t) >= AUTOSAVE_AFTER) {
+        if self.dirty_since.is_some_and(|t| now.duration_since(t) >= AUTOSAVE_AFTER + self.save_wait) {
             // Every held song with edits, not only the current one: an edit made just before
             // moving on would otherwise wait until its song is let go, and a crash would lose it.
             // Not after a caught fault (`fault`), until the player has saved by hand.
             let auto = self.save_mode == SaveMode::Auto && !self.faulted;
+            let mut failed = false;
             if auto {
                 let edited: Vec<String> = self.loaded.iter().filter(|(_, l)| l.edited).map(|(g, _)| g.clone()).collect();
                 for g in edited {
-                    self.save_song(&g, h);
+                    failed |= !self.save_song(&g, h);
                 }
+                failed |= !self.write_kept(); // songs let go whose write failed then
             }
             if self.rack_dirty && auto {
                 self.save_racks(h);
             }
-            self.dirty_since = None;
+            if failed {
+                // Tried again by itself, waiting longer each time it fails.
+                self.dirty_since = Some(now);
+                self.save_wait = (self.save_wait * 2).clamp(SAVE_WAIT_FIRST, SAVE_WAIT_MAX);
+            } else {
+                self.dirty_since = None;
+                self.save_wait = Duration::ZERO;
+            }
             self.changed = true;
         }
     }
@@ -1328,7 +1485,7 @@ impl Brain {
             Step::Nothing => {}
             Step::Opened | Step::Closed => self.changed = true,
             Step::PowerOff { save } => {
-                if save && self.save_mode == SaveMode::Manual {
+                if save && (self.save_mode == SaveMode::Manual || !self.unsaved_titles().is_empty()) {
                     self.save_now(h);
                 } else if !save {
                     // Dropped: nothing kept for a later Save, and the stop writes nothing of

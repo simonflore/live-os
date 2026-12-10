@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Gigmeister
+// The engine stats sheet, opened from the Mixer's Engine card or the header's engine warning:
+// where the time of each block goes. A bar is one block's time against the period (the time a
+// block may take); the line at the end of the track is 100%, past it the block came late and the
+// sound had a gap. Values are worked out in Rust (src/enginestats.rs); this file only places them.
+//
+// Ours (2026-12-10): "now" is the longest block of about the last 1.5 s, "minute" the longest of
+// the last minute, so a crackle can be looked at after it was heard.
+
+import { Pointer, Palette, Label, Mono, Type, Shape } from "theme.slint";
+import { Button } from "widgets.slint";
+
+export struct EngineHostRow {
+    name: string,
+    core: string,
+    playing: bool,
+    now-pct: int,
+    now: string,
+    worst-pct: int,
+    worst: string,
+    p99: string,
+    late: string,
+    late-warn: bool,
+    mem: string,
+    faults: string,
+    faults-warn: bool,
+}
+
+export struct EngineCoreRow {
+    name: string,
+    hosts: string,
+    now-pct: int,
+    now: string,
+    worst-pct: int,
+    worst: string,
+    use: string,
+}
+
+// A block's time against the period: the bar to 150%, a tick at 100%, a mark for the minute's worst.
+component TimeBar inherits Rectangle {
+    in property <int> now;
+    in property <int> worst;
+    property <float> full: 150;
+    height: 14px;
+    border-radius: 3px;
+    background: Palette.faint;
+    Rectangle {
+        x: 0;
+        width: parent.width * min(1, root.now / root.full);
+        border-radius: 3px;
+        background: root.now > 100 ? Palette.red : root.now >= 80 ? Palette.orange : Palette.green;
+    }
+    // The minute's worst.
+    Rectangle {
+        x: parent.width * min(1, root.worst / root.full) - 1px;
+        width: 3px;
+        y: -3px;
+        height: parent.height + 6px;
+        background: root.worst > 100 ? Palette.red : root.worst >= 80 ? Palette.orange : Palette.muted;
+    }
+    // 100%: the period.
+    Rectangle {
+        x: parent.width * 100 / root.full;
+        width: 1px;
+        y: -5px;
+        height: parent.height + 10px;
+        background: Palette.text2;
+    }
+}
+
+export component EngineSheet inherits Rectangle {
+    in property <string> summary;
+    in property <string> memory;
+    in property <bool> memory-low;
+    in property <[EngineCoreRow]> cores;
+    in property <[EngineHostRow]> hosts;
+    callback close();
+
+    property <int> page: 0;
+    property <int> per-page: 9;
+    property <int> pages: max(1, ceil(root.hosts.length / root.per-page));
+
+    background: Palette.bg;
+    TouchArea { mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none; }
+
+    Label { x: 24px; y: 18px; text: "MIXER  ·  ENGINE"; color: Palette.amber-ink; }
+    Text { x: 24px; y: 36px; text: "Engine"; font-size: 30px; font-weight: 800; color: Palette.text; }
+    Text {
+        x: 200px;
+        y: 30px;
+        width: 880px;
+        text: root.summary == "" ? "Waiting for the engine…" : root.summary;
+        font-size: 17px;
+        color: Palette.text;
+        overflow: elide;
+    }
+    Text {
+        x: 200px;
+        y: 54px;
+        width: 880px;
+        text: root.memory;
+        font-size: 15px;
+        color: root.memory-low ? Palette.orange : Palette.text2;
+        overflow: elide;
+    }
+    Button {
+        x: 1116px;
+        y: 14px;
+        width: 140px;
+        height: 56px;
+        label: "Done";
+        clicked => { root.close(); }
+    }
+
+    // ---------------------------------------------------------------- cores
+    Label { x: 24px; y: 96px; text: "CORES  ·  THEIR HOSTS ADDED UP  ·  BAR NOW, MARK THE MINUTE'S WORST"; }
+    for c[i] in root.cores: Rectangle {
+        x: 24px + i * 410px;
+        y: 116px;
+        width: 398px;
+        height: 76px;
+        border-radius: Shape.key;
+        background: Palette.card;
+        border-width: 1px;
+        border-color: c.worst-pct > 100 ? Palette.red : Palette.border;
+        Mono { x: 12px; y: 8px; text: c.name; font-size: 17px; color: Palette.text; }
+        Text { x: 90px; y: 10px; width: 180px; text: c.hosts; font-size: 14px; color: Palette.text2; overflow: elide; }
+        Text { x: 280px; y: 10px; width: 106px; horizontal-alignment: right; text: c.use; font-size: 14px; color: Palette.text2; }
+        TimeBar { x: 12px; y: 42px; width: 230px; now: c.now-pct; worst: c.worst-pct; }
+        Mono { x: 252px; y: 36px; width: 60px; horizontal-alignment: right; text: c.now; font-size: 17px; color: c.now-pct > 100 ? Palette.red : Palette.text; }
+        Mono { x: 318px; y: 36px; width: 68px; horizontal-alignment: right; text: c.worst; font-size: 17px; color: c.worst-pct > 100 ? Palette.red : Palette.text2; }
+    }
+
+    // ---------------------------------------------------------------- hosts
+    property <length> row-y: 236px;
+    property <length> row-h: 46px;
+    for h[i] in [
+        { t: "PLUGIN HOST", x: 24px, w: 280px, right: false },
+        { t: "CORE", x: 304px, w: 70px, right: false },
+        { t: "BLOCK NOW", x: 384px, w: 260px, right: false },
+        { t: "NOW", x: 644px, w: 70px, right: true },
+        { t: "MINUTE", x: 714px, w: 80px, right: true },
+        { t: "99%", x: 794px, w: 70px, right: true },
+        { t: "LATE", x: 874px, w: 140px, right: true },
+        { t: "MEMORY", x: 1014px, w: 90px, right: true },
+        { t: "READS", x: 1104px, w: 70px, right: true },
+    ]: Label {
+        x: h.x;
+        y: 210px;
+        width: h.w;
+        horizontal-alignment: h.right ? right : left;
+        text: h.t;
+    }
+    for r[i] in root.hosts: Rectangle {
+        visible: i >= root.page * root.per-page && i < (root.page + 1) * root.per-page;
+        x: 12px;
+        y: root.row-y + (i - root.page * root.per-page) * root.row-h;
+        width: 1170px;
+        height: root.row-h - 4px;
+        border-radius: Shape.key;
+        background: r.playing ? Palette.card : Palette.bg;
+        border-width: 1px;
+        border-color: r.late-warn ? Palette.red : r.playing ? Palette.border : Palette.faint;
+        // The current step's hosts in full; the rest (songs kept loaded) dimmed.
+        Rectangle {
+            x: 8px;
+            y: (parent.height - 10px) / 2;
+            width: 10px;
+            height: 10px;
+            border-radius: 5px;
+            background: r.playing ? Palette.green : Palette.faint;
+        }
+        Text { x: 24px; width: 270px; height: parent.height; vertical-alignment: center; text: r.name; font-size: 17px; font-weight: 700; color: r.playing ? Palette.text : Palette.text2; overflow: elide; }
+        Mono { x: 292px; width: 70px; height: parent.height; vertical-alignment: center; text: r.core; font-size: 15px; color: Palette.text2; }
+        TimeBar { x: 372px; y: (parent.height - 14px) / 2; width: 250px; now: r.now-pct; worst: r.worst-pct; }
+        Mono { x: 632px; width: 70px; height: parent.height; vertical-alignment: center; horizontal-alignment: right; text: r.now; font-size: 17px; color: r.now-pct > 100 ? Palette.red : r.now-pct >= 80 ? Palette.orange : Palette.text; }
+        Mono { x: 702px; width: 80px; height: parent.height; vertical-alignment: center; horizontal-alignment: right; text: r.worst; font-size: 17px; color: r.worst-pct > 100 ? Palette.red : r.worst-pct >= 80 ? Palette.orange : Palette.text2; }
+        Mono { x: 782px; width: 70px; height: parent.height; vertical-alignment: center; horizontal-alignment: right; text: r.p99; font-size: 15px; color: Palette.text2; }
+        Mono { x: 862px; width: 140px; height: parent.height; vertical-alignment: center; horizontal-alignment: right; text: r.late; font-size: 15px; color: r.late-warn ? Palette.red : Palette.text2; overflow: elide; }
+        Mono { x: 1002px; width: 90px; height: parent.height; vertical-alignment: center; horizontal-alignment: right; text: r.mem; font-size: 15px; color: Palette.text2; }
+        Mono { x: 1092px; width: 70px; height: parent.height; vertical-alignment: center; horizontal-alignment: right; text: r.faults; font-size: 15px; color: r.faults-warn ? Palette.orange : Palette.text2; }
+    }
+    if root.hosts.length == 0 && root.summary != "": Text {
+        x: 24px;
+        y: root.row-y;
+        text: "No plugin hosts running.";
+        font-size: 17px;
+        color: Palette.text2;
+    }
+    if root.pages > 1: Button {
+        x: 1192px;
+        y: root.row-y;
+        width: 64px;
+        height: 64px;
+        label: "▲";
+        enabled: root.page > 0;
+        clicked => { root.page -= 1; }
+    }
+    if root.pages > 1: Mono {
+        x: 1192px;
+        y: root.row-y + 72px;
+        width: 64px;
+        horizontal-alignment: center;
+        text: (root.page + 1) + "/" + root.pages;
+        font-size: 14px;
+    }
+    if root.pages > 1: Button {
+        x: 1192px;
+        y: root.row-y + 100px;
+        width: 64px;
+        height: 64px;
+        label: "▼";
+        enabled: root.page < root.pages - 1;
+        clicked => { root.page += 1; }
+    }
+}

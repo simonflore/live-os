@@ -1,0 +1,628 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Gigmeister
+// Simple mode's Play page (docs/simple-mode.md): what you need in a glance while you play.
+//
+// Ours (2026-12-10): the step's sounds as rows at rest; the picked sound opens into its
+// four Q-Links when a Q-Link is touched or its row is tapped, and folds back on a step change or
+// a tap outside, never on a timer. No steps strip for a song with one step. NOTES swaps the rows
+// for the song's chords. Anything that plays stays visible, even what Simple can't edit.
+// Everything shown is worked out in Rust (src/lib.rs, apply_play); this file only places it.
+
+import { Pointer, Palette, Label, Mono, Pressable, Key, Lamp, QBadge, Type, Shape } from "theme.slint";
+import { Icon } from "icons.slint";
+import { Button, KeyCap } from "widgets.slint";
+import { LayerItem, KnobItem, StepCell, ChordItem } from "types.slint";
+
+// A Q-Link of the open sound: its badge, a ring of lamps, the value and the name. The left half
+// turns it down, the right half up. Short (many sounds on the step), the ring becomes a row of
+// lamps beside the value, so the open sound never has to give up its knobs.
+component PlayKnob inherits Rectangle {
+    in property <KnobItem> item;
+    in property <int> number;
+    in property <color> tint;
+    callback turn(int);
+    property <bool> compact: self.height < 150px;
+    property <length> r: min(self.width, self.height - 60px) / 2 - 8px;
+    property <length> cx: self.width / 2;
+    property <length> cy: 26px + self.r + 4px;
+    border-radius: Shape.key;
+    background: Palette.key;
+    border-width: 1px;
+    border-color: root.item.touched ? root.tint : Palette.rule;
+    QBadge { x: 8px; y: 8px; number: root.number; on: root.item.name != ""; tone: Palette.edit; }
+    for i in root.compact ? 0 : 27: Rectangle {
+        property <angle> a: 135deg + i * 10.3846deg;
+        property <bool> lit: root.item.name != "" && root.item.value * 26 + 0.5 >= i;
+        x: root.cx + root.r * cos(self.a) - self.width / 2;
+        y: root.cy + root.r * sin(self.a) - self.height / 2;
+        width: self.lit ? 8px : 6px;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: self.lit ? root.tint : Palette.lamp-off;
+    }
+    property <length> lamp-w: (root.width - 24px) / 27;
+    for i in root.compact ? 27 : 0: Rectangle {
+        property <bool> lit: root.item.name != "" && root.item.value * 26 + 0.5 >= i;
+        x: 12px + i * root.lamp-w;
+        y: (root.height - 30px) / 2 + 10px;
+        width: root.lamp-w - 2px;
+        height: self.lit ? 8px : 6px;
+        border-radius: 1px;
+        background: self.lit ? root.tint : Palette.lamp-off;
+    }
+    Mono {
+        x: root.compact ? 48px : 12px;
+        y: root.compact ? 4px : root.cy - 18px;
+        width: parent.width - (root.compact ? 60px : 24px);
+        height: root.compact ? 30px : 36px;
+        horizontal-alignment: root.compact ? right : center;
+        vertical-alignment: center;
+        text: root.item.name == "" ? "–" : root.item.display;
+        font-size: 20px;
+        overflow: elide;
+    }
+    Text {
+        x: 8px;
+        y: parent.height - 30px;
+        width: parent.width - 16px;
+        horizontal-alignment: center;
+        text: root.item.name;
+        font-size: Type.body;
+        font-weight: 600;
+        color: Palette.text2;
+        overflow: elide;
+    }
+    for d[j] in [-1, 1]: TouchArea {
+        x: j == 0 ? 0 : parent.width / 2;
+        width: parent.width / 2;
+        enabled: root.item.name != "";
+        mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none;
+        clicked => { root.turn(d * 4); }
+    }
+}
+
+// The keybed with each playing sound's zone as a bar in its colour over it.
+component ZoneKeys inherits Rectangle {
+    in property <[LayerItem]> layers;
+    in property <int> keys: 37;
+    property <int> whites: round(root.keys * 7 / 12);
+    property <length> ww: root.width / max(1, root.whites);
+    property <int> lit: 0;
+    // A bar per sound over the keys; with many sounds they pack closer so the keys keep 24 px.
+    property <length> stride: min(7px, max(3px, (root.height - 28px) / max(1, root.layers.length)));
+    for l[i] in root.layers: Rectangle {
+        x: l.zone-from * root.width;
+        y: i * root.stride;
+        width: max(4px, (l.zone-to - l.zone-from) * root.width - 2px);
+        height: max(2px, root.stride - 2px);
+        border-radius: 2px;
+        visible: !l.mute;
+        background: l.color;
+    }
+    property <length> top: root.layers.length * root.stride + 4px;
+    for k in root.whites: Rectangle {
+        x: k * root.ww;
+        y: root.top;
+        width: root.ww - 2px;
+        height: root.height - root.top;
+        background: Palette.white-key;
+    }
+    for k in root.whites - 1: Rectangle {
+        property <int> n: mod(k, 7);
+        visible: self.n != 2 && self.n != 6;
+        x: (k + 1) * root.ww - root.ww * 0.3;
+        y: root.top;
+        width: root.ww * 0.6 - 1px;
+        height: (root.height - root.top) * 0.6;
+        background: Palette.black-key;
+    }
+}
+
+export component PlayPage inherits Rectangle {
+    in property <[LayerItem]> layers;
+    in property <int> selected;
+    in property <[KnobItem]> knobs;
+    in-out property <bool> open;
+    in property <[StepCell]> steps;
+    in property <[ChordItem]> chords;
+    in property <bool> chords-cut;
+    in property <bool> notes;
+    in property <string> next-title;
+    in property <string> next-detail;
+    in property <string> shared-from;
+    in property <string> browse;
+    in property <[string]> extras;
+    in property <int> key-count: 37;
+    // The FX row: open (Q1-Q4 on reverb and delay for the lit sounds), and its line at rest.
+    in property <bool> fx-open;
+    in property <string> fx-line;
+    callback fx(bool);
+    callback rename(int);
+    callback pick(int);
+    callback mute(int);
+    callback turn(int, int);
+    callback program(int);
+    callback goto-step(int);
+    callback prev();
+    callback next();
+    callback make-own();
+    callback more();
+    // The sounds that don't fit on the page: the Mixer lists them all.
+    callback more-sounds();
+    background: Palette.bg;
+
+    property <bool> has-steps: root.steps.length > 1;
+    property <length> top: root.has-steps ? 86px : 14px;
+    property <length> left-w: 900px;
+    property <length> bottom: root.notes ? root.height - 12px : root.height - 84px;
+    property <length> extras-h: root.extras.length > 0 && !root.notes ? 70px : 0px;
+    property <length> gap: 10px;
+    property <int> n: root.layers.length;
+    property <bool> opened: (root.open || root.fx-open) && root.n > 0 && !root.notes;
+    // Rows never go under a stage-safe height (2026-12-10: at eight sounds they were 41 px, and
+    // from seven the open sound had no height left and its knobs lay over the steps). A folded row
+    // holds a 60 px ON key; an open sound keeps room for readable knobs. What doesn't fit is
+    // counted on the FX row's "+N" key, which opens the Mixer with every sound.
+    property <length> fold-h: 66px;
+    property <length> open-min: 190px;
+    property <length> avail: root.bottom - root.top - root.extras-h;
+    // How many rows fit, the FX row included: open, one open row and folded ones; at rest, rows
+    // of at least a folded row's height.
+    property <int> fit: root.opened ? 1 + floor((root.avail - root.open-min) / (root.fold-h + root.gap)) : floor((root.avail + root.gap) / (root.fold-h + root.gap));
+    // The sounds shown, and how many are left for the Mixer.
+    property <int> shown: root.n + 1 <= root.fit ? root.n : max(1, root.fit - 1);
+    property <int> hidden: root.n - root.shown;
+    // The sounds' rows, then the FX row (when there are sounds).
+    property <int> rows: root.n > 0 ? root.shown + 1 : 0;
+    // The sound in row slot r: in order, except that the last slot shows the picked sound when
+    // it would be hidden.
+    pure function idx(r: int) -> int {
+        return root.hidden == 0 || r < root.shown - 1 ? r : (root.selected >= root.shown - 1 && root.selected < root.n ? root.selected : r);
+    }
+    property <int> sel: root.fx-open ? root.shown : (root.hidden == 0 || root.selected < root.shown - 1 ? root.selected : root.shown - 1);
+    property <length> open-h: root.avail - (root.rows - 1) * (root.fold-h + root.gap);
+    property <length> rest-h: root.rows == 0 ? 0px : min(124px, (root.avail - (root.rows - 1) * root.gap) / root.rows);
+    pure function row-y(i: int) -> length {
+        return root.top + (root.opened ? (i <= root.sel ? i * (root.fold-h + root.gap) : root.open-h + root.gap + (i - 1) * (root.fold-h + root.gap)) : i * (root.rest-h + root.gap));
+    }
+    pure function row-h(i: int) -> length {
+        return root.opened ? (i == root.sel ? root.open-h : root.fold-h) : root.rest-h;
+    }
+
+    // A tap outside the rows folds the open sound.
+    TouchArea {
+        mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none;
+        clicked => {
+            root.open = false;
+            if (root.fx-open) { root.fx(false); }
+        }
+    }
+
+    // ------------------------------------------------ steps, only from the second step
+    if root.has-steps: Key {
+        x: 24px;
+        y: 14px;
+        width: 64px;
+        height: 60px;
+        clicked => { root.prev(); }
+        Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: "−"; font-size: 28px; color: Palette.ink; }
+    }
+    for c[i] in root.has-steps ? root.steps : []: Pressable {
+        property <length> w: (root.width - 24px - 64px - 12px - 100px - 12px - (root.steps.length - 1) * 8px) / root.steps.length;
+        x: 100px + i * (self.w + 8px);
+        y: 14px;
+        width: self.w;
+        height: 60px;
+        border-radius: Shape.key;
+        background: c.state == 1 ? Palette.now : Palette.key;
+        border-width: 1px;
+        border-color: Palette.key-edge;
+        clicked => { root.goto-step(i); }
+        Text {
+            width: parent.width;
+            height: parent.height - 6px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            text: c.label;
+            font-size: Type.body;
+            font-weight: c.state == 1 ? 700 : 500;
+            color: c.state == 1 ? Palette.on-lit : (c.state == 0 ? Palette.past : Palette.ink);
+            overflow: elide;
+        }
+        Rectangle {
+            x: 8px;
+            y: parent.height - 8px;
+            width: parent.width - 16px;
+            height: 3px;
+            border-radius: 1px;
+            background: c.state == 1 ? Palette.on-lit : Palette.kind(c.kind);
+        }
+    }
+    if root.has-steps: Key {
+        x: root.width - 24px - 64px;
+        y: 14px;
+        width: 64px;
+        height: 60px;
+        clicked => { root.next(); }
+        Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: "+"; font-size: 28px; color: Palette.ink; }
+    }
+
+    // ------------------------------------------------ the sounds
+    if !root.notes && root.n == 0: Text {
+        x: 24px;
+        y: root.top + 20px;
+        width: root.left-w;
+        text: "No sounds on this step yet. Full mode adds them: FULL, then Sound.";
+        font-size: 22px;
+        color: Palette.muted;
+        wrap: word-wrap;
+    }
+    for r in root.notes ? 0 : root.shown: row := Rectangle {
+        property <int> i: root.idx(r);
+        property <LayerItem> l: root.layers[self.i];
+        property <bool> is-open: root.opened && r == root.sel;
+        property <bool> folded: root.opened && r != root.sel;
+        x: 24px;
+        y: root.row-y(r);
+        width: root.left-w;
+        height: root.row-h(r);
+        background: Palette.card;
+        border-width: self.is-open ? 2px : 1px;
+        border-color: self.is-open ? Palette.edit : Palette.rule;
+        TouchArea {
+            mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none;
+            clicked => { root.pick(row.i); root.open = true; }
+        }
+        Rectangle { x: 0; width: 6px; background: row.l.mute ? Palette.lamp-off : row.l.color; }
+        Key {
+            x: 18px;
+            y: row.is-open ? 12px : (parent.height - self.height) / 2;
+            width: 64px;
+            height: min(60px, parent.height - 6px);
+            on: !row.l.mute;
+            lamp: true;
+            tone: row.l.color;
+            clicked => { root.mute(row.i); }
+            Text { y: parent.height >= 52px ? 6px : 0; width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: "ON"; font-size: 15px; font-weight: 700; letter-spacing: 1.2px; color: row.l.mute ? Palette.text2 : Palette.ink; }
+        }
+        // Folded: name and preset on one line. At rest and open: the name over the preset.
+        if row.folded: Text {
+            x: 98px;
+            width: parent.width - 98px - 360px;
+            height: parent.height;
+            vertical-alignment: center;
+            text: row.l.name.to-uppercase() + "   " + row.l.preset;
+            font-size: 20px;
+            font-weight: 600;
+            color: row.l.mute ? Palette.muted : Palette.text;
+            overflow: elide;
+        }
+        if !row.folded: Label {
+            x: 98px;
+            y: row.is-open ? 12px : parent.height / 2 - 34px;
+            text: row.l.name.to-uppercase() + (row.l.mute ? "  ·  OFF" : "") + (row.l.loading ? "  ·  LOADING" : "") + (row.l.failed ? "  ·  STOPPED" : "");
+            color: row.l.mute ? Palette.label : row.l.color;
+        }
+        if !row.folded: Text {
+            x: 98px;
+            y: row.is-open ? 30px : parent.height / 2 - 14px;
+            // Open: it stops before NAME, or before PUSH TO LOAD while the wheel browses.
+            width: parent.width - 98px - (row.is-open ? (root.browse != "" ? 542px : 412px) : 380px);
+            text: row.is-open && root.browse != "" ? root.browse : row.l.preset;
+            font-size: Type.big + 4px;
+            font-weight: 500;
+            color: row.is-open && root.browse != "" ? Palette.edit : (row.l.mute ? Palette.muted : Palette.text);
+            overflow: elide;
+        }
+        // Open: the wheel browses (push loads), arrows load the next one now, MORE goes deeper.
+        if row.is-open && root.browse != "": KeyCap { x: parent.width - 534px; y: 40px; key: "PUSH TO LOAD"; tone: Palette.edit; }
+        // Open: NAME renames it, where the rename sheet types it.
+        if row.is-open: Key {
+            x: parent.width - 400px;
+            y: 12px;
+            width: 76px;
+            height: 60px;
+            clicked => { root.rename(row.i); }
+            Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: "NAME"; font-size: 15px; font-weight: 700; letter-spacing: 1.2px; color: Palette.ink; }
+        }
+        if row.is-open: Key {
+            x: parent.width - 314px;
+            y: 12px;
+            width: 64px;
+            height: 60px;
+            clicked => { root.program(-1); }
+            Icon { x: (parent.width - 24px) / 2; y: (parent.height - 24px) / 2; width: 24px; height: 24px; name: "prev"; tint: Palette.ink; }
+        }
+        if row.is-open: Key {
+            x: parent.width - 242px;
+            y: 12px;
+            width: 64px;
+            height: 60px;
+            clicked => { root.program(1); }
+            Icon { x: (parent.width - 24px) / 2; y: (parent.height - 24px) / 2; width: 24px; height: 24px; name: "next"; tint: Palette.ink; }
+        }
+        if row.is-open: Button {
+            x: parent.width - 168px;
+            y: 12px;
+            width: 152px;
+            height: 60px;
+            label: "MORE";
+            accent: Palette.edit;
+            clicked => { root.more(); }
+        }
+        // At rest and folded: the zone over the keys and the level.
+        if !row.is-open: Rectangle {
+            x: parent.width - 350px;
+            y: (parent.height - 8px) / 2;
+            width: 150px;
+            height: 8px;
+            border-radius: 2px;
+            background: Palette.well;
+            Rectangle {
+                x: row.l.zone-from * parent.width;
+                width: max(4px, (row.l.zone-to - row.l.zone-from) * parent.width);
+                border-radius: 2px;
+                background: row.l.mute ? Palette.lamp-off : row.l.color;
+            }
+        }
+        if !row.is-open: Mono {
+            x: parent.width - 186px;
+            width: 166px;
+            height: parent.height;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+            text: row.l.level;
+            font-size: row.folded ? 22px : Type.big;
+            color: row.l.mute ? Palette.past : Palette.ink;
+        }
+        // Open: its four Q-Links, the fourth always its level.
+        for k[j] in row.is-open ? root.knobs : []: PlayKnob {
+            property <length> kw: (parent.width - 36px - 30px) / 4;
+            x: 18px + j * (self.kw + 10px);
+            y: 80px;
+            width: self.kw;
+            height: parent.height - 92px;
+            item: k;
+            number: j + 1;
+            tint: row.l.color;
+            turn(d) => { root.turn(j + 1, d); }
+        }
+    }
+    // The FX row: the step's reverb and delay, sent from every lit sound together.
+    if !root.notes && root.n > 0: fxr := Rectangle {
+        property <bool> is-open: root.opened && root.fx-open;
+        property <bool> folded: root.opened && !root.fx-open;
+        property <length> more-w: root.hidden > 0 ? 196px : 0px;
+        x: 24px;
+        y: root.row-y(root.shown);
+        width: root.left-w;
+        height: root.row-h(root.shown);
+        background: Palette.card;
+        border-width: self.is-open ? 2px : 1px;
+        border-color: self.is-open ? Palette.look : Palette.rule;
+        TouchArea {
+            mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none;
+            clicked => { root.open = false; root.fx(true); }
+        }
+        Rectangle { x: 0; width: 6px; background: Palette.look; }
+        Icon { x: 30px; y: fxr.is-open ? 26px : (parent.height - 24px) / 2; width: 24px; height: 24px; name: "fx"; tint: Palette.look; }
+        Label {
+            x: 98px;
+            y: fxr.is-open ? 12px : (fxr.folded ? (parent.height - 16px) / 2 : parent.height / 2 - 34px);
+            text: fxr.is-open ? "FX  ·  EVERY LIT SOUND TOGETHER" : "FX";
+            color: Palette.look;
+        }
+        if !fxr.folded: Text {
+            x: 98px;
+            y: fxr.is-open ? 30px : parent.height / 2 - 14px;
+            width: parent.width - 120px - fxr.more-w;
+            text: root.fx-line;
+            font-size: Type.big + 4px;
+            font-weight: 500;
+            color: Palette.text;
+            overflow: elide;
+        }
+        if fxr.folded: Text {
+            x: 160px;
+            width: parent.width - 180px - fxr.more-w;
+            height: parent.height;
+            vertical-alignment: center;
+            text: root.fx-line;
+            font-size: 20px;
+            color: Palette.text2;
+            overflow: elide;
+        }
+        for k[j] in fxr.is-open ? root.knobs : []: PlayKnob {
+            property <length> kw: (parent.width - 36px - 30px) / 4;
+            x: 18px + j * (self.kw + 10px);
+            y: 80px;
+            width: self.kw;
+            height: parent.height - 92px;
+            item: k;
+            number: j + 1;
+            tint: Palette.look;
+            turn(d) => { root.turn(j + 1, d); }
+        }
+        // The sounds that don't fit: the Mixer shows every one.
+        if root.hidden > 0: Button {
+            x: parent.width - 16px - 170px;
+            y: fxr.is-open ? 12px : (parent.height - self.height) / 2;
+            width: 170px;
+            height: min(60px, parent.height - 6px);
+            label: "+" + root.hidden + " MORE";
+            size: 16;
+            clicked => { root.more-sounds(); }
+        }
+    }
+    // What the step also uses that Simple can't edit: it plays, so it shows.
+    if root.extras-h > 0: Rectangle {
+        x: 24px;
+        y: root.bottom - 60px;
+        width: root.left-w;
+        height: 60px;
+        background: Palette.card;
+        border-width: 1px;
+        border-color: Palette.rule;
+        Lamp { x: 14px; y: 28px; width: 14px; on: true; tone: Palette.look; }
+        Label { x: 38px; height: parent.height; vertical-alignment: center; text: "ALSO ON THIS STEP"; }
+        for e[i] in root.extras: Rectangle {
+            x: 206px + i * 170px;
+            y: 15px;
+            width: 160px;
+            height: 30px;
+            border-radius: Shape.key;
+            border-width: 1px;
+            border-color: Palette.key-edge;
+            Text { x: 8px; width: parent.width - 16px; height: parent.height; vertical-alignment: center; text: e; font-size: 16px; color: Palette.ink; overflow: elide; }
+        }
+        Button {
+            x: parent.width - 150px;
+            y: 0;
+            width: 150px;
+            height: 60px;
+            label: "OPEN IN FULL";
+            size: 15;
+            clicked => { root.more(); }
+        }
+    }
+
+    // ------------------------------------------------ notes: the song's chords
+    if root.notes && root.chords.length == 0: Text {
+        x: 24px;
+        y: root.top + 20px;
+        width: root.left-w;
+        text: "No chords for this song in the set.";
+        font-size: 22px;
+        color: Palette.muted;
+    }
+    if root.notes: Rectangle {
+        x: 24px;
+        y: root.top;
+        width: root.left-w;
+        height: root.bottom - root.top;
+        clip: true;
+        for c in root.chords: Rectangle {
+            x: c.x;
+            y: c.y;
+            width: c.w;
+            height: c.size * 1.42;
+            if c.in-group: Rectangle { x: -12px; width: 3px; background: Palette.button-border; }
+            if c.kind == 1 && c.current: Rectangle {
+                x: 0;
+                y: 2px;
+                width: min(parent.width, sec.preferred-width + 16px);
+                height: c.size * 1.5;
+                border-radius: Shape.key;
+                background: Palette.kind(c.tone);
+            }
+            sec := Text {
+                x: c.kind == 1 && c.current ? 8px : 0px;
+                width: parent.width - self.x;
+                y: c.kind == 1 || c.kind == 3 ? 6px : 0px;
+                text: c.kind == 1 ? c.text.to-uppercase() : c.text;
+                font-size: c.size;
+                font-weight: c.kind == 0 || c.current ? 700 : 500;
+                letter-spacing: c.kind == 1 || c.kind == 3 ? 1.5px : 0px;
+                color: c.kind == 0 ? Palette.text : (c.kind == 1 ? (c.current ? Palette.on-lit : Palette.kind(c.tone)) : Palette.muted);
+                overflow: elide;
+            }
+        }
+    }
+    if root.notes && root.chords-cut: Label { x: 24px; y: root.bottom - 18px; text: "MORE BELOW  ·  FULL SHEET ON PERFORM IN FULL MODE"; }
+
+    // ------------------------------------------------ right: next song, then hands or sounds
+    Rectangle {
+        x: 940px;
+        y: root.top;
+        width: root.width - 940px - 24px;
+        height: 104px;
+        background: Palette.card;
+        border-width: 1px;
+        border-color: Palette.rule;
+        Label { x: 14px; y: 12px; text: root.next-title == "" ? "LAST SONG" : "NEXT SONG"; }
+        Text { x: 14px; y: 32px; width: parent.width - 28px; text: root.next-title == "" ? "End of set" : root.next-title; font-size: 26px; font-weight: 600; color: Palette.text; overflow: elide; }
+        Text { x: 14px; y: 70px; width: parent.width - 28px; text: root.next-detail; font-size: 17px; color: Palette.text2; overflow: elide; }
+    }
+    property <length> side-y: root.top + 116px;
+    property <length> own-h: root.shared-from != "" ? 128px : 0px;
+    if !root.notes: Rectangle {
+        x: 940px;
+        y: root.side-y;
+        width: root.width - 940px - 24px;
+        height: root.bottom - root.side-y - root.own-h - (root.own-h > 0 ? 10px : 0px);
+        background: Palette.card;
+        border-width: 1px;
+        border-color: Palette.rule;
+        Label { x: 14px; y: 12px; text: "YOUR HANDS"; }
+        for k[j] in root.knobs: Rectangle {
+            x: 14px;
+            y: 40px + j * 38px;
+            width: parent.width - 28px;
+            height: 30px;
+            QBadge { x: 0; y: 4px; number: j + 1; on: k.name != ""; tone: Palette.edit; }
+            Text {
+                x: 44px;
+                width: parent.width - 44px;
+                height: parent.height;
+                vertical-alignment: center;
+                text: k.name == "" ? "–" : k.name + (root.fx-open ? "  ·  FX" : (root.selected < root.layers.length ? "  ·  " + root.layers[root.selected].name : ""));
+                font-size: Type.body;
+                color: Palette.text;
+                overflow: elide;
+            }
+        }
+    }
+    if root.notes: Label { x: 940px; y: root.side-y + 4px; text: "SOUNDS NOW"; }
+    for l[i] in root.notes ? root.layers : []: Rectangle {
+        x: 940px;
+        y: root.side-y + 30px + i * 62px;
+        width: root.width - 940px - 24px;
+        height: 54px;
+        visible: self.y + self.height <= root.bottom - root.own-h;
+        background: Palette.card;
+        border-width: 1px;
+        border-color: Palette.rule;
+        Rectangle { x: 12px; y: (parent.height - 10px) / 2; width: 10px; height: 10px; border-radius: 5px; background: l.mute ? Palette.lamp-off : l.color; }
+        Text { x: 32px; width: parent.width - 120px; height: parent.height; vertical-alignment: center; text: l.name + " · " + l.preset; font-size: Type.body; color: l.mute ? Palette.muted : Palette.text; overflow: elide; }
+        Mono { x: parent.width - 96px; width: 84px; height: parent.height; vertical-alignment: center; horizontal-alignment: right; text: l.level; font-size: Type.body; color: l.mute ? Palette.past : Palette.text2; }
+    }
+    // A step that plays an earlier step's sounds: edits change that step's sounds too (2026-12-10,
+    // option A). MAKE OWN gives this step its own copy.
+    if root.own-h > 0: Rectangle {
+        x: 940px;
+        y: root.bottom - root.own-h;
+        width: root.width - 940px - 24px;
+        height: root.own-h;
+        background: Palette.card;
+        border-width: 1px;
+        border-color: Palette.rule;
+        Label { x: 14px; y: 12px; text: "SOUNDS FROM " + root.shared-from.to-uppercase(); color: Palette.amber-ink; }
+        Text { x: 14px; y: 32px; width: parent.width - 28px; text: "Edits here change " + root.shared-from + " too."; font-size: 16px; color: Palette.text2; overflow: elide; }
+        Button {
+            x: 14px;
+            y: parent.height - 68px;
+            width: parent.width - 28px;
+            height: 60px;
+            label: "MAKE OWN";
+            clicked => { root.make-own(); }
+        }
+    }
+
+    // ------------------------------------------------ who plays where
+    if !root.notes: Rectangle {
+        x: 24px;
+        y: root.height - 74px;
+        width: root.width - 48px;
+        height: 1px;
+        background: Palette.rule;
+    }
+    if !root.notes: Label { x: 24px; y: root.height - 62px; text: "KEYS"; }
+    if !root.notes: ZoneKeys {
+        x: 110px;
+        y: root.height - 66px;
+        width: root.width - 110px - 24px;
+        height: 58px;
+        layers: root.layers;
+        keys: root.key-count;
+    }
+}

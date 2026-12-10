@@ -34,16 +34,31 @@ pub struct PadRouter {
     /// 0..4: A to D.
     pub bank: u8,
     pub shift: bool,
+    /// The kit pad each of the 16 pads plays while it is down, so that its release goes to that
+    /// kit pad whatever SHIFT, the bank or the page did in between (a Hold pad sounds until its
+    /// release).
+    playing: [Option<u8>; 16],
 }
 
 impl PadRouter {
     /// A pad event, PAD 1..=16.
-    pub fn pad(&self, pad: u8, velocity: u8) -> PadAction {
-        match self.role {
+    pub fn pad(&mut self, pad: u8, velocity: u8) -> PadAction {
+        let held = &mut self.playing[pad.clamp(1, 16) as usize - 1];
+        if velocity == 0 {
+            if let Some(kit_pad) = held.take() {
+                return PadAction::Play { pad: kit_pad as usize, velocity };
+            }
+        }
+        let action = match self.role {
             PadRole::Samples if !self.shift => Self::play(self.bank, pad, velocity),
             PadRole::Chop => PadAction::Tap { pad, velocity },
             _ => PadAction::Forward { pad, velocity },
-        }
+        };
+        *held = match action {
+            PadAction::Play { pad: kit_pad, velocity } if velocity > 0 => Some(kit_pad as u8),
+            _ => None,
+        };
+        action
     }
 
     fn play(bank: u8, pad: u8, velocity: u8) -> PadAction {
@@ -100,6 +115,26 @@ mod tests {
         assert_eq!(r.pad(16, 0), PadAction::Play { pad: 47, velocity: 0 });
         r.shift = true;
         assert_eq!(r.pad(3, 90), PadAction::Forward { pad: 3, velocity: 90 });
+    }
+
+    #[test]
+    fn a_release_goes_to_the_kit_pad_its_press_played() {
+        // A Hold pad sounds until its release: SHIFT, another bank or another page in between
+        // must not send that release somewhere else.
+        let mut r = PadRouter { role: PadRole::Samples, ..Default::default() };
+        assert_eq!(r.pad(1, 100), PadAction::Play { pad: 0, velocity: 100 });
+        assert!(r.bank_button(1));
+        assert_eq!(r.pad(1, 0), PadAction::Play { pad: 0, velocity: 0 }, "the bank changed while it was held");
+        assert_eq!(r.pad(1, 0), PadAction::Play { pad: 16, velocity: 0 }, "a release with no press goes as before");
+        assert_eq!(r.pad(2, 100), PadAction::Play { pad: 17, velocity: 100 });
+        r.shift = true;
+        assert_eq!(r.pad(2, 0), PadAction::Play { pad: 17, velocity: 0 }, "SHIFT came down while it was held");
+        r.shift = false;
+        assert_eq!(r.pad(3, 100), PadAction::Play { pad: 18, velocity: 100 });
+        r.role = PadRole::Steps;
+        assert_eq!(r.pad(3, 0), PadAction::Play { pad: 18, velocity: 0 }, "the page left Samples while it was held");
+        assert_eq!(r.pad(3, 90), PadAction::Forward { pad: 3, velocity: 90 });
+        assert_eq!(r.pad(3, 0), PadAction::Forward { pad: 3, velocity: 0 });
     }
 
     #[test]

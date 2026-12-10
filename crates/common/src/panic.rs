@@ -5,19 +5,51 @@
 //! panic aborts the whole process, so the supervisor or the host manager restarts it instead
 //! of leaving it running without the thread that died.
 
+use std::cell::Cell;
+
+thread_local! {
+    /// How many `catch` calls this thread is inside.
+    static CATCHING: Cell<u32> = const { Cell::new(0) };
+}
+
 /// Installs a panic hook that prints the panic and aborts the process, unless the panicking
-/// thread is named in `caught` (those catch their panics with `catch_unwind`).
+/// thread is named in `caught` and the panic happens inside `catch`, which takes it. A panic on
+/// such a thread outside `catch` (before or after its caught loop) is caught by nothing: it
+/// aborts and is reported as unhandled, like any other.
 pub fn abort_unless_caught(caught: &'static [&'static str]) {
     let print = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         print(info);
         let name = std::thread::current().name().map(str::to_owned);
-        let survives = name.as_deref().is_some_and(|n| caught.contains(&n));
+        let survives = survives(name.as_deref(), caught, catching());
         report(info, name.as_deref().unwrap_or(""), survives);
         if !survives {
             std::process::abort();
         }
     }));
+}
+
+/// `std::panic::catch_unwind`, telling the hook that this thread takes the panic.
+pub fn catch<R>(f: impl FnOnce() -> R) -> std::thread::Result<R> {
+    struct Out;
+    impl Drop for Out {
+        fn drop(&mut self) {
+            CATCHING.with(|c| c.set(c.get().saturating_sub(1)));
+        }
+    }
+    CATCHING.with(|c| c.set(c.get() + 1));
+    let _out = Out;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+}
+
+/// This thread is inside `catch`.
+pub fn catching() -> bool {
+    CATCHING.with(|c| c.get() > 0)
+}
+
+/// A panic is taken (the process goes on) only on a thread named in `caught`, inside `catch`.
+fn survives(thread: Option<&str>, caught: &[&str], catching: bool) -> bool {
+    catching && thread.is_some_and(|n| caught.contains(&n))
 }
 
 /// The panic as a report (docs/reporting.md): queued if the player said yes to crash reports,
@@ -49,12 +81,27 @@ fn report(info: &std::panic::PanicHookInfo<'_>, thread: &str, survives: bool) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_panic_survives_only_inside_a_catch_on_a_named_thread() {
+        assert!(super::survives(Some("brain"), &["brain"], true));
+        // The brain thread outside its caught loop: nothing catches it, so it is no handled panic.
+        assert!(!super::survives(Some("brain"), &["brain"], false));
+        assert!(!super::survives(Some("other"), &["brain"], true));
+        assert!(!super::survives(None, &["brain"], true));
+        assert!(!super::catching());
+        assert!(super::catch(super::catching).unwrap());
+        assert!(!super::catching());
+        // Nested: the outer catch still holds after the inner one ends.
+        assert!(super::catch(|| super::catch(|| ()).is_ok() && super::catching()).unwrap());
+        assert!(!super::catching());
+    }
+
+    #[test]
     fn a_named_thread_can_catch_its_panic() {
         // Only the caught side: the abort side would end the test process.
         super::abort_unless_caught(&["caught"]);
         let r = std::thread::Builder::new()
             .name("caught".into())
-            .spawn(|| std::panic::catch_unwind(|| panic!("boom")).is_err())
+            .spawn(|| super::catch(|| panic!("boom")).is_err())
             .unwrap()
             .join()
             .unwrap();

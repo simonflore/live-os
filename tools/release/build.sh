@@ -23,6 +23,12 @@ fi
 rustup target list --installed | grep -qx "$TARGET" || rustup target add "$TARGET"
 command -v cargo-zigbuild >/dev/null || cargo install --locked cargo-zigbuild
 
+# Panic locations carry source paths: the workspace's and the cargo registry's. Remapped to neutral
+# names, so a package built on anyone's machine names no home folder (the leak check would stop it).
+ROOT="$(pwd -P)"
+CARGO_HOME_DIR="$(cd "${CARGO_HOME:-$HOME/.cargo}" && pwd -P)"
+REMAP="--remap-path-prefix=$ROOT=/build/live-os --remap-path-prefix=$CARGO_HOME_DIR=/build/cargo"
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="$REMAP" \
 cargo zigbuild --locked --release -p engine -p live -p vsthost -p supervisor -p basic-keys --target "$TARGET.2.34"
 
 # The input and xkbcommon crates still pass -linput / -lxkbcommon / -ludev to the linker; every symbol
@@ -32,7 +38,7 @@ mkdir -p "$shim/lib"
 for l in input xkbcommon udev; do
     zig cc -target aarch64-linux-gnu.2.34 -shared -o "$shim/lib/lib$l.so" "$shim/empty.c"
 done
-CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-L native=$shim/lib" \
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-L native=$shim/lib $REMAP" \
 cargo zigbuild --locked --release -p ui --bin mpc-ui --target "$TARGET.2.34" \
     --config 'target.aarch64-unknown-linux-gnu.libudev.rustc-link-lib=[]'
 echo "build.sh: target/$TARGET/release"

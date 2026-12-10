@@ -21,9 +21,17 @@ impl Brain {
     }
 
     pub(super) fn surface_event(&mut self, e: FromRender, h: &mut dyn Hosts, o: &mut dyn Out) {
+        if self.help_event(&e) {
+            if !matches!(e, FromRender::Button { button: Button::Stop, down: true }) {
+                return;
+            }
+        }
         match e {
             FromRender::PortProgram { port, msg } => self.port_program(port, msg, h, o),
             FromRender::PortCc { port, msg } => {
+                if self.device_control(port, msg, h, o) {
+                    return;
+                }
                 let (cc, v) = match msg[0] & 0xF0 {
                     0xB0 => (msg[1], msg[2]),
                     0xD0 => (128, msg[1]),
@@ -79,6 +87,8 @@ impl Brain {
                 self.knob_gain = self.accel.gain(knob, d, Instant::now());
                 if self.arp_held {
                     self.arp_knob(knob, d, o);
+                } else if self.screen == "play" {
+                    self.play_knob(knob, d, h, o);
                 } else if self.screen == "sound" {
                     self.knob(knob, d, h, o);
                 } else {
@@ -96,6 +106,13 @@ impl Brain {
                 }
                 self.changed = true;
             }
+            FromRender::Wheel(d) if self.trying.is_some() => {
+                if self.shift {
+                    self.try_letter(d.signum() as i32, h, o);
+                } else {
+                    self.try_move(d.signum() as i32, h, o);
+                }
+            }
             FromRender::Wheel(d) if self.wheel.is_some() => {
                 let (cmd, step) = self.wheel.clone().expect("checked");
                 let v = d as f32 * step;
@@ -104,6 +121,10 @@ impl Brain {
                     Ok(c) if !matches!(c, Cmd::Wheel { .. }) => self.command(c, h, o),
                     _ => self.wheel = None,
                 }
+                self.changed = true;
+            }
+            FromRender::Wheel(d) if self.screen == "play" => {
+                self.play_wheel(d as i32, h);
                 self.changed = true;
             }
             FromRender::Wheel(_) if self.screen != "sound" => {}
@@ -117,6 +138,14 @@ impl Brain {
             }
             // On stage pads 1-16 pick the song's steps (Ours, after Gig Performer's and Camelot's
             // scene pads); on the Sound page they pick sounds and sections.
+            FromRender::Pad { pad, velocity } if self.seq.held => self.parts_pad(pad, velocity, h, o),
+            // Play: pick a sound and switch sounds on and off, unless the song's pads play samples.
+            FromRender::Pad { pad, velocity } if self.screen == "play" && self.song_pads().is_empty() => {
+                if velocity > 0 {
+                    self.play_pad(pad, h, o);
+                    self.changed = true;
+                }
+            }
             FromRender::Pad { pad, velocity } if self.screen != "sound" => {
                 if velocity > 0 {
                     if let Some(p) = self.set.step_position(self.pos.song, pad as usize - 1) {
@@ -158,6 +187,18 @@ impl Brain {
                     self.shift = down;
                     return;
                 }
+                // In a song with parts: TRACK MUTE held makes the pads the parts pads, NEXT SEQ
+                // held while they play vamps (docs/sequencer.md).
+                if button == Button::TrackMute && (self.seq.held || (down && self.parts().is_some())) {
+                    self.power.other_control();
+                    self.parts_hold(down, h, o);
+                    return;
+                }
+                if button == Button::NextSeq && (self.seq.vamp || (down && self.seq.playing && self.parts().is_some())) {
+                    self.power.other_control();
+                    self.vamp_button(down, o);
+                    return;
+                }
                 if button == Button::Arp {
                     self.power.other_control();
                     self.arp_button(down, o);
@@ -178,6 +219,7 @@ impl Brain {
                     }
                     Button::Stop if self.sample_hands() => self.samples_op(rig::samples::SampleOp::Stop, o),
                     Button::KeyRanges => self.command(Cmd::LearnZone, h, o),
+                    Button::Levels16 => self.command(Cmd::KeybedAux, h, o),
                     // The keybed by octaves (2026-12-08); SHIFT: the selected sound.
                     Button::OctDown if self.shift => self.command(Cmd::Transpose { delta: -12 }, h, o),
                     Button::OctUp if self.shift => self.command(Cmd::Transpose { delta: 12 }, h, o),
@@ -185,8 +227,17 @@ impl Brain {
                     Button::OctUp => self.command(Cmd::KeybedOctave { delta: 1 }, h, o),
                     Button::TrackMute => self.command(Cmd::Mute, h, o),
                     Button::Copy => self.command(Cmd::OwnSounds, h, o),
+                    // While trying presets the push keeps the one playing, as Add to song.
+                    Button::WheelPush if self.trying.is_some() => {
+                        if self.save_mode != SaveMode::Locked {
+                            self.try_keep();
+                        }
+                    }
+                    Button::WheelPush if self.screen == "play" && self.play_push(h, o) => {}
                     Button::WheelPush => self.command(Cmd::Save, h, o),
                     Button::Sounds => self.ask_screen("sound", o),
+                    // Simple mode: MAIN on Play swaps the song's sounds and its chords.
+                    Button::Main if self.screen == "play" => self.set_notes(!self.notes_on()),
                     Button::Main => self.ask_screen("perform", o),
                     Button::Browser => self.ask_screen("browser", o),
                     Button::NextSeq => self.ask_screen("setlist", o),
@@ -235,16 +286,10 @@ impl Brain {
                     Button::Menu => self.ask_screen("global", o),
                     Button::TrackEdit => self.ask_screen("touch", o),
                     Button::FullLevel => self.command(Cmd::Curve, h, o),
-                    Button::Erase => {
-                        let now = Instant::now();
-                        if self.erase_at.is_some_and(|t| now.duration_since(t) < Duration::from_secs(3)) {
-                            self.erase_at = None;
-                            self.command(Cmd::RemoveLayer, h, o);
-                        } else if let Some(l) = self.sel_layer() {
-                            self.message = format!("Press ERASE again to remove {}", l.name);
-                            self.erase_at = Some(now);
-                        }
-                    }
+                    // Ours: ERASE is Panic and nothing else. The engine ran its Panic before it
+                    // sent the button on, so only the brain's own part is left, and no Panic goes
+                    // back to the engine.
+                    Button::Erase => self.midi_panic(),
                     Button::Rec => self.command(Cmd::LearnCc, h, o),
                     Button::SampleEdit => {
                         self.ask_screen("sound", o);
@@ -265,6 +310,48 @@ impl Brain {
                 }
             }
         }
+    }
+
+    /// While help is open: a control the player touches is explained instead of acting. True
+    /// when `e` was taken for help. The keys, footswitch, pedals and MIDI always play; STOP is
+    /// explained and still stops.
+    pub(super) fn help_event(&mut self, e: &FromRender) -> bool {
+        let Some(until) = self.help_until else { return false };
+        let now = Instant::now();
+        if now > until {
+            self.help_until = None;
+            return false;
+        }
+        let name = match *e {
+            FromRender::Button { button, down } => {
+                if button == Button::Shift {
+                    self.shift = down;
+                }
+                if !down {
+                    return true;
+                }
+                format!("{button:?}")
+            }
+            FromRender::Pad { pad, velocity } => {
+                if velocity == 0 {
+                    return true;
+                }
+                format!("pad:{pad}")
+            }
+            FromRender::KnobTouch { knob, down } => {
+                if !down {
+                    return true;
+                }
+                format!("qlink:{knob}")
+            }
+            FromRender::Wheel(d) => format!("wheel:{}", d.signum()),
+            _ => return false,
+        };
+        self.help_until = Some(now + HELP_IDLE);
+        self.screen_ask = format!("help:{name}");
+        self.screen_seq = self.screen_seq.wrapping_add(1);
+        self.changed = true;
+        true
     }
 
     pub(super) fn ask_screen(&mut self, name: &str, o: &mut dyn Out) {

@@ -508,14 +508,18 @@ pub fn resume(root: &Path, progress: &mut Progress) -> Result<Option<Restored>, 
     let m = read(&staging).map_err(|e| format!("restore of {}: {e}", p.name))?;
     let bfiles = backup.join(FILES);
     for item in &m.items {
+        let staged = staging.join(FILES).join(item);
+        // The setup has files for this item and none is staged any more: a run before this one
+        // (cut off by the power) already put it in. What is live is the new setup's, so it
+        // must not go aside as if it were the old one's (the unit may have had none).
+        let put_in = !staged.exists() && m.files.iter().any(|f| under(&f.path, item));
         // A file's `.bak` belongs to the setup it was saved in, so it goes aside with it.
         for n in [item.clone(), format!("{item}.bak")] {
             let (live, old) = (root.join(&n), bfiles.join(&n));
-            if live.symlink_metadata().is_ok() && old.symlink_metadata().is_err() {
+            if !put_in && live.symlink_metadata().is_ok() && old.symlink_metadata().is_err() {
                 move_to(&live, &old)?;
             }
         }
-        let staged = staging.join(FILES).join(item);
         if staged.exists() {
             move_to(&staged, &root.join(item))?;
         }

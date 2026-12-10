@@ -28,7 +28,10 @@ pub struct Found {
 
 /// The rawmidi devices of every card except `skip` (the surface and DIN, which lived opens by
 /// their own flags), in card order. Two devices with one name are told apart as "Name 2".
-pub fn scan(asound: &Path, skip: &[u32]) -> Vec<Found> {
+/// `prev` is the last scan: a device still on the same card keeps the name it had, so when the
+/// first of two same-named devices is unplugged the second stays "Name 2" (its port, roles and
+/// layers) instead of taking the first's. A card keeps its number while it stays plugged in.
+pub fn scan(asound: &Path, skip: &[u32], prev: &[Found]) -> Vec<Found> {
     let mut cards: Vec<u32> = std::fs::read_dir(asound)
         .into_iter()
         .flatten()
@@ -37,7 +40,8 @@ pub fn scan(asound: &Path, skip: &[u32]) -> Vec<Found> {
         .filter(|c| !skip.contains(c))
         .collect();
     cards.sort_unstable();
-    let mut out: Vec<Found> = Vec::new();
+    // Each device with its base name and, when it was there last time, the name it had.
+    let mut seen: Vec<(String, Found)> = Vec::new();
     for c in cards {
         let mut devs: Vec<u32> = std::fs::read_dir(asound.join(format!("card{c}")))
             .into_iter()
@@ -51,16 +55,31 @@ pub fn scan(asound: &Path, skip: &[u32]) -> Vec<Found> {
             let Some(base) = text.lines().map(str::trim).find(|l| !l.is_empty()) else { continue };
             let input = text.lines().any(|l| l.starts_with("Input "));
             let output = text.lines().any(|l| l.starts_with("Output "));
-            let mut name = base.to_string();
+            let dev = format!("hw:{c},{d}");
+            let kept = prev.iter().find(|f| f.dev == dev && is_named(&f.name, base)).map(|f| f.name.clone()).unwrap_or_default();
+            seen.push((base.to_string(), Found { name: kept, dev, input, output }));
+        }
+    }
+    let taken: Vec<String> = seen.iter().map(|(_, f)| f.name.clone()).filter(|n| !n.is_empty()).collect();
+    let mut out: Vec<Found> = Vec::new();
+    for (base, mut f) in seen {
+        if f.name.is_empty() {
+            let mut name = base.clone();
             let mut n = 1;
-            while name == KEYS || name == rig::midi::DIN || out.iter().any(|f| f.name == name) {
+            while name == KEYS || name == rig::midi::DIN || taken.contains(&name) || out.iter().any(|o| o.name == name) {
                 n += 1;
                 name = format!("{base} {n}");
             }
-            out.push(Found { name, dev: format!("hw:{c},{d}"), input, output });
+            f.name = name;
         }
+        out.push(f);
     }
     out
+}
+
+/// `name` is what `scan` calls a device named `base`: the base itself or "base N".
+fn is_named(name: &str, base: &str) -> bool {
+    name == base || name.strip_prefix(base).and_then(|r| r.strip_prefix(' ')).is_some_and(|n| n.parse::<u32>().is_ok_and(|n| n >= 2))
 }
 
 /// The card of an ALSA device name ("hw:1,0,2" -> 1).
@@ -187,7 +206,7 @@ mod tests {
         card(&root, 4, 0, "MPK mini 3\n\nInput 0\n  Rx bytes     : 0\n");
         card(&root, 10, 0, "Synth\n\nOutput 0\n  Tx bytes     : 0\n");
         std::fs::create_dir_all(root.join("card2")).unwrap();
-        let f = scan(&root, &[1]);
+        let f = scan(&root, &[1], &[]);
         assert_eq!(
             f,
             vec![
@@ -197,7 +216,7 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&root);
-        assert!(scan(&root, &[]).is_empty(), "no /proc/asound (the Mac)");
+        assert!(scan(&root, &[], &[]).is_empty(), "no /proc/asound (the Mac)");
         assert_eq!(card_of("hw:1,0,2"), Some(1));
         let cards = " 0 [ACVR2          ]: simple-card - ACVR2\n                      ACVR2\n 1 [N4             ]: USB-Audio - Stage Keyboard\n 2 [M37            ]: USB-Audio - MPC Key 37\n";
         assert_eq!(card_in("hw:M37,0,1", cards), Some(2));

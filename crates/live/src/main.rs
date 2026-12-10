@@ -14,7 +14,7 @@
 //!
 //! usage: lived [--rt] [--block 64] [--periods 3] [--alsa-out hw:0,0] [--alsa-in hw:0,0]
 //!              [--midi-in DEV]... [--surface-out DEV] [--din-out DEV] [--set PATH]
-//!              [--pedal-client WORD] [--sounds DIR] [--plugins DIR] [--sock PATH] [--control PATH] [--position PATH] [--vsthost PATH] [--footswitch-cc 69] [--plugin-env KEY=VALUE]...
+//!              [--pedal-client WORD] [--sounds DIR] [--plugins DIR] [--sock PATH] [--control PATH] [--position PATH] [--vsthost PATH] [--footswitch-cc 69] [--footswitch-reversed] [--plugin-env KEY=VALUE]...
 //! Exit codes: 10 = back to the stock app (SHIFT + MENU held 2 s), 11 = safe mode (SHIFT + STOP).
 
 use std::io::{BufRead, BufReader, Write};
@@ -42,7 +42,7 @@ use hostlink::{HostState, SlotId};
 use live::brain::{Brain, FromRender, Hosts, Out, Paths, SlotStatus, ToRender, SLOTS};
 use live::midiout::{Outs, MAX_OUT, MAX_PORTS};
 use live::ports::PortTable;
-use live::zone::{PORT_DIN, PORT_KEYS};
+use live::zone::{keybed_from, PORT_DIN, PORT_KEYS};
 use rig::proto::{Cmd, ENGINE_SOCK};
 use setlist::Position;
 use vst2::{MidiEvent, PluginState, MAX_EVENTS};
@@ -61,6 +61,8 @@ mod brain_thread;
 mod shared;
 #[path = "lived/engine_link.rs"]
 mod engine_link;
+#[path = "lived/stats.rs"]
+mod stats;
 use args::*;
 use hosts::*;
 use meters::*;
@@ -98,7 +100,7 @@ static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// code): what the heartbeat goes by.
 static RENDERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LEAVING: AtomicBool = AtomicBool::new(false);
-/// No brain could be kept running (`brain_keeper`): the engine ends as failed.
+/// No brain could be kept running (`brain_keeper`): the engine ends for safe mode (`final_code`).
 static BRAIN_LOST: AtomicBool = AtomicBool::new(false);
 /// The supervisor's hang watchdog names its heartbeat file here (`supervisor::watchdog`).
 const HEARTBEAT_ENV: &str = "LIVE_HEARTBEAT";
@@ -274,12 +276,20 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
     let stop = Arc::new(AtomicBool::new(false));
     let ticker = {
         let (stop, mgr, slots, ports, usb) = (stop.clone(), mgr.clone(), slots.clone(), ports.clone(), usb_status.clone());
+        let block = args.block;
         std::thread::spawn(move || {
+            let mut bufs = stats::StatsBufs::new(slots.len());
+            let mut stats_at = Instant::now();
             while !stop.load(Ordering::Relaxed) {
                 {
                     let mut m = mgr.lock().unwrap_or_else(|e| e.into_inner());
-                    m.tick(Instant::now());
+                    let now = Instant::now();
+                    m.tick(now);
                     publish(&m, &slots, sh);
+                    if now >= stats_at {
+                        stats::publish(&m, &slots, block, sh, &mut bufs);
+                        stats_at = now + stats::STATS_EVERY;
+                    }
                 }
                 // The brain asks for these again when their count moves.
                 sh.ports_gen.store(ports.lock().unwrap_or_else(|e| e.into_inner()).gen, Ordering::Relaxed);
@@ -316,7 +326,7 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
     let mut inputs = Inputs::new(Event::Wheel(0));
     let mut gate = NextGate::new();
     let hold = (FOOTSWITCH_HOLD_S * SAMPLE_RATE as f64) as u64;
-    let mut footswitch = live::footswitch::Footswitch::new(args.footswitch_cc, hold);
+    let mut footswitch = live::footswitch::Footswitch::new(args.footswitch_cc, hold).reversed(args.footswitch_reversed);
     let mut din_switch = args.next_din.map(|(st, d1)| live::footswitch::Footswitch::message(st, d1, hold));
     let mut router = engine::keys::Router::live();
     // MIDI IN's notes (an external keyboard) keep their own held notes and pedal: they play
@@ -329,6 +339,8 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
     // MIDI out layers: where each sends, and the devices' rings (`live::midiout`).
     let mut mo = OutPorts { outs: Outs::default(), keys: port_keys.clone(), meters, arps: live::arp::Arps::new(SLOTS + MAX_OUT) };
     let mut keybed = live::zone::KeybedShift::default();
+    // The keybed standing in for the aux keyboard (`ToRender::KeybedAs`).
+    let mut keybed_as: Option<(u8, u8)> = None;
     let mut zones = live::zone::Zones::new(SLOTS + MAX_OUT);
     // MIDI clock to MIDI OUT, counted in this loop's samples (live::clock).
     let mut clock = live::clock::MidiClock::new(SAMPLE_RATE);
@@ -404,18 +416,25 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
     let mut next = Instant::now();
     let mut p = 0u64;
     let mut write_error = None;
-    let mut stopping_since: Option<Instant> = None;
+    // Stopping: the wait for the brain's save (`SaveWait`), and why it ended if it did.
+    let mut save_wait: Option<SaveWait> = None;
+    let mut save_end: Option<SaveEnd> = None;
     let (mut fade, fade_step) = (1.0f32, 1.0 / (FADE_OUT_S * SAMPLE_RATE as f32));
     loop {
         if STOP_REQUESTED.load(Ordering::Relaxed) || exit_code != 0 || BRAIN_LOST.load(Ordering::Relaxed) {
-            match stopping_since {
+            match save_wait.as_mut() {
                 None => {
                     sh.brain_stop.store(true, Ordering::Relaxed);
-                    stopping_since = Some(Instant::now());
+                    save_wait = Some(SaveWait::new(sh.brain_beat.load(Ordering::Relaxed), Instant::now()));
                     clock.stop(); // the instrument on DIN hears Stop in one of the last periods
                 }
-                Some(t) if brain_done.load(Ordering::Relaxed) || t.elapsed() > Duration::from_secs(8) => break,
-                Some(_) => {}
+                Some(_) if brain_done.load(Ordering::Relaxed) => break,
+                Some(w) => {
+                    save_end = w.over(sh.brain_beat.load(Ordering::Relaxed), Instant::now());
+                    if save_end.is_some() {
+                        break;
+                    }
+                }
             }
         }
         if playback.is_none() {
@@ -429,10 +448,30 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
             }
         }
         let frame = p * block as u64;
+        // Panic, the same for the screen's PANIC and STOP (through the brain) and for ERASE (taken
+        // here, so it works with a slow or dead brain): samples, clock, the song's parts, every
+        // arp, then every sound and MIDI out.
+        macro_rules! panic_now {
+            () => {{
+                sampler.stop_all();
+                clock.stop();
+                clock_at_downbeat = false;
+                player.release_all(&mut |i, off, m| part_out(&mut engine, &slots, &mut mo, i as usize, off, m));
+                player.panic();
+                for i in 0..mo.arps.len() {
+                    let OutPorts { outs, keys, meters, arps } = &mut mo;
+                    if let Some(a) = arps.get_mut(i) {
+                        a.panic(&mut |off, m| deliver(&mut engine, &slots, outs, keys, meters, i, off, m));
+                    }
+                }
+                panic_all(&mut engine, &slots, &mut zones, &mut mo, &mut router, &mut ext_routers);
+            }};
+        }
         while let Some(c) = to_render.pop() {
             match c {
                 ToRender::Current(mask) => {
-                    router.set_current(mask, &mut |i, d| send(&mut engine, &slots, &mut zones, &mut mo, i, d));
+                    let from = keybed_from([0x80, 0, 0], keybed_as).0;
+                    router.set_current(mask, &mut |i, d| send_from(&mut engine, &slots, &mut zones, &mut mo, i, d, from));
                     for (p, r) in ext_routers.iter_mut().enumerate().skip(1) {
                         let from = roles[p].port(p);
                         r.set_current(mask, &mut |i, d| send_from(&mut engine, &slots, &mut zones, &mut mo, i, d, from));
@@ -440,15 +479,15 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
                 }
                 ToRender::Zone { slot, zone } => zones.set(slot as usize, zone),
                 ToRender::UsbStrips(s) => usb_strips = s,
-                ToRender::PortRoles { port, keys, pedals, controller, clock } => {
+                ToRender::PortRoles { port, keys, pedals, controller, clock, shape, mapped } => {
                     if let Some(r) = roles.get_mut(port as usize) {
-                        if r.keys != keys || r.pedals != pedals {
+                        if r.keys != keys || r.pedals != pedals || r.shape.transpose != shape.transpose {
                             // Notes held on the old way end before the device changes its job.
                             let p = port as usize;
                             let from = r.port(p);
                             ext_routers[p].panic(&mut |i, d| send_from(&mut engine, &slots, &mut zones, &mut mo, i, d, from));
                         }
-                        *r = PortRole { keys, pedals, controller, clock };
+                        *r = PortRole { keys, pedals, controller, clock, shape, mapped };
                     }
                 }
                 ToRender::Gain { slot, gain } => engine.set_slot_gain(slot as usize, gain),
@@ -526,8 +565,18 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
                     }
                     player.stop(now, transport.beat(), transport.bar_beats());
                 }
+                ToRender::PartsFill(on) => player.set_fill(on, transport.beat()),
+                ToRender::PartsVamp(on) => player.set_vamp(on, transport.beat(), transport.bar_beats()),
                 ToRender::PartMute { part, mute } => player.set_mute(part as usize, mute, transport.beat(), transport.bar_beats(), false),
                 ToRender::KeybedOctave(k) => keybed.set(k),
+                ToRender::KeybedAs(to) => {
+                    if to != keybed_as {
+                        // Notes held on the old way end before the keys change sides.
+                        let from = keybed_from([0x80, 0, 0], keybed_as).0;
+                        router.panic(&mut |i, d| send_from(&mut engine, &slots, &mut zones, &mut mo, i, d, from));
+                        keybed_as = to;
+                    }
+                }
                 ToRender::Kit(addr) => {
                     // SAFETY: the brain sent this address from `kit_to_addr`, once.
                     let kit = unsafe { live::pads::kit_from_addr(addr) };
@@ -542,20 +591,7 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
                         exit_code = code;
                     }
                 }
-                ToRender::Panic => {
-                    sampler.stop_all();
-                    clock.stop();
-                    clock_at_downbeat = false;
-                    player.release_all(&mut |i, off, m| part_out(&mut engine, &slots, &mut mo, i as usize, off, m));
-                    player.panic();
-                    for i in 0..mo.arps.len() {
-                        let OutPorts { outs, keys, meters, arps } = &mut mo;
-                        if let Some(a) = arps.get_mut(i) {
-                            a.panic(&mut |off, m| deliver(&mut engine, &slots, outs, keys, meters, i, off, m));
-                        }
-                    }
-                    panic_all(&mut engine, &slots, &mut zones, &mut mo, &mut router, &mut ext_routers);
-                }
+                ToRender::Panic => panic_now!(),
             }
         }
         while let Some(e) = inputs.pop() {
@@ -570,7 +606,9 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
                     // The keybed's octave move first: zones, learning and MIDI OUT see the note
                     // it plays now.
                     let Some(m) = keybed.apply(m) else { continue };
-                    router.route(m, &mut |i, d| send(&mut engine, &slots, &mut zones, &mut mo, i, d));
+                    // Standing in for the aux keyboard, they come as it (`ToRender::KeybedAs`).
+                    let (from, d) = keybed_from(m, keybed_as);
+                    router.route(d, &mut |i, d| send_from(&mut engine, &slots, &mut zones, &mut mo, i, d, from));
                     let kind = m[0] & 0xF0;
                     if kind == 0x90 && m[2] > 0 {
                         from_render.push_leaving(FromRender::Key(m[1]), FLOOD_RESERVE);
@@ -592,18 +630,26 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
                         Button::Stop => stop_btn = down,
                         _ => {}
                     }
-                    match button {
-                        Button::Plus if down => {
+                    use live::footswitch::ButtonRoute;
+                    match live::footswitch::button_route(button, down, shift) {
+                        ButtonRoute::Next => {
                             if gate.press(frame) {
                                 from_render.push(FromRender::Next);
                             }
                         }
-                        Button::Erase if down => {
-                            sampler.stop_all();
-                            clock.stop();
-                            panic_all(&mut engine, &slots, &mut zones, &mut mo, &mut router, &mut ext_routers);
+                        // SHIFT + plus: the brain makes it "next song", as SHIFT + minus.
+                        ButtonRoute::ForwardGated => {
+                            if gate.press(frame) {
+                                from_render.push(FromRender::Button { button, down });
+                            }
                         }
-                        _ => {
+                        // ERASE: everything the screen's PANIC silences, here and at once; the
+                        // brain is told so it does its own part (it sends no Panic back).
+                        ButtonRoute::Panic => {
+                            panic_now!();
+                            from_render.push(FromRender::Button { button, down });
+                        }
+                        ButtonRoute::Forward => {
                             from_render.push(FromRender::Button { button, down });
                         }
                     }
@@ -654,8 +700,13 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
                 from_render.push(FromRender::PortProgram { port: PORT_DIN, msg: m });
             }
             if !role.pedals && matches!(m[0] & 0xF0, 0x80 | 0x90 | 0xA0 | 0xB0 | 0xD0 | 0xE0) {
-                let from = role.port(PORT_DIN as usize);
-                ext_routers[PORT_DIN as usize].route(m, &mut |i, d| send_from(&mut engine, &slots, &mut zones, &mut mo, i, d, from));
+                if let Some(s) = role.shape.apply(m) {
+                    let from = role.port(PORT_DIN as usize);
+                    ext_routers[PORT_DIN as usize].route(s, &mut |i, d| send_from(&mut engine, &slots, &mut zones, &mut mo, i, d, from));
+                    if role.keys && s[0] & 0xF0 == 0x90 && s[2] > 0 {
+                        from_render.push_leaving(FromRender::Key(s[1]), FLOOD_RESERVE); // learning a split
+                    }
+                }
             }
             if let Some(f) = din_switch.as_mut().filter(|f| f.is_mine(m)) {
                 if f.on_msg(m, frame) == Some(live::footswitch::Action::Next) && gate.press(frame) {
@@ -675,18 +726,27 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
                 if is_program(m) {
                     from_render.push(FromRender::PortProgram { port: p as u8, msg: m });
                 }
+                // Learned controls see the message as the device sent it.
+                let mapped = role.mapped && matches!(kind, 0x80 | 0x90 | 0xB0);
                 if role.pedals {
                     // A pedal box: its presses are pedal actions (learned like MIDI IN's), never notes.
-                    if matches!(kind, 0x80 | 0x90 | 0xB0 | 0xC0) {
+                    if mapped {
+                        from_render.push_leaving(FromRender::PortCc { port: p as u8, msg: m }, FLOOD_RESERVE);
+                    } else if matches!(kind, 0x80 | 0x90 | 0xB0 | 0xC0) {
                         from_render.push_leaving(FromRender::MidiIn(m), FLOOD_RESERVE);
                     }
                     continue;
                 }
                 if matches!(kind, 0x80 | 0x90 | 0xA0 | 0xB0 | 0xD0 | 0xE0) {
-                    let from = role.port(p);
-                    ext_routers[p].route(m, &mut |i, d| send_from(&mut engine, &slots, &mut zones, &mut mo, i, d, from));
+                    if let Some(s) = role.shape.apply(m) {
+                        let from = role.port(p);
+                        ext_routers[p].route(s, &mut |i, d| send_from(&mut engine, &slots, &mut zones, &mut mo, i, d, from));
+                        if role.keys && s[0] & 0xF0 == 0x90 && s[2] > 0 {
+                            from_render.push_leaving(FromRender::Key(s[1]), FLOOD_RESERVE); // learning a split
+                        }
+                    }
                 }
-                if (role.controller || role.keys) && matches!(kind, 0xB0 | 0xD0) {
+                if mapped || ((role.controller || role.keys) && matches!(kind, 0xB0 | 0xD0)) {
                     from_render.push_leaving(FromRender::PortCc { port: p as u8, msg: m }, FLOOD_RESERVE);
                 }
             }
@@ -718,12 +778,15 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
             clock.start(transport.bpm());
         }
         clock.render(block, &mut |off, b| {
-            if roles[PORT_DIN as usize].clock {
+            // Start, continue and stop only to the devices that follow them.
+            let transport = matches!(b, 0xFA | 0xFB | 0xFC);
+            let din = roles[PORT_DIN as usize];
+            if din.clock && (din.shape.transport || !transport) {
                 din_clock.push((b, anchor.deadline(block_ns, off)));
             }
             // USB devices get it as it comes (their threads poll each millisecond).
             for (p, r) in roles.iter().enumerate().skip(PORT_DIN as usize + 1) {
-                if r.clock {
+                if r.clock && (r.shape.transport || !transport) {
                     push_to(&mo.keys, p as u8, [b, 0, 0], 1);
                 }
             }
@@ -789,7 +852,7 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
             from_render.push(FromRender::Playhead(playhead_told));
         }
         for i in 0..SLOTS {
-            Meters::hold(&meters.slots[i], engine.slot_peak(i));
+            Meters::hold(&meters.slots[i], engine.slot_pre_peak(i)); // the brain applies each strip's level
             meters.missed[i].store(engine.missed(i), Ordering::Relaxed);
         }
         // The line in (a keyboard or any source), at its level and the master volume, unless the step gives it
@@ -886,14 +949,18 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
     }
     LEAVING.store(true, Ordering::Relaxed);
     sh.brain_stop.store(true, Ordering::Relaxed);
-    // It writes every held song's edits; give it up to 8 s from when it was told to stop, then
-    // go on without it (a wedged brain would keep lived alive past the supervisor's grace).
-    let deadline = stopping_since.unwrap_or_else(Instant::now) + Duration::from_secs(8);
-    while !brain_done.load(Ordering::Relaxed) && Instant::now() < deadline {
+    // It writes every held song's edits: wait while that moves, then go on without it (a wedged
+    // brain would keep lived alive past the supervisor's grace).
+    let mut w = save_wait.unwrap_or_else(|| SaveWait::new(sh.brain_beat.load(Ordering::Relaxed), Instant::now()));
+    while save_end.is_none() && !brain_done.load(Ordering::Relaxed) {
+        save_end = w.over(sh.brain_beat.load(Ordering::Relaxed), Instant::now());
         std::thread::sleep(Duration::from_millis(20));
     }
     if !brain_done.load(Ordering::Relaxed) {
-        eprintln!("lived: the brain did not stop in time: ending it");
+        match save_end {
+            Some(SaveEnd::Stalled) => eprintln!("lived: the brain's save stood still for {} s: ending it; song edits not written yet are lost", SAVE_STALL.as_secs()),
+            _ => eprintln!("lived: the brain's save took more than {} s: ending it; song edits not written yet are lost", SAVE_MAX.as_secs()),
+        }
         let pid = brain_pid.load(Ordering::Relaxed);
         if pid != 0 {
             unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
@@ -914,10 +981,11 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
     if let Some(e) = write_error {
         return Err(format!("codec: {e}"));
     }
-    if BRAIN_LOST.load(Ordering::Relaxed) && exit_code == 0 && !STOP_REQUESTED.load(Ordering::Relaxed) {
-        return Err("the brain could not be kept running".into());
+    let code = final_code(exit_code, BRAIN_LOST.load(Ordering::Relaxed), STOP_REQUESTED.load(Ordering::Relaxed));
+    if code != exit_code {
+        eprintln!("lived: the brain could not be kept running: ending for safe mode");
     }
-    Ok(exit_code)
+    Ok(code)
 }
 
 /// The MIDI out layers' side of the render loop: their targets, the devices' rings, and where
@@ -953,6 +1021,8 @@ struct PortRole {
     pedals: bool,
     controller: bool,
     clock: bool,
+    shape: rig::midi::Shape,
+    mapped: bool,
 }
 
 impl PortRole {

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use engine::{Engine, HostManager, Timeouts};
+use engine::{Adopt, Engine, HostManager, Timeouts};
 use hostlink::spec::HostSpec;
 use hostlink::{HostState, Region, SlotId};
 use vst2::{MidiEvent, PluginState};
@@ -647,4 +647,66 @@ fn slow_state_load_is_not_a_stall() {
     assert_eq!(rig.generation(0), gen, "the host was restarted during its state load");
     assert_eq!(rig.pid(0), Some(pid));
     assert_eq!(rig.restarts(0), 0);
+}
+
+/// A host killed by a signal is restarted at once: its crash report is written on another thread,
+/// so the manager's lock (which the brain's questions wait on) never waits on the disk.
+#[test]
+fn a_crashed_host_restarts_without_waiting_for_its_report() {
+    let _g = serial();
+    let dir = std::env::temp_dir().join(format!("engine-faults-report-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut mgr = HostManager::new(&dir, &vsthost_path(), BLOCK as u32);
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let (got, written) = std::sync::mpsc::channel::<engine::manager::HostCrash>();
+    // A writer as slow as a /storage that hangs: it holds until the test lets it go.
+    mgr.set_crash_writer(move |c| {
+        let _ = hold.recv_timeout(Duration::from_secs(10));
+        let _ = got.send(c);
+    });
+    let (slot, _side) = mgr.add(spec(vec![])).unwrap();
+    assert!(wait_until(Duration::from_secs(10), || {
+        mgr.tick(Instant::now());
+        mgr.state(slot) == Some(HostState::Running)
+    }));
+    let pid = mgr.pid(slot).unwrap();
+    signal(pid, libc::SIGKILL);
+    let t0 = Instant::now();
+    assert!(wait_until(Duration::from_secs(5), || {
+        mgr.tick(Instant::now());
+        mgr.pid(slot).is_some_and(|p| p != pid)
+    }));
+    assert!(t0.elapsed() < Duration::from_secs(3), "the restart waited {:?} for the report to be written", t0.elapsed());
+    release.send(()).unwrap();
+    let c = written.recv_timeout(Duration::from_secs(5)).expect("the crash reached the writer");
+    assert_eq!((c.pid, c.signal), (pid, libc::SIGKILL));
+    assert_eq!(c.plugin, vst2::testing::testplug_path().file_stem().unwrap().to_string_lossy());
+    drop(mgr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A brain that starts again beside a playing engine asks for each slot's saved sound. A slot
+/// whose sound was edited and not saved runs the same plugin with another sound: it is kept,
+/// the brain sets the saved sound on it, and it is not restarted (a restart cuts what plays).
+#[test]
+fn a_brain_restart_keeps_a_host_whose_sound_was_edited() {
+    let _g = serial();
+    let rig = Rig::new(&[vec![(0, 0.25)]]);
+    rig.wait_playing();
+    let id = rig.slots[0];
+    let pid = rig.pid(0).expect("pid");
+    // An edit the old brain remembered and never saved.
+    rig.mgr().set_state(id, spec(vec![(0, 0.5)]).state);
+    let saved = spec(vec![(0, 0.25)]);
+    assert!(!rig.mgr().runs(id, &saved, None), "another sound is not this sound");
+    assert_eq!(rig.mgr().adopt(id, &saved, None), Adopt::OtherSound);
+    assert_eq!(rig.pid(0), Some(pid), "the host was restarted");
+    // From now on the slot comes back with the saved sound.
+    assert!(rig.mgr().runs(id, &saved, None));
+    assert_eq!(rig.mgr().adopt(id, &saved, None), Adopt::Same);
+    // Another plugin is no host to keep.
+    let mut other = saved.clone();
+    other.plugin = PathBuf::from("/nonexistent/other.so");
+    assert_eq!(rig.mgr().adopt(id, &other, None), Adopt::No);
 }

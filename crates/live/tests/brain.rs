@@ -41,9 +41,17 @@ struct FakeHosts {
     /// Hosts start as a real one does, still loading (unreachable) until a test lets them in.
     slow_start: bool,
     loading: std::collections::HashSet<usize>,
+    /// Parameters (by index, any slot) that take only this many values, rounded down as OB-Xd's
+    /// Patch does.
+    stepped: HashMap<i32, f32>,
+    /// What `engine_stats` reports, as a test sets it.
+    stats: Option<live::brain::RawStats>,
 }
 
 impl Hosts for FakeHosts {
+    fn engine_stats(&self) -> Option<live::brain::RawStats> {
+        self.stats.clone()
+    }
     fn assign_with(&mut self, slot: usize, plugin: &Path, state: &PluginState, env: &[(String, String)]) {
         self.envs.insert(slot, env.to_vec());
         if let Some((_, k)) = env.iter().find(|(k, _)| k == "PLUGIN_DEVICE").filter(|(_, k)| k != "fx") {
@@ -117,8 +125,12 @@ impl Hosts for FakeHosts {
             Req::Info => Resp::Info { name: "Fake".into(), num_params: params.len() as i32, num_programs: 3, program: self.programs[&slot], program_name: format!("Preset {}", self.programs[&slot]) },
             Req::Params { first, count } => Resp::Params { params: (first as usize..(first + count) as usize).filter(|&i| i < params.len()).map(|i| param(i, params[i])).collect() },
             Req::Nudge { index, delta } => {
+                let n = self.stepped.get(&index).copied();
                 let v = &mut params[index as usize];
                 *v = (*v + delta).clamp(0.0, 1.0);
+                if let Some(n) = n {
+                    *v = (*v * n + 1e-4).floor() / n;
+                }
                 Resp::Param { param: param(index as usize, *v) }
             }
             Req::SetParam { index, value } => {
@@ -1748,13 +1760,22 @@ fn the_buttons_do_what_their_labels_say() {
     assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().screen, "global");
     press(&mut b, &mut h, &mut o, B::TrackEdit);
     assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().screen, "touch");
-    // FULL LEVEL steps the curve, ERASE removes the sound only on a second press.
+    // FULL LEVEL steps the curve. ERASE is Panic and never removes a sound, however often it is
+    // pressed; the engine ran its Panic before it sent the button on, so none goes back to it.
+    // Its light stays bright.
     b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
     press(&mut b, &mut h, &mut o, B::FullLevel);
     assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().layers[0].curve, "hard");
+    let n = o.render.len();
     press(&mut b, &mut h, &mut o, B::Erase);
-    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().layers.len(), 1, "asks first");
     press(&mut b, &mut h, &mut o, B::Erase);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.layers.len(), 1, "ERASE never removes a sound");
+    assert!(!v.message.contains("ERASE"), "and never asks: {}", v.message);
+    assert!(!o.render[n..].contains(&ToRender::Panic), "the engine already ran its Panic");
+    let erase_light = o.leds.iter().rev().find_map(|l| if let Led::Button { note, value } = l { (*note == B::Erase.note()).then_some(*value) } else { None });
+    assert_eq!(erase_light, Some(3), "ERASE stays lit");
+    b.command(Cmd::RemoveLayer, &mut h, &mut o);
     assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().layers.len(), 0);
     // TAP TEMPO: the plugins get the tapped tempo.
     b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
@@ -3113,11 +3134,185 @@ fn an_aux_sound_can_be_played_by_the_mpc_keys_on_its_own() {
     assert_eq!(rig::sounds::Global::load(&d.join("sounds")).aux_channel, 2);
 }
 
+fn keybed_as(o: &Rec) -> Option<Option<(u8, u8)>> {
+    o.render.iter().rev().find_map(|c| if let ToRender::KeybedAs(k) = c { Some(*k) } else { None })
+}
+
+fn levels16_lit(o: &Rec) -> bool {
+    let n = engine::controls::Button::Levels16.note();
+    o.leds.iter().rev().find_map(|l| if let Led::Button { note, value } = l { (*note == n).then_some(*value == 3) } else { None }).unwrap_or(false)
+}
+
+#[test]
+fn the_mpc_keys_swap_between_the_main_and_the_aux_sounds() {
+    use live::zone::{PORT_DIN, PORT_KEYBED_AUX, PORT_KEYS};
+    let d = tmp("keybed-aux");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Organ".into() }, &mut h, &mut o);
+    b.command(Cmd::MidiLayer { field: "aux".into(), delta: 1 }, &mut h, &mut o);
+    assert_eq!(keybed_as(&o), Some(None), "the keys start on main");
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(!v.keybed_aux && !v.keybed_auto);
+    // 16 LEVELS: the keys stand in for the aux keyboard (MIDI IN, channel 1, the default).
+    b.surface(FromRender::Button { button: engine::controls::Button::Levels16, down: true }, &mut h, &mut o);
+    assert_eq!(keybed_as(&o), Some(Some((PORT_DIN, 1))), "the keys come as the aux keyboard");
+    let (main, aux) = (zone_at(&o, 0).unwrap(), zone_at(&o, 1).unwrap());
+    assert_eq!(main.port, Some(PORT_KEYS), "the main sound stays on the keys' input, which they no longer send on");
+    assert_eq!((aux.port, aux.channel), (Some(PORT_DIN), 1), "the aux sound hears the aux keyboard, and so the keys");
+    assert!(levels16_lit(&o), "16 LEVELS lit on aux");
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.keybed_aux && v.midi_missing.is_empty());
+    // Alone, the pick is kept: a restart starts on aux.
+    assert!(rig::sounds::Global::load(&d.join("sounds")).keybed_aux);
+    let mut o2 = Rec::default();
+    let mut b2 = brain(&d);
+    b2.start(&mut FakeHosts::default(), &mut o2);
+    assert_eq!(keybed_as(&o2), Some(Some((PORT_DIN, 1))));
+    // Per-sound Keys → Aux has nothing to add while the keys are on aux.
+    b.command(Cmd::MidiLayer { field: "aux_keys".into(), delta: 1 }, &mut h, &mut o);
+    assert_eq!(zone_at(&o, 1).unwrap().port, Some(PORT_DIN));
+    assert!(!b.take_view(&h, &[], 0.0, 0.0, true).unwrap().keys_as_aux);
+    b.command(Cmd::MidiLayer { field: "aux_keys".into(), delta: 1 }, &mut h, &mut o);
+    // An aux keyboard on any input: the keys get an input of their own.
+    while b.take_view(&h, &[], 0.0, 0.0, true).unwrap().aux_device != "" {
+        b.command(Cmd::AuxKeyboard { field: "device".into(), delta: 1 }, &mut h, &mut o);
+    }
+    assert_eq!(keybed_as(&o), Some(Some((PORT_KEYBED_AUX, 1))));
+    assert_eq!(zone_at(&o, 1).unwrap().port, None, "any input, the keys' own included");
+    // Back to main by hand.
+    b.command(Cmd::KeybedAux, &mut h, &mut o);
+    assert_eq!(keybed_as(&o), Some(None));
+    assert!(!levels16_lit(&o) && !rig::sounds::Global::load(&d.join("sounds")).keybed_aux);
+}
+
+#[test]
+fn a_keys_keyboard_plugged_in_sends_the_mpc_keys_to_aux() {
+    use live::zone::{PORT_DIN, PORT_KEYS};
+    let d = tmp("keybed-auto");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Organ".into() }, &mut h, &mut o);
+    b.command(Cmd::MidiLayer { field: "aux".into(), delta: 1 }, &mut h, &mut o);
+    b.set_ports(usb_ports(), &mut o);
+    assert_eq!(keybed_as(&o), Some(None), "KB is a controller, not KEYS: the MPC stays main");
+    b.command(Cmd::MidiRole { device: "KB".into(), role: "keys".into() }, &mut h, &mut o);
+    assert_eq!(keybed_as(&o), Some(Some((PORT_DIN, 1))), "a KEYS keyboard: the MPC's keys go to aux");
+    assert_eq!(zone_at(&o, 0).unwrap().port, Some(PORT_KEYS), "KB plays the main sound (its notes count as the keys')");
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.keybed_aux && v.keybed_auto);
+    assert!(!rig::sounds::Global::load(&d.join("sounds")).keybed_aux, "an automatic swap is not the player's pick");
+    // A swap while KB stays holds, and is not saved.
+    b.command(Cmd::KeybedAux, &mut h, &mut o);
+    assert_eq!(keybed_as(&o), Some(None));
+    assert!(!rig::sounds::Global::load(&d.join("sounds")).keybed_aux);
+    // Unplugged: back to the player's pick (main); plugged in again: aux again.
+    let mut t = live::ports::PortTable::new(true, true);
+    t.update(&[live::ports::Found { name: "KB".into(), dev: "hw:3,0".into(), input: true, output: false }]);
+    t.update(&[]);
+    b.set_ports(t.ports.clone(), &mut o);
+    assert_eq!(keybed_as(&o), Some(None));
+    assert!(!b.take_view(&h, &[], 0.0, 0.0, true).unwrap().keybed_auto);
+    b.set_ports(usb_ports(), &mut o);
+    assert_eq!(keybed_as(&o), Some(Some((PORT_DIN, 1))), "the swap was forgotten when KB went");
+}
+
 fn roles_of(o: &Rec, port: u8) -> Option<(bool, bool, bool, bool)> {
     o.render.iter().rev().find_map(|c| match c {
-        ToRender::PortRoles { port: p, keys, pedals, controller, clock } if *p == port => Some((*keys, *pedals, *controller, *clock)),
+        ToRender::PortRoles { port: p, keys, pedals, controller, clock, .. } if *p == port => Some((*keys, *pedals, *controller, *clock)),
         _ => None,
     })
+}
+
+fn shape_of(o: &Rec, port: u8) -> Option<(rig::midi::Shape, bool)> {
+    o.render.iter().rev().find_map(|c| match c {
+        ToRender::PortRoles { port: p, shape, mapped, .. } if *p == port => Some((*shape, *mapped)),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_device_profile_shapes_its_keys_pedal_and_clock_and_is_saved_with_its_roles() {
+    let d = tmp("profile");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.set_ports(usb_ports(), &mut o);
+    let kb = usb_ports().iter().find(|p| p.name == "KB").unwrap().id;
+    b.command(Cmd::MidiRole { device: "KB".into(), role: "keys".into() }, &mut h, &mut o);
+    // An 88-key keyboard an octave down, with a fixed touch and a reversed switch pedal.
+    b.command(Cmd::DeviceShape { device: "KB".into(), field: "transpose".into(), delta: -12 }, &mut h, &mut o);
+    b.command(Cmd::DeviceShape { device: "KB".into(), field: "touch_set".into(), delta: 3 }, &mut h, &mut o);
+    b.command(Cmd::DeviceShape { device: "KB".into(), field: "sustain_invert".into(), delta: 0 }, &mut h, &mut o);
+    b.command(Cmd::DeviceShape { device: "KB".into(), field: "half_damper".into(), delta: 0 }, &mut h, &mut o);
+    let (sh, mapped) = shape_of(&o, kb).unwrap();
+    assert_eq!(sh, rig::midi::Shape { transpose: -12, touch: rig::midi::Touch::Fixed, sustain_invert: true, half_damper: false, transport: true });
+    assert!(!mapped);
+    assert_eq!(roles_of(&o, kb), Some((true, false, true, false)), "the roles stay");
+    // A drum machine on DIN gets the clock without start and stop.
+    b.command(Cmd::DeviceShape { device: "MIDI".into(), field: "transport".into(), delta: 0 }, &mut h, &mut o);
+    assert!(!shape_of(&o, live::zone::PORT_DIN).unwrap().0.transport);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.midi_devices.iter().find(|x| x.name == "KB").unwrap().shape.transpose, -12);
+    // Saved by name, with the roles.
+    let g = rig::sounds::Global::load(&d.join("sounds"));
+    let k = g.midi_roles.iter().find(|r| r.name == "KB").unwrap();
+    assert!(k.roles.contains(&rig::midi::Role::Keys) && k.shape.transpose == -12);
+    // Splits learned from the big keyboard: its keys arrive as the keybed's do.
+    b.command(Cmd::AddLayer { plugin: "A".into() }, &mut h, &mut o);
+    b.command(Cmd::LearnZone, &mut h, &mut o);
+    b.surface(FromRender::Key(40), &mut h, &mut o);
+    b.surface(FromRender::Key(70), &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!((v.layers[0].lo, v.layers[0].hi), (40, 70));
+}
+
+#[test]
+fn a_learned_control_moves_the_set_and_rides_a_level() {
+    let d = tmp("controls");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.set_ports(usb_ports(), &mut o);
+    let kb = usb_ports().iter().find(|p| p.name == "KB").unwrap().id;
+    // Tap NEXT STEP, press a pad: learned, by its press.
+    b.command(Cmd::MapLearn { device: "KB".into(), target: "next_step".into() }, &mut h, &mut o);
+    assert!(shape_of(&o, kb).unwrap().1, "the device's notes go up while it learns");
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().midi_devices.iter().find(|x| x.name == "KB").unwrap().learning, "next_step");
+    let start = b.position();
+    b.surface(FromRender::PortCc { port: kb, msg: [0x99, 36, 100] }, &mut h, &mut o);
+    assert_eq!(b.position(), start, "learning does not also move");
+    b.surface(FromRender::PortCc { port: kb, msg: [0x89, 36, 0] }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    let k = v.midi_devices.iter().find(|x| x.name == "KB").unwrap();
+    assert!(k.learning.is_empty());
+    assert_eq!((k.maps[0].control.as_str(), k.maps[0].target.as_str()), ("Note 36 · ch 10", "Next step"));
+    assert!(shape_of(&o, kb).unwrap().1);
+    // Each press moves once; the release and another pad do nothing.
+    b.surface(FromRender::PortCc { port: kb, msg: [0x99, 36, 90] }, &mut h, &mut o);
+    let one = b.position();
+    assert_ne!(one, start);
+    b.surface(FromRender::PortCc { port: kb, msg: [0x89, 36, 0] }, &mut h, &mut o);
+    b.surface(FromRender::PortCc { port: kb, msg: [0x99, 37, 90] }, &mut h, &mut o);
+    assert_eq!(b.position(), one);
+    // A fader on sound 1's level: 100 is 0 dB, the bottom -40 dB.
+    b.command(Cmd::AddLayer { plugin: "A".into() }, &mut h, &mut o);
+    b.command(Cmd::MapLearn { device: "KB".into(), target: "level1".into() }, &mut h, &mut o);
+    b.surface(FromRender::PortCc { port: kb, msg: [0xB0, 7, 50] }, &mut h, &mut o);
+    b.surface(FromRender::PortCc { port: kb, msg: [0xB0, 7, 100] }, &mut h, &mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().layers[0].level_db, 0.0);
+    b.surface(FromRender::PortCc { port: kb, msg: [0xB0, 7, 0] }, &mut h, &mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().layers[0].level_db, -40.0);
+    // Saved by device name; forgotten one by one.
+    let g = rig::sounds::Global::load(&d.join("sounds"));
+    assert_eq!(g.midi_roles.iter().find(|r| r.name == "KB").unwrap().maps.len(), 2);
+    b.command(Cmd::MapRemove { device: "KB".into(), row: 0 }, &mut h, &mut o);
+    b.command(Cmd::MapRemove { device: "KB".into(), row: 0 }, &mut h, &mut o);
+    assert!(!shape_of(&o, kb).unwrap().1, "nothing learned: its notes stay in the render thread");
 }
 
 #[test]
@@ -3186,7 +3381,7 @@ fn the_rig_shows_activity_and_what_a_step_misses_and_a_device_can_be_silenced() 
 }
 
 #[test]
-fn a_careful_qlink_tick_is_finer_than_a_quick_one() {
+fn qlink_ticks_follow_the_speed_of_the_turn() {
     let d = tmp("accel");
     let (mut h, mut o) = (FakeHosts::default(), Rec::default());
     let mut b = brain(&d);
@@ -3194,15 +3389,20 @@ fn a_careful_qlink_tick_is_finer_than_a_quick_one() {
     b.command(Cmd::AddLayer { plugin: "A".into() }, &mut h, &mut o);
     let s = *h.slots.keys().next().unwrap();
     b.command(Cmd::Screen { name: "sound".into() }, &mut h, &mut o);
-    // The first tick after a rest is a careful one: a fifth of a step.
+    // The first tick after a rest is a careful one: a fine step, to land on an exact value.
     b.surface(FromRender::Knob { knob: 1, delta: 1 }, &mut h, &mut o);
-    assert!((h.params[&s][0] - 0.501).abs() < 1e-5, "{}", h.params[&s][0]);
-    // The next straight after is quick: a whole step.
-    b.surface(FromRender::Knob { knob: 1, delta: 1 }, &mut h, &mut o);
-    assert!((h.params[&s][0] - 0.506).abs() < 1e-5, "{}", h.params[&s][0]);
-    // The surface's own fast counts move a whole step a tick, as before.
-    b.surface(FromRender::Knob { knob: 1, delta: 10 }, &mut h, &mut o);
-    assert!((h.params[&s][0] - 0.556).abs() < 1e-5, "{}", h.params[&s][0]);
+    assert!((h.params[&s][0] - 0.50075).abs() < 1e-5, "{}", h.params[&s][0]);
+    // A quick run of ticks picks up speed: more than a whole step each by the end.
+    for _ in 0..15 {
+        b.surface(FromRender::Knob { knob: 1, delta: 1 }, &mut h, &mut o);
+    }
+    let after_run = h.params[&s][0];
+    assert!(after_run > 0.50075 + 10.0 * 0.005, "{after_run}");
+    // The surface's own fast counts: a whole step a tick, as before.
+    for _ in 0..10 {
+        b.surface(FromRender::Knob { knob: 1, delta: 3 }, &mut h, &mut o);
+    }
+    assert!((h.params[&s][0] - after_run - 30.0 * 0.005).abs() < 1e-4, "{}", h.params[&s][0]);
     // SHIFT: a twentieth of a step, however fast.
     b.surface(FromRender::Button { button: engine::controls::Button::Shift, down: true }, &mut h, &mut o);
     b.surface(FromRender::Knob { knob: 2, delta: 4 }, &mut h, &mut o);
@@ -3211,6 +3411,46 @@ fn a_careful_qlink_tick_is_finer_than_a_quick_one() {
     // A turn from the screen is not timed: a whole step a tick.
     b.command(Cmd::Knob { knob: 3, delta: 1 }, &mut h, &mut o);
     assert!((h.params[&s][2] - 0.505).abs() < 1e-5, "{}", h.params[&s][2]);
+}
+
+#[test]
+fn a_stepped_parameter_moves_up_as_well_as_down() {
+    // Seen 2026-12-10 on OB-Xd's Patch (128 values): a tick is less than one of its steps, so
+    // each nudge up rounded back to where it was, and only turns down moved.
+    let d = tmp("stepped");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    h.stepped.insert(1, 127.0);
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "A".into() }, &mut h, &mut o);
+    let s = *h.slots.keys().next().unwrap();
+    h.params.get_mut(&s).unwrap()[1] = 20.0 / 127.0;
+    b.command(Cmd::Screen { name: "sound".into() }, &mut h, &mut o);
+    let at = |h: &FakeHosts| (h.params[&s][1] * 127.0).round() as i32;
+    let slow = |b: &mut Brain, h: &mut FakeHosts, o: &mut Rec, d: i8, n: usize| {
+        for _ in 0..n {
+            b.surface(FromRender::Knob { knob: 2, delta: d }, h, o);
+            std::thread::sleep(std::time::Duration::from_millis(90));
+        }
+    };
+    // A careful turn up: the first value takes a few ticks (its step is not known yet)...
+    let mut n = 0;
+    while at(&h) == 20 && n < 10 {
+        slow(&mut b, &mut h, &mut o, 1, 1);
+        n += 1;
+    }
+    assert_eq!(at(&h), 21, "it moved up, after {n} ticks");
+    // ...then one value every three ticks.
+    slow(&mut b, &mut h, &mut o, 1, 6);
+    assert_eq!(at(&h), 23);
+    // Back down, as carefully: three ticks a value too, not one value a tick.
+    slow(&mut b, &mut h, &mut o, -1, 3);
+    assert_eq!(at(&h), 22);
+    // A fast spin (counts of 3) moves a value a message.
+    for _ in 0..20 {
+        b.surface(FromRender::Knob { knob: 2, delta: 3 }, &mut h, &mut o);
+    }
+    assert_eq!(at(&h), 42);
 }
 
 #[test]
@@ -3470,4 +3710,455 @@ fn follow_pc_learns_a_program_per_step_and_then_moves_the_set_to_it() {
     assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().patches.len(), 1);
     b.command(Cmd::PatchRemove { row: 0 }, &mut h, &mut o);
     assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().patches.is_empty());
+}
+
+#[test]
+fn while_help_is_open_controls_explain_themselves_and_the_keys_still_play() {
+    use engine::controls::Button;
+    let d = tmp("help");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.surface(FromRender::Next, &mut h, &mut o);
+    let here = Position { song: 0, step: 1 };
+    assert_eq!(b.position(), here);
+    b.command(Cmd::Help { on: true }, &mut h, &mut o);
+    // − explains itself instead of going back; so does a pad.
+    b.surface(FromRender::Button { button: Button::Minus, down: true }, &mut h, &mut o);
+    assert_eq!(b.position(), here);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.screen, "help:Minus");
+    let seq = v.screen_seq;
+    b.surface(FromRender::Pad { pad: 1, velocity: 90 }, &mut h, &mut o);
+    assert_eq!(b.position(), here);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.screen, "help:pad:1");
+    assert_ne!(v.screen_seq, seq);
+    // The wheel steps through the help; a Q-Link touch is explained.
+    b.surface(FromRender::Wheel(-3), &mut h, &mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().screen, "help:wheel:-1");
+    b.surface(FromRender::KnobTouch { knob: 2, down: true }, &mut h, &mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().screen, "help:qlink:2");
+    // + and the footswitch (both arrive as Next) still move the set: help never takes the
+    // stage away.
+    b.surface(FromRender::Next, &mut h, &mut o);
+    assert_eq!(b.position(), Position { song: 1, step: 0 });
+    // Closed, − acts again.
+    b.command(Cmd::Help { on: false }, &mut h, &mut o);
+    b.surface(FromRender::Button { button: Button::Minus, down: true }, &mut h, &mut o);
+    assert_eq!(b.position(), Position { song: 0, step: 0 });
+    // A screen that reconnects has no help open.
+    b.command(Cmd::Help { on: true }, &mut h, &mut o);
+    b.command(Cmd::Hello, &mut h, &mut o);
+    b.surface(FromRender::Pad { pad: 2, velocity: 90 }, &mut h, &mut o);
+    assert_eq!(b.position(), Position { song: 0, step: 1 });
+}
+
+#[test]
+fn track_mute_held_makes_the_pads_parts_pads_and_next_seq_held_vamps() {
+    use engine::controls::Button;
+    let d = tmp("seq-pads");
+    verse_chorus_file(&d);
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::Sequencer { on: true }, &mut h, &mut o);
+    b.command(Cmd::PartsFiles, &mut h, &mut o);
+    b.command(Cmd::PartsImport { file: 0 }, &mut h, &mut o);
+    let btn = |b: &mut Brain, h: &mut FakeHosts, o: &mut Rec, button, down| b.surface(FromRender::Button { button, down }, h, o);
+    let pad = |b: &mut Brain, h: &mut FakeHosts, o: &mut Rec, pad, velocity| b.surface(FromRender::Pad { pad, velocity }, h, o);
+    btn(&mut b, &mut h, &mut o, Button::Play, true);
+    let pos = b.position();
+
+    // Held: pad 1 mutes part 1 (not a step jump), SHIFT + pad 9 keeps that as variation A.
+    btn(&mut b, &mut h, &mut o, Button::TrackMute, true);
+    assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().parts.unwrap().held);
+    let n = o.render.len();
+    pad(&mut b, &mut h, &mut o, 1, 100);
+    assert_eq!(seq_msgs(&o, n), vec![ToRender::PartMute { part: 0, mute: true }]);
+    assert_eq!(b.position(), pos, "not a step pad while TRACK MUTE is held");
+    btn(&mut b, &mut h, &mut o, Button::Shift, true);
+    pad(&mut b, &mut h, &mut o, 9, 100);
+    btn(&mut b, &mut h, &mut o, Button::Shift, false);
+    // Unmute, then variation A brings the mute back.
+    pad(&mut b, &mut h, &mut o, 1, 100);
+    let n = o.render.len();
+    pad(&mut b, &mut h, &mut o, 9, 100);
+    assert_eq!(seq_msgs(&o, n), vec![ToRender::PartMute { part: 0, mute: true }]);
+    let pv = b.take_view(&h, &[], 0.0, 0.0, true).unwrap().parts.unwrap();
+    assert_eq!((pv.variations[0], pv.variation), (1, 0));
+    // Fill while pad 13 is down.
+    pad(&mut b, &mut h, &mut o, 13, 100);
+    assert!(o.render.contains(&ToRender::PartsFill(true)));
+    pad(&mut b, &mut h, &mut o, 13, 0);
+    assert_eq!(o.render.iter().rev().find(|m| matches!(m, ToRender::PartsFill(_))), Some(&ToRender::PartsFill(false)));
+    // Pads were used: letting go is not TRACK MUTE's mute.
+    let mutes_before = b.take_view(&h, &[], 0.0, 0.0, true).unwrap().layers[0].mute;
+    btn(&mut b, &mut h, &mut o, Button::TrackMute, false);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.layers[0].mute, mutes_before);
+    assert!(!v.parts.unwrap().held);
+    // A pad now is a step pad again.
+    pad(&mut b, &mut h, &mut o, 2, 100);
+    assert_eq!(b.position().step, 1);
+
+    // NEXT SEQ held while the parts play: vamp, not the setlist.
+    btn(&mut b, &mut h, &mut o, Button::NextSeq, true);
+    assert!(o.render.contains(&ToRender::PartsVamp(true)));
+    assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().parts.unwrap().vamp);
+    btn(&mut b, &mut h, &mut o, Button::NextSeq, false);
+    assert_eq!(o.render.iter().rev().find(|m| matches!(m, ToRender::PartsVamp(_))), Some(&ToRender::PartsVamp(false)));
+}
+
+#[test]
+fn the_help_key_shows_by_default_and_hiding_it_is_kept() {
+    let d = tmp("help-key");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    assert!(!b.take_view(&h, &[], 0.0, 0.0, true).unwrap().hide_help);
+    b.command(Cmd::HelpKey { on: false }, &mut h, &mut o);
+    assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().hide_help);
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().hide_help, "kept with the global settings");
+}
+
+// ---------------------------------------------------------------- simple mode's Play page
+
+fn press(b: &mut Brain, h: &mut FakeHosts, o: &mut Rec, button: engine::controls::Button) {
+    b.surface(FromRender::Button { button, down: true }, h, o);
+    b.surface(FromRender::Button { button, down: false }, h, o);
+}
+
+#[test]
+fn simple_mode_and_the_notes_view_per_song_are_kept() {
+    let d = tmp("simple-kept");
+    {
+        let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+        let mut b = brain(&d);
+        b.start(&mut h, &mut o);
+        b.command(Cmd::Simple { on: true }, &mut h, &mut o);
+        b.command(Cmd::Notes { on: true }, &mut h, &mut o);
+        let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+        assert!(v.simple && v.notes);
+        b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+        let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+        assert!(!v.notes, "another song keeps its own view");
+    }
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.simple, "simple mode is a saved setting");
+    assert!(v.notes, "song 1 opens on its chords again");
+}
+
+#[test]
+fn main_on_play_swaps_sounds_and_chords() {
+    let d = tmp("simple-main");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::Screen { name: "play".into() }, &mut h, &mut o);
+    press(&mut b, &mut h, &mut o, engine::controls::Button::Main);
+    assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().notes);
+    press(&mut b, &mut h, &mut o, engine::controls::Button::Main);
+    assert!(!b.take_view(&h, &[], 0.0, 0.0, true).unwrap().notes);
+}
+
+#[test]
+fn on_play_pads_pick_and_switch_sounds_and_q4_is_the_level() {
+    let d = tmp("simple-pads");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Organ".into() }, &mut h, &mut o);
+    b.command(Cmd::Screen { name: "play".into() }, &mut h, &mut o);
+
+    b.surface(FromRender::Pad { pad: 1, velocity: 100 }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.selected, 0, "pad 1 picks the first sound");
+    assert_eq!((v.section, v.page), (0, 0), "its first page on Q1-Q3");
+
+    b.surface(FromRender::Pad { pad: 10, velocity: 100 }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.layers[1].mute, "pad 10 switches the second sound off");
+    assert_eq!(v.selected, 0, "without picking it");
+    let pad = |o: &Rec, i: u8| o.leds.iter().rev().find_map(|l| if let Led::Pad { index, rgb } = l { (*index == i).then_some(*rgb) } else { None }).unwrap();
+    assert_eq!(pad(&o, 9), [12, 0, 0], "its on/off pad shows it off");
+    assert_eq!(pad(&o, 8), rig::proto::LAYER_RGB[0], "the first sound's lit: it plays");
+
+    let before = v.layers[0].level_db;
+    b.surface(FromRender::Knob { knob: 4, delta: -4 }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.layers[0].level_db < before - 1.0, "Q4 turns the picked sound's level down: {}", v.layers[0].level_db);
+
+    let slot = o.last_current().unwrap().trailing_zeros() as usize;
+    let p0 = h.params[&slot][0];
+    b.surface(FromRender::Knob { knob: 1, delta: 10 }, &mut h, &mut o);
+    let moved = h.params.values().any(|p| (p[0] - p0).abs() > 1e-4);
+    assert!(moved, "Q1 turns the first parameter of the page");
+}
+
+#[test]
+fn the_play_wheel_browses_and_a_push_loads() {
+    let d = tmp("simple-wheel");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::Screen { name: "play".into() }, &mut h, &mut o);
+    let slot = o.last_current().unwrap().trailing_zeros() as usize;
+    let was = h.programs[&slot];
+
+    b.surface(FromRender::Wheel(1), &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(h.programs[&slot], was, "a turn alone loads nothing: a nudge on stage changes nothing");
+    assert_eq!(v.browse.as_deref(), Some("B"), "the preset turned to, by name");
+
+    press(&mut b, &mut h, &mut o, engine::controls::Button::WheelPush);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(h.programs[&slot], (was + 1) % 3, "the push loads it");
+    assert!(v.browse.is_none());
+}
+
+#[test]
+fn a_dragged_sound_moves_with_its_slot_and_the_selection_follows() {
+    let d = tmp("move-layer");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    for p in ["Piano", "Organ", "Synth"] {
+        b.command(Cmd::AddLayer { plugin: p.into() }, &mut h, &mut o);
+    }
+    b.command(Cmd::SelectLayer { layer: 0 }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.layers.len(), 3);
+    let hosts = h.programs.len();
+
+    b.command(Cmd::MoveLayer { from: 0, to: 2 }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    let names: Vec<&str> = v.layers.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(names, ["Organ", "Synth", "Piano"]);
+    assert_eq!(v.selected, 2, "the picked sound stays picked");
+    assert_eq!(h.programs.len(), hosts, "the sounds keep playing on their slots: nothing new starts");
+
+    b.command(Cmd::RenameLayer { layer: 2, name: "  Ballad keys ".into() }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.layers[2].name, "Ballad keys");
+    b.command(Cmd::RenameLayer { layer: 2, name: "".into() }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.layers[2].name, "Piano", "an empty name is the plugin's again");
+
+    // Kept: the song reads back in the new order.
+    b.command(Cmd::Save, &mut h, &mut o);
+    let mut b2 = brain(&d);
+    let (mut h2, mut o2) = (FakeHosts::default(), Rec::default());
+    b2.start(&mut h2, &mut o2);
+    let v = b2.take_view(&h2, &[], 0.0, 0.0, true).unwrap();
+    let names: Vec<&str> = v.layers.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(names, ["Organ", "Synth", "Piano"]);
+}
+
+#[test]
+fn the_play_fx_row_moves_the_lit_sounds_sends_together() {
+    let d = tmp("play-fx");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Organ".into() }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Synth".into() }, &mut h, &mut o);
+    b.command(Cmd::LayerMute { layer: 2 }, &mut h, &mut o);
+    b.command(Cmd::Screen { name: "play".into() }, &mut h, &mut o);
+    b.command(Cmd::PlayFx { on: true }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.play_fx);
+    let names: Vec<&str> = v.knobs.iter().map(|k| k.name.as_str()).collect();
+    assert_eq!(names, ["Reverb", "Delay", "Decay", "Time"]);
+    assert_eq!(v.knobs[0].display, "Off", "a clean step has its reverb off");
+
+    b.surface(FromRender::Knob { knob: 1, delta: 20 }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.layers[0].sends[0] > 0.1 && (v.layers[0].sends[0] - v.layers[1].sends[0]).abs() < 1e-4, "both lit sounds move together: {:?}", v.layers.iter().map(|l| l.sends.clone()).collect::<Vec<_>>());
+    assert_eq!(v.layers[2].sends[0], 0.0, "the sound that's off stays out of it");
+    assert!(v.reverb_on, "sending to the reverb switched it on");
+    assert_ne!(v.knobs[0].display, "Off");
+
+    b.surface(FromRender::Knob { knob: 1, delta: -100 }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(!v.reverb_on, "all the way down: off again");
+
+    b.surface(FromRender::Pad { pad: 1, velocity: 100 }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(!v.play_fx, "picking a sound closes the FX row");
+}
+
+#[test]
+fn on_play_a_device_sound_turns_its_panels_hero_knobs() {
+    let d = tmp("play-hero");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Stage Synth".into() }, &mut h, &mut o);
+    b.command(Cmd::Screen { name: "play".into() }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    let names: Vec<String> = v.knobs.iter().take(3).map(|k| k.name.clone()).collect();
+    assert_eq!(names, ["Cutoff", "Resonance", "Osc Ctrl"]);
+
+    b.command(Cmd::Screen { name: "sound".into() }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.s4.is_none(), "the Sound page doesn't open on Play's hero knobs");
+}
+
+/// Seen 2026-12-10: on Domino and Shallow (no sounds of their own) a white noise swept, because
+/// the next song's sounds, loaded ahead, sat in the mix at full level before their step played.
+#[test]
+fn a_sound_loaded_ahead_for_the_next_song_is_not_heard_until_its_step_plays() {
+    let d = tmp("ahead-quiet");
+    {
+        let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+        let mut b = brain(&d);
+        b.start(&mut h, &mut o);
+        b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+        b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+        b.save_all(&mut h);
+    }
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o); // song 0, nothing of its own; song 1's piano is loaded ahead
+    let ahead = *h.slots.keys().next().expect("the next song's piano is loaded");
+    assert_eq!(o.last_current(), Some(0));
+    assert_eq!(last_gain(&o, ahead), Some(0.0), "{:?}", o.render);
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    assert_eq!(last_gain(&o, ahead), Some(1.0), "heard once its step plays");
+}
+
+#[test]
+fn a_sound_the_set_moved_away_from_rings_out_then_goes_quiet() {
+    let d = tmp("left-quiet");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    let piano = o.last_current().unwrap().trailing_zeros() as usize;
+    b.command(Cmd::Goto { song: 2, step: 0 }, &mut h, &mut o);
+    assert_eq!(last_gain(&o, piano), Some(1.0), "its tail rings out");
+    b.quiet_idle(&mut o, Instant::now() + Duration::from_secs(2));
+    assert_eq!(last_gain(&o, piano), Some(1.0), "still ringing");
+    b.quiet_idle(&mut o, Instant::now() + live::brain::TIDY_QUIET + Duration::from_secs(1));
+    assert_eq!(last_gain(&o, piano), Some(0.0), "{:?}", o.render.iter().rev().take(6).collect::<Vec<_>>());
+}
+
+/// Seen 2026-12-10 (owner): the Mixer's meters stayed dark on some strips. The engine measured a
+/// slot after its level, and a sound with its own chain plays at level 0 into that chain. Peaks
+/// handed to the view are now taken before the level: a strip shows its sound at its level, and
+/// a sound with its own chain shows the chain's output.
+#[test]
+fn every_mixer_strip_meters_its_sound_own_chain_or_not() {
+    let d = tmp("strip-meters");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    let piano = o.last_current().unwrap().trailing_zeros() as usize;
+    b.command(Cmd::Level { delta_db: -6.0 }, &mut h, &mut o);
+    let mut peaks = vec![0.0f32; 64];
+    peaks[piano] = 1.0; // before its level
+    let v = b.take_view(&h, &peaks, 0.0, 0.0, true).unwrap();
+    assert!((v.layers[0].peak - 10f32.powf(-6.0 / 20.0)).abs() < 1e-4, "{}", v.layers[0].peak);
+    b.command(Cmd::Insert, &mut h, &mut o);
+    let rack = rack_slots(&o)[0].0 as usize;
+    peaks[piano] = 0.9;
+    peaks[rack] = 0.3; // the chain's output, the sound's level already in it
+    let v = b.take_view(&h, &peaks, 0.0, 0.0, true).unwrap();
+    assert_eq!(v.layers[0].peak, 0.3);
+    b.command(Cmd::Mute, &mut h, &mut o);
+    peaks[rack] = 0.0;
+    let v = b.take_view(&h, &peaks, 0.0, 0.0, true).unwrap();
+    assert_eq!(v.layers[0].peak, 0.0, "a muted sound sends nothing into its chain");
+}
+
+fn raw_stats(period_us: u32, slots: &[(usize, u32, u32, u64)], core_us: &[(usize, u32)]) -> live::brain::RawStats {
+    let mut r = live::brain::RawStats { block: 64, period_us, slots: vec![Default::default(); live::brain::SLOTS], core_us: vec![0; 8], cpu_ticks: Vec::new(), mem: Some((880, 33)) };
+    for &(s, cpu, peak, faults) in slots {
+        r.slots[s] = live::brain::RawSlot { cpu: Some(cpu), peak_us: peak, p99_us: peak / 2, faults: Some(faults), rss_mb: Some(480) };
+    }
+    for &(c, us) in core_us {
+        r.core_us[c] = us;
+    }
+    r
+}
+
+#[test]
+fn the_engine_stats_sheet_shows_each_host_against_the_period_while_it_is_open() {
+    let d = tmp("engine-stats");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    let t0 = Instant::now();
+    h.stats = Some(raw_stats(1451, &[(0, 4, 2902, 10)], &[(4, 2902)]));
+    b.stats_tick(&h, t0);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.engine_stats.is_none(), "nothing while the sheet is closed");
+
+    b.command(Cmd::EngineStats { open: true }, &mut h, &mut o);
+    b.stats_tick(&h, t0);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    let st = v.engine_stats.expect("the sheet is open");
+    assert_eq!((st.block, st.period_us, st.mem_available_mb), (64, 1451, Some(880)));
+    let host = &st.hosts[0];
+    assert_eq!((host.slot, host.cpu, host.playing), (0, Some(4), true));
+    assert_eq!((host.peak_pct, host.p99_pct, host.worst_minute_pct), (200, 100, 200), "twice the period: that block was missed");
+    assert_eq!(st.cores.len(), 1);
+    assert_eq!((st.cores[0].cpu, st.cores[0].hosts, st.cores[0].playing, st.cores[0].busiest_pct), (4, 1, 1, 200));
+
+    // A second later the host is calm and has missed blocks; the minute keeps the worst.
+    let mut missed = [0u64; live::brain::SLOTS];
+    missed[0] = 7;
+    b.set_late(&missed, t0 + Duration::from_secs(1));
+    h.stats = Some(raw_stats(1451, &[(0, 4, 300, 25)], &[(4, 300)]));
+    b.stats_tick(&h, t0 + Duration::from_millis(500));
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.engine_stats.unwrap().hosts[0].peak_pct, 200, "not rebuilt before a second has passed");
+    b.stats_tick(&h, t0 + Duration::from_secs(1));
+    let st = b.take_view(&h, &[], 0.0, 0.0, true).unwrap().engine_stats.unwrap();
+    let host = &st.hosts[0];
+    assert_eq!((host.peak_pct, host.worst_minute_pct), (21, 200));
+    assert_eq!((host.late, host.late_minute, host.faults_minute), (7, 7, 15));
+    assert_eq!(st.cores[0].worst_minute_pct, 200);
+
+    // Past the minute the old look is gone.
+    b.stats_tick(&h, t0 + Duration::from_secs(62));
+    let st = b.take_view(&h, &[], 0.0, 0.0, true).unwrap().engine_stats.unwrap();
+    assert_eq!((st.hosts[0].worst_minute_pct, st.hosts[0].late_minute), (21, 0));
+
+    b.command(Cmd::EngineStats { open: false }, &mut h, &mut o);
+    b.stats_tick(&h, t0 + Duration::from_secs(63));
+    assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().engine_stats.is_none());
+}
+
+/// Seen 2026-12-10 on the unit: the stats sheet named the device plugins "Slot 1", "Slot 2".
+#[test]
+fn the_engine_stats_sheet_names_a_device_by_its_plugin() {
+    let d = tmp("engine-stats-devices");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    let slots: Vec<usize> = h.slots.keys().copied().collect();
+    assert!(!slots.is_empty(), "the devices start with the show");
+    let raw: Vec<(usize, u32, u32, u64)> = slots.iter().map(|&s| (s, 4, 100, 0)).collect();
+    h.stats = Some(raw_stats(1451, &raw, &[]));
+    b.command(Cmd::EngineStats { open: true }, &mut h, &mut o);
+    b.stats_tick(&h, Instant::now());
+    let st = b.take_view(&h, &[], 0.0, 0.0, true).unwrap().engine_stats.unwrap();
+    assert_eq!(st.hosts.len(), slots.len());
+    for host in &st.hosts {
+        assert!(!host.name.starts_with("Slot"), "{:?}", st.hosts.iter().map(|x| &x.name).collect::<Vec<_>>());
+    }
 }

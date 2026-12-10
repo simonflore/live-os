@@ -131,6 +131,22 @@ fn slot_peak_reports_each_slots_own_contribution() {
 }
 
 #[test]
+fn slot_pre_peak_is_the_sound_before_its_level() {
+    let (sa, mut ha, _ra) = slot(HostState::Running);
+    let mut e = unity();
+    e.attach(SlotId(0), sa);
+    e.set_slot_gain(0, 0.0); // a sound that goes only into its own chain
+    render(&mut e);
+    for _ in 0..(engine::volume::RAMP_FRAMES / BLOCK + 2) {
+        host_runs(&mut ha, 0.5);
+        render(&mut e); // past the level's ramp
+    }
+    assert_eq!(e.slot_peak(0), 0.0, "nothing of it in the mix");
+    assert_eq!(e.slot_pre_peak(0), 0.5, "but the strip still sees it play");
+    assert_eq!(e.slot_pre_peak(1), 0.0, "no such slot");
+}
+
+#[test]
 fn a_miss_fades_out_then_silence() {
     let (s, mut h, _r) = slot(HostState::Running);
     let mut e = unity();

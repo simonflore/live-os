@@ -335,3 +335,29 @@ fn next_din_press_takes_a_step() {
     assert_eq!(taken.len(), 1, "{taken:?}");
     assert!((taken[0] - period_of(0.5)).abs() <= 1, "step in period {}", taken[0]);
 }
+
+#[test]
+fn a_panic_on_any_thread_aborts_engined_and_leaves_a_report() {
+    // Safe mode runs engined with no lived beside it: a thread's panic must end the process (so
+    // superd restarts it) and report itself, as lived's do.
+    use std::os::unix::process::ExitStatusExt;
+    let dir = std::env::temp_dir().join(format!("engined-panic-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (root, run) = (dir.join("root"), dir.join("run"));
+    std::fs::create_dir_all(root.join("live")).unwrap();
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::write(root.join("live/reporting.json"), r#"{"crashes": true, "unit": "u"}"#).unwrap();
+    std::fs::write(root.join("live/report.dsn"), "https://k@example.invalid/1\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_engined"))
+        .env("ENGINED_TEST_PANIC", "1")
+        .env("LIVEOS_ROOT", &root)
+        .env("LIVEOS_RUN", &run)
+        .output()
+        .expect("run engined");
+    assert_eq!(out.status.signal(), Some(6), "engined did not abort: {:?}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
+    let queued: Vec<_> = std::fs::read_dir(root.join("outbox")).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+    assert_eq!(queued.len(), 1, "one panic report queued: {queued:?}");
+    let notes: Vec<_> = std::fs::read_dir(&run).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    assert!(notes.iter().any(|n| n.starts_with("panic-")), "a note for superd: {notes:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

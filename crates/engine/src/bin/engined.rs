@@ -512,6 +512,16 @@ fn surface_out_thread(dev: String, mut public: MidiOut, mut private: MidiOut, le
 fn main() -> ExitCode {
     // Before any thread or host starts: the hosts inherit it.
     common::plugin_env::apply();
+    // The release profile unwinds; without this a thread's panic (the manager's ticker, a MIDI
+    // or surface thread) would end only that thread and safe mode would play on without it,
+    // unreported. No thread here catches its panics: every panic reports and aborts.
+    common::panic::abort_unless_caught(&[]);
+    if std::env::var_os("ENGINED_TEST_PANIC").is_some() {
+        // For the test that a thread's panic aborts the process (tests/engined.rs).
+        let _ = std::thread::Builder::new().name("test-panic".into()).spawn(|| panic!("a test panic"));
+        std::thread::sleep(Duration::from_secs(5));
+        return ExitCode::from(0);
+    }
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let args = match parse(&argv) {
         Ok(a) => a,

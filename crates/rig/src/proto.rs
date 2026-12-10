@@ -24,6 +24,13 @@ pub enum Cmd {
     /// A new layer on the current step with this plugin (folder name), full keyboard.
     AddLayer { plugin: String },
     RemoveLayer,
+    /// The current step's sound `from` moves to place `to`, the others closing up: dragged on the
+    /// Sound page or the Mixer (docs/simple-mode.md, free slots).
+    MoveLayer { from: usize, to: usize },
+    /// Sound `layer` of the current step is called `name` (empty: its plugin's name again).
+    RenameLayer { layer: usize, name: String },
+    /// The Play page's FX row is open (Q1-Q4 on reverb and delay for the lit sounds) or closed.
+    PlayFx { on: bool },
     /// Another plugin for the selected layer (its sound starts from the plugin's default).
     SetPlugin { plugin: String },
     /// Preset browsing on the selected layer: by one or more, or straight to one.
@@ -55,6 +62,9 @@ pub enum Cmd {
     LineLevel { delta_db: f32 },
     /// Turns the master limiter on or off.
     Limiter,
+    /// The engine stats sheet opened or closed: while it is open the view carries
+    /// `View::engine_stats`, about once a second.
+    EngineStats { open: bool },
     /// The screen's look: light (for daylight) or dark. Kept with the global settings.
     Look { light: bool },
     /// Scenes in use or not (`sounds::Global::scenes`). Kept with the global settings.
@@ -75,10 +85,16 @@ pub enum Cmd {
     PartsPlay { count_in: bool },
     /// The parts stop at the next bar (again within two seconds: now), as STOP.
     PartsStop,
+    /// Variation `v` (0-3, A-D) applied, or with `store` the parts' mutes now kept as it.
+    PartsVariation { v: usize, #[serde(default)] store: bool },
     /// MIDI clock to MIDI OUT on or off (`sounds::Global::clock_out`), saved.
     ClockOut { on: bool },
     /// The keybed moved `delta` octaves (the OCTAVE buttons), -4..+3 from C3..C6. Not saved.
     KeybedOctave { delta: i8 },
+    /// The MPC's keys swap between the main sounds and the aux sounds (16 LEVELS, the KEYS key).
+    /// Alone, the pick is saved (`sounds::Global::keybed_aux`); with a KEYS keyboard plugged in,
+    /// it holds until that keyboard comes or goes.
+    KeybedAux,
     /// Song edits written by themselves, or only on Save. Kept for older screens: on is
     /// `SaveMode { mode: Auto }`, off `Manual`.
     Autosave { on: bool },
@@ -97,6 +113,25 @@ pub enum Cmd {
     /// A preset from the library (`kind` "sound" or "step", by name): a sound preset is added to
     /// the current step, a step preset takes the place of its sounds.
     LoadPreset { kind: String, name: String },
+    /// Going through the library's presets of `kind` ("step" or "sound") one by one on the
+    /// current step, from `from` (by name) or the first under `letter`, else the first. Nothing
+    /// tried is saved: `TryEnd` puts the step back, `TryKeep` keeps the one playing. Already
+    /// trying, it jumps there. Ours (2026-12-10).
+    TryPresets {
+        kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        letter: Option<String>,
+    },
+    /// The next (`delta` 1) or previous (-1) preset while trying; it wraps around.
+    TryMove { delta: i32 },
+    /// The first preset of the next (1) or previous (-1) letter while trying.
+    TryLetter { delta: i32 },
+    /// The preset being tried stays on the step (and is saved as any edit is).
+    TryKeep,
+    /// Trying ends: the step plays what it had before.
+    TryEnd,
     /// The selected sound ("sound") or the whole step ("step") saved in the library as a new
     /// preset: under `name`, or a name made from where it is ("Song · Verse"). A name taken
     /// already is refused (`UpdatePreset` writes over the one it came from).
@@ -144,8 +179,21 @@ pub enum Cmd {
     MidiRole { device: String, role: String },
     /// All notes off, sustain off and all sound off on every channel of one device's output.
     MidiPanic { device: String },
+    /// A device's profile (`midi::Shape`), saved: "transpose" by `delta` semitones, "touch"
+    /// to the next curve (or `delta` 0..3 with "touch_set"), "sustain_invert", "half_damper"
+    /// and "transport" toggled.
+    DeviceShape { device: String, field: String, #[serde(default)] delta: i32 },
+    /// The next control moved on `device` does `target` (`midi::Target::name`); the same
+    /// target again stops learning.
+    MapLearn { device: String, target: String },
+    /// Forgets `device`'s learned control `row`.
+    MapRemove { device: String, row: usize },
     /// Follow PC on or off (`sounds::Global::follow_pc`), saved.
     FollowPc { on: bool },
+    /// Simple mode on or off (`sounds::Global::simple`, docs/simple-mode.md), saved.
+    Simple { on: bool },
+    /// The Play page shows the current song's chords (on) or its sounds; kept per song.
+    Notes { on: bool },
     /// A program-change row for the current step, learning: the next program that comes in
     /// is its program.
     PatchAdd,
@@ -180,6 +228,12 @@ pub enum Cmd {
     /// The page the screen shows ("perform", "sound", "setlist"): the wheel browses presets only on
     /// the sound page, so a nudge during a song changes nothing.
     Screen { name: String },
+    /// Help is open on the screen (or closed again): while it is, the MPC's buttons, pads and
+    /// Q-Link touches are sent back as `help:<control>` asks instead of acting (STOP still stops),
+    /// and the wheel steps through the help. Lapses by itself after a few idle minutes.
+    Help { on: bool },
+    /// The top bar's ? key shown (the default) or hidden (Settings, `sounds::Global::hide_help`).
+    HelpKey { on: bool },
     /// The Samples, Chop and Clean screens (`docs/samples.md`).
     Samples { op: crate::samples::SampleOp },
     /// Pin the Sound page's Q-Link `knob` (1..=4, its parameter now) to the same Q-Link on the
@@ -282,6 +336,23 @@ pub enum Cmd {
     /// Stop and start lived again, at once (`live::setups`): a setup restore that waits for the
     /// start. Unsaved songs in Manual are saved first, so they are in the restore's backup.
     Restart,
+}
+
+/// The preset being tried (`Cmd::TryPresets`) and where it is in the list.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct TryingView {
+    /// "step" or "sound".
+    pub kind: String,
+    pub name: String,
+    /// Where it was saved from ("Keyboard · Backup · Bank A").
+    pub from: String,
+    /// Its sounds' plugins, short names.
+    pub sounds: Vec<String>,
+    /// 1-based place in the list, and how many there are.
+    pub index: usize,
+    pub total: usize,
+    /// The letter it files under ('#' for the rest).
+    pub letter: String,
 }
 
 /// One preset of the library (`rig::library`) as the screen lists it.
@@ -627,6 +698,24 @@ pub struct MidiDeviceView {
     /// The last message that came in, as a person reads it ("CC 64 = 127 · ch 1").
     #[serde(default)]
     pub last: String,
+    /// Its profile: transpose, touch, sustain pedal, start/stop.
+    #[serde(default)]
+    pub shape: crate::midi::Shape,
+    /// Its learned controls.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub maps: Vec<MapView>,
+    /// The target it is learning a control for (`midi::Target::name`), or empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub learning: String,
+}
+
+/// A learned control on the device sheet.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct MapView {
+    /// "CC 21 · ch 1".
+    pub control: String,
+    /// "Perform Q1".
+    pub target: String,
 }
 
 fn yes() -> bool {
@@ -703,6 +792,9 @@ pub struct View {
     /// The screen's look, light or dark (Global, saved).
     #[serde(default)]
     pub light: bool,
+    /// The top bar's ? key hidden (Global, saved; Settings). Shown by default.
+    #[serde(default)]
+    pub hide_help: bool,
     /// Scenes in use (Global, saved): the mixer shows its II buttons.
     #[serde(default)]
     pub scenes: bool,
@@ -715,6 +807,12 @@ pub struct View {
     /// A sound of the step is an aux sound played by the MPC's keys (`Layer::aux_keys`).
     #[serde(default)]
     pub keys_as_aux: bool,
+    /// The MPC's keys play the aux sounds now (`Cmd::KeybedAux`), and whether a KEYS keyboard
+    /// plugged in put them there (it plays the main sounds).
+    #[serde(default)]
+    pub keybed_aux: bool,
+    #[serde(default)]
+    pub keybed_auto: bool,
     /// The aux keyboard (`Cmd::AuxKeyboard`), and whether it is plugged in now.
     #[serde(default)]
     pub aux_device: String,
@@ -731,6 +829,20 @@ pub struct View {
     /// Devices the step's sounds need that are not plugged in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub midi_missing: Vec<String>,
+    /// Simple mode (`Cmd::Simple`), and whether the Play page shows the song's chords (`Cmd::Notes`).
+    #[serde(default)]
+    pub simple: bool,
+    #[serde(default)]
+    pub notes: bool,
+    /// The preset the Play page's wheel has turned to, not loaded until the wheel is pushed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browse: Option<String>,
+    /// Presets being tried one by one (`Cmd::TryPresets`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trying: Option<TryingView>,
+    /// The Play page's FX row is open: Q1-Q4 turn the reverb and delay of the lit sounds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub play_fx: bool,
     /// Follow PC and its program-change table (`Cmd::FollowPc`, `Cmd::PatchAdd`).
     #[serde(default)]
     pub follow_pc: bool,
@@ -827,6 +939,9 @@ pub struct View {
     /// The plugin that was late most in the last minute, "" when none was.
     #[serde(default)]
     pub late_who: String,
+    /// The engine stats, while the sheet is open (`Cmd::EngineStats`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_stats: Option<EngineStatsView>,
     /// ARP is held: the Q-Links are the arp's rate, gate, octaves and fill (swing with SHIFT).
     #[serde(default)]
     pub arp_held: bool,
@@ -918,6 +1033,19 @@ pub struct PartsView {
     pub bar: i32,
     pub beat: u8,
     pub lanes: Vec<PartLane>,
+    /// Variations A-D: the parts each mutes (a bit per part), -1 not stored; the one the mutes
+    /// match now (-1 none).
+    #[serde(default)]
+    pub variations: Vec<i32>,
+    #[serde(default)]
+    pub variation: i32,
+    /// TRACK MUTE is held (the pads are the parts pads), FILL is held, NEXT SEQ vamps.
+    #[serde(default)]
+    pub held: bool,
+    #[serde(default)]
+    pub fill: bool,
+    #[serde(default)]
+    pub vamp: bool,
     /// MIDI files an import can take, after `Cmd::PartsFiles`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
@@ -949,4 +1077,56 @@ mod tests {
         let v = View { song: 1, message: "Saved".into(), ..Default::default() };
         assert_eq!(serde_json::from_str::<View>(&serde_json::to_string(&v).unwrap()).unwrap(), v);
     }
+}
+
+/// The engine stats sheet: where the time of each block goes, and the memory. Percentages are of
+/// one period, the time a block may take: a host over 100% missed that block (a gap in its sound).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EngineStatsView {
+    /// Frames per block and the time one may take, µs.
+    pub block: u32,
+    pub period_us: u32,
+    /// The render loop's busiest period, and output dropouts so far.
+    pub load_pct: u32,
+    pub dropouts: u64,
+    /// MemAvailable and MemFree, MB (None: unknown).
+    pub mem_available_mb: Option<u64>,
+    pub mem_free_mb: Option<u64>,
+    /// The cores that run plugin hosts.
+    pub cores: Vec<CoreStat>,
+    /// Every running plugin host, the current step's first.
+    pub hosts: Vec<HostStat>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CoreStat {
+    pub cpu: u32,
+    /// Hosts pinned to it, and of those the ones the current step plays.
+    pub hosts: u32,
+    pub playing: u32,
+    /// Its busiest block lately (its hosts' times added up), and the worst in the last minute.
+    pub busiest_pct: u32,
+    pub worst_minute_pct: u32,
+    /// How busy it was since the last look, all processes.
+    pub use_pct: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HostStat {
+    pub slot: u32,
+    /// What it is ("Piano device", "FX rack 1") and the core it is pinned to.
+    pub name: String,
+    pub cpu: Option<u32>,
+    /// The current step plays it.
+    pub playing: bool,
+    /// Blocks it missed: since the start, and in the last minute.
+    pub late: u64,
+    pub late_minute: u64,
+    /// Its longest block lately, 99th percentile lately, and the longest in the last minute.
+    pub peak_pct: u32,
+    pub p99_pct: u32,
+    pub worst_minute_pct: u32,
+    /// Resident memory, and major page faults (reads from storage) in the last minute.
+    pub rss_mb: Option<u64>,
+    pub faults_minute: u64,
 }

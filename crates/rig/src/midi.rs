@@ -59,11 +59,252 @@ impl Role {
     }
 }
 
-/// A device's roles as the player set them, kept by its name (`Global::midi_roles`).
+/// A device's roles as the player set them, kept by its name (`Global::midi_roles`), with its
+/// profile: how its notes and pedals come in, whether it gets start/stop, and its controls.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DeviceRoles {
     pub name: String,
+    #[serde(deserialize_with = "known_roles")]
     pub roles: Vec<Role>,
+    #[serde(default, skip_serializing_if = "Shape::is_default")]
+    pub shape: Shape,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub maps: Vec<ControlMap>,
+}
+
+/// A device's roles as read from global.json, without the ones this version does not know (a
+/// role a later version added): those are left out, logged, so the rest of the rig still loads.
+/// Saving again drops them. Ours, 2026-12-10.
+fn known_roles<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Role>, D::Error> {
+    Ok(Vec::<String>::deserialize(d)?
+        .into_iter()
+        .filter_map(|n| {
+            let r = Role::from_name(&n);
+            if r.is_none() {
+                eprintln!("MIDI device role {n:?} is not known to this version, left out");
+            }
+            r
+        })
+        .collect())
+}
+
+/// A keyboard's touch, for every sound it plays (the layers keep their own curve on top).
+/// Ours, 2026-12-10: Fixed plays every note at `FIXED_VELOCITY`, for organ-style playing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Touch {
+    Soft,
+    #[default]
+    Normal,
+    Hard,
+    Fixed,
+}
+
+pub const FIXED_VELOCITY: u8 = 100;
+pub const TOUCHES: [Touch; 4] = [Touch::Soft, Touch::Normal, Touch::Hard, Touch::Fixed];
+
+impl Touch {
+    pub fn map(self, v: u8) -> u8 {
+        match self {
+            Touch::Soft => crate::sounds::Curve::Soft.map(v),
+            Touch::Normal => v,
+            Touch::Hard => crate::sounds::Curve::Hard.map(v),
+            Touch::Fixed => FIXED_VELOCITY,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Touch::Soft => "soft",
+            Touch::Normal => "normal",
+            Touch::Hard => "hard",
+            Touch::Fixed => "fixed",
+        }
+    }
+
+    pub fn from_name(n: &str) -> Option<Touch> {
+        TOUCHES.into_iter().find(|t| t.name() == n)
+    }
+}
+
+/// How a device's MIDI comes in and what it is sent (the device sheet on the Rig page).
+/// Ours, 2026-12-10: a big keyboard's octave and touch, a sustain pedal's polarity and whether
+/// it is a switch or half-damper, and whether a clock device follows start/stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Shape {
+    /// Semitones added to every note it plays, -36..=36.
+    pub transpose: i8,
+    pub touch: Touch,
+    /// The sustain pedal reads the wrong way round (down = off), as some pedals do on some keyboards.
+    pub sustain_invert: bool,
+    /// The sustain pedal's values go through as they are (a continuous pedal); off: down or up only.
+    pub half_damper: bool,
+    /// Gets start, stop and continue with the clock; off: the clock alone, so a drum machine
+    /// or delay follows the tempo without being started.
+    pub transport: bool,
+}
+
+impl Default for Shape {
+    fn default() -> Shape {
+        Shape { transpose: 0, touch: Touch::Normal, sustain_invert: false, half_damper: true, transport: true }
+    }
+}
+
+impl Shape {
+    pub fn is_default(&self) -> bool {
+        *self == Shape::default()
+    }
+
+    /// Message `m` as the sounds should hear it; None when a note moves off the keyboard.
+    pub fn apply(&self, m: [u8; 3]) -> Option<[u8; 3]> {
+        let mut m = m;
+        match m[0] & 0xF0 {
+            0x80 | 0x90 | 0xA0 => {
+                let n = m[1] as i16 + self.transpose as i16;
+                if !(0..=127).contains(&n) {
+                    return None;
+                }
+                m[1] = n as u8;
+                if m[0] & 0xF0 == 0x90 && m[2] > 0 {
+                    m[2] = self.touch.map(m[2]).max(1);
+                }
+            }
+            0xB0 if m[1] == 64 => {
+                if self.sustain_invert {
+                    m[2] = 127 - m[2].min(127);
+                }
+                if !self.half_damper {
+                    m[2] = if m[2] >= 64 { 127 } else { 0 };
+                }
+            }
+            _ => {}
+        }
+        Some(m)
+    }
+}
+
+/// What a learned control does (`ControlMap`). Ours, 2026-12-10: the set's moves, the panel's
+/// switches, and the levels a player rides on stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Action(crate::pedals::Action),
+    /// All notes off everywhere, as the top bar's PANIC.
+    Panic,
+    /// A Perform Q-Link, 1-4: what is pinned on it, or its morphs.
+    Perform(u8),
+    /// A sound of the step's level, 1-8 (the mixer's fader).
+    Level(u8),
+}
+
+impl Target {
+    /// Every target, in screen order.
+    pub fn all() -> Vec<Target> {
+        use crate::pedals::Action::*;
+        let mut v: Vec<Target> = [NextStep, PrevStep, NextSong, PrevSong, Scene, Rotary].into_iter().map(Target::Action).collect();
+        v.push(Target::Panic);
+        v.extend((1..=4).map(Target::Perform));
+        v.extend((1..=8).map(Target::Level));
+        v
+    }
+
+    /// As saved and as the screen sends it: "next_step", "panic", "perform1", "level3".
+    pub fn name(self) -> String {
+        match self {
+            Target::Action(a) => a.name().into(),
+            Target::Panic => "panic".into(),
+            Target::Perform(k) => format!("perform{k}"),
+            Target::Level(l) => format!("level{l}"),
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Target> {
+        if s == "panic" {
+            return Some(Target::Panic);
+        }
+        if let Some(k) = s.strip_prefix("perform").and_then(|k| k.parse().ok()).filter(|k| (1..=4).contains(k)) {
+            return Some(Target::Perform(k));
+        }
+        if let Some(l) = s.strip_prefix("level").and_then(|l| l.parse().ok()).filter(|l| (1..=8).contains(l)) {
+            return Some(Target::Level(l));
+        }
+        crate::pedals::Action::parse(s).map(Target::Action)
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Target::Action(a) => a.label().into(),
+            Target::Panic => "Panic".into(),
+            Target::Perform(k) => format!("Perform Q{k}"),
+            Target::Level(l) => format!("Sound {l} level"),
+        }
+    }
+
+    /// Fires once per press (a button), rather than following the control's value.
+    pub fn is_press(self) -> bool {
+        matches!(self, Target::Action(_) | Target::Panic)
+    }
+}
+
+impl Serialize for Target {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.name())
+    }
+}
+
+impl<'de> Deserialize<'de> for Target {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Target, D::Error> {
+        let s = String::deserialize(d)?;
+        Target::parse(&s).ok_or_else(|| serde::de::Error::custom(format!("unknown control target {s}")))
+    }
+}
+
+/// A control of a device learned to a target: a controller or a note (a pad, a button) on a
+/// channel (1-16). Ours, 2026-12-10.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlMap {
+    pub channel: u8,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub note: bool,
+    pub num: u8,
+    pub target: Target,
+}
+
+impl ControlMap {
+    /// The control that `m` moved, as a map without a target yet: controllers (not bank select
+    /// or the channel-mode messages) and notes.
+    pub fn control_of(m: [u8; 3]) -> Option<(u8, bool, u8)> {
+        let ch = (m[0] & 0x0F) + 1;
+        match m[0] & 0xF0 {
+            0xB0 if m[1] != 0 && m[1] != 32 && m[1] < 120 => Some((ch, false, m[1])),
+            0x80 | 0x90 => Some((ch, true, m[1])),
+            _ => None,
+        }
+    }
+
+    /// The value `m` gives this control (0-127; a note's velocity, 0 when it ends), or None
+    /// when `m` is another control.
+    pub fn value(&self, m: [u8; 3]) -> Option<u8> {
+        let (ch, note, num) = Self::control_of(m)?;
+        if (ch, note, num) != (self.channel, self.note, self.num) {
+            return None;
+        }
+        Some(if m[0] & 0xF0 == 0x80 { 0 } else { m[2] })
+    }
+
+    /// "CC 21 · ch 1", "Note 36 · ch 10".
+    pub fn control_label(&self) -> String {
+        format!("{} {} · ch {}", if self.note { "Note" } else { "CC" }, self.num, self.channel)
+    }
+}
+
+/// A fader's level in dB for a control's value: 100 is 0 dB, the GM volume curve
+/// (40 log10(v/100)), 0 and up to -40 dB is -40 dB, the top +4 dB. Ours.
+pub fn fader_db(v: u8) -> f32 {
+    if v == 0 {
+        return -40.0;
+    }
+    (40.0 * (v.min(127) as f32 / 100.0).log10()).clamp(-40.0, 12.0)
 }
 
 /// A device's roles before the player sets any: DIN is an instrument with the clock, a USB
@@ -111,12 +352,14 @@ fn is_zero(v: &u8) -> bool {
 
 impl Patch {
     /// It answers `program` with the bank `msb`/`lsb` last sent, from `device` on `channel` (1-16).
+    /// A bank byte not heard since lived started (None) matches any: a controller sends its bank
+    /// only when it changes, so after a restart its programs come alone. Ours, 2026-12-10.
     pub fn matches(&self, device: &str, channel: u8, msb: Option<u8>, lsb: Option<u8>, program: u8) -> bool {
         self.program == Some(program)
             && (self.device.is_empty() || self.device == device)
             && (self.channel == 0 || self.channel == channel)
-            && (self.msb.is_none() || self.msb == msb)
-            && (self.lsb.is_none() || self.lsb == lsb)
+            && (self.msb.is_none() || msb.is_none() || self.msb == msb)
+            && (self.lsb.is_none() || lsb.is_none() || self.lsb == lsb)
     }
 
     /// "PC 12 · bank 0/3 · MIDI ch 2", "PC –" before it is learned.
@@ -258,8 +501,32 @@ pub struct MidiOut {
     pub pass: Pass,
     /// More messages it sends on its step, after its program: settings for the instrument
     /// (controllers as status, number, value). Ours, after Camelot's per-scene device bundles.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "channel_messages")]
     pub send: Vec<[u8; 3]>,
+}
+
+/// Whether `m` is a whole channel message: a channel status and data bytes under 128 (the
+/// bytes it has; a program change's third is not sent).
+pub fn is_channel_message(m: [u8; 3]) -> bool {
+    (0x80..0xF0).contains(&m[0]) && m[1..msg_len(m[0]) as usize].iter().all(|&b| b < 0x80)
+}
+
+/// `MidiOut::send` as read from a file, without the messages that are not whole channel
+/// messages (a hand edit, or a file from another tool): a data byte of 128 or more would be
+/// read by the instrument as a status. Each one dropped is logged.
+fn channel_messages<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<[u8; 3]>, D::Error> {
+    let raw = Vec::<[i64; 3]>::deserialize(d)?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|r| {
+            let m = r.map(|b| u8::try_from(b).unwrap_or(0xFF));
+            let ok = r.iter().all(|&b| (0..=0xFF).contains(&b)) && is_channel_message(m);
+            if !ok {
+                eprintln!("MIDI out layer: setting {r:?} is not a channel message, left out");
+            }
+            ok.then_some(m)
+        })
+        .collect())
 }
 
 impl Default for MidiOut {
@@ -330,10 +597,52 @@ mod tests {
         assert_eq!(describe([0xB0, 64, 127]), "CC 64 = 127 · ch 1");
         let p = Patch { device: "MIDI".into(), channel: 2, msb: None, lsb: Some(3), program: Some(11), song_id: "s".into(), step_id: String::new() };
         assert!(p.matches("MIDI", 2, Some(9), Some(3), 11), "an unset bank byte matches any");
+        assert!(p.matches("MIDI", 2, None, None, 11), "so does a bank not heard yet");
         assert!(!p.matches("MIDI", 1, None, Some(3), 11) && !p.matches("KB", 2, None, Some(3), 11) && !p.matches("MIDI", 2, None, Some(4), 11));
         assert_eq!(p.label(), "PC 12 · bank –/3 · MIDI ch 2");
         assert_eq!(describe([0xC1, 11, 0]), "Program 12 · ch 2");
         assert_eq!(describe([0xE0, 0, 64]), "Bend 0 · ch 1");
+    }
+
+    #[test]
+    fn a_profile_moves_notes_bends_touch_and_turns_the_sustain_pedal() {
+        let sh = Shape { transpose: -12, touch: Touch::Fixed, ..Shape::default() };
+        assert_eq!(sh.apply([0x90, 60, 30]), Some([0x90, 48, FIXED_VELOCITY]));
+        assert_eq!(sh.apply([0x80, 60, 0]), Some([0x80, 48, 0]));
+        assert_eq!(sh.apply([0x90, 60, 0]), Some([0x90, 48, 0]), "a note-off by velocity 0 stays one");
+        assert_eq!(sh.apply([0x90, 5, 90]), None, "off the bottom");
+        let soft = Shape { touch: Touch::Soft, ..Shape::default() };
+        assert!(soft.apply([0x90, 60, 40]).unwrap()[2] > 40);
+        let ped = Shape { sustain_invert: true, half_damper: false, ..Shape::default() };
+        assert_eq!(ped.apply([0xB0, 64, 0]), Some([0xB0, 64, 127]));
+        assert_eq!(ped.apply([0xB0, 64, 100]), Some([0xB0, 64, 0]));
+        let half = Shape { sustain_invert: true, ..Shape::default() };
+        assert_eq!(half.apply([0xB0, 64, 27]), Some([0xB0, 64, 100]));
+        assert_eq!(Shape::default().apply([0xB0, 1, 9]), Some([0xB0, 1, 9]));
+        let d: DeviceRoles = serde_json::from_str(r#"{"name":"KB88","roles":["keys"]}"#).unwrap();
+        assert!(d.shape.is_default() && d.maps.is_empty(), "profiles saved before 2026-12-10 read as plain");
+    }
+
+    #[test]
+    fn controls_map_to_targets_by_name_and_read_their_values() {
+        for t in Target::all() {
+            assert_eq!(Target::parse(&t.name()), Some(t), "{t:?}");
+        }
+        assert_eq!(Target::parse("perform5"), None);
+        assert_eq!(Target::parse("level0"), None);
+        let m = ControlMap { channel: 1, note: false, num: 21, target: Target::Perform(1) };
+        assert_eq!(m.value([0xB0, 21, 77]), Some(77));
+        assert_eq!(m.value([0xB1, 21, 77]), None);
+        let pad = ControlMap { channel: 10, note: true, num: 36, target: Target::Action(crate::pedals::Action::NextStep) };
+        assert_eq!(pad.value([0x99, 36, 90]), Some(90));
+        assert_eq!(pad.value([0x89, 36, 64]), Some(0));
+        assert_eq!(ControlMap::control_of([0xB0, 0, 3]), None, "bank select is Follow PC's");
+        let j = serde_json::to_string(&m).unwrap();
+        assert_eq!(j, r#"{"channel":1,"num":21,"target":"perform1"}"#);
+        assert_eq!(serde_json::from_str::<ControlMap>(&j).unwrap(), m);
+        assert_eq!(fader_db(100), 0.0);
+        assert_eq!(fader_db(0), -40.0);
+        assert!(fader_db(127) > 4.0 && fader_db(127) < 4.3);
     }
 
     #[test]

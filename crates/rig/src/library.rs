@@ -107,11 +107,13 @@ pub fn save(dir: &Path, p: &Preset, replace: bool) -> Result<PathBuf, String> {
     if f.exists() && !replace {
         return Err(format!("A {} preset called '{}' exists already (replace it, or pick another name)", p.kind.folder().trim_end_matches('s'), p.name));
     }
-    if f.exists() {
-        remove(dir, p.kind, &p.name)?; // the one replaced stays in the trash
-    }
-    std::fs::create_dir_all(f.parent().unwrap()).map_err(|e| e.to_string())?;
     let text = serde_json::to_string_pretty(p).map_err(|e| e.to_string())?;
+    if f.exists() {
+        // The one replaced stays in the trash: copied there first, so the preset is never
+        // missing; the new one then takes its place in one rename.
+        let trash = dir.join("trash").join(p.kind.folder()).join(f.file_name().unwrap());
+        copy_atomic(&f, &trash)?;
+    }
     setlist::write_atomic(&f, text.as_bytes()).map_err(|e| e.to_string())?;
     Ok(f)
 }
@@ -126,8 +128,7 @@ pub fn update(dir: &Path, mut p: Preset) -> Result<(PathBuf, Preset), String> {
     let old = load(dir, p.kind, &p.name)?;
     let keep = dir.join("originals").join(p.kind.folder()).join(format!("{}.json", slug(&old.name)));
     if !old.is_edited() && !keep.exists() {
-        std::fs::create_dir_all(keep.parent().unwrap()).map_err(|e| e.to_string())?;
-        std::fs::copy(path(dir, p.kind, &old.name), &keep).map_err(|e| e.to_string())?;
+        copy_atomic(&path(dir, p.kind, &old.name), &keep)?;
     }
     p.name = old.name.clone();
     p.notes = old.notes.clone();
@@ -138,6 +139,13 @@ pub fn update(dir: &Path, mut p: Preset) -> Result<(PathBuf, Preset), String> {
     }
     let f = save(dir, &p, true)?;
     Ok((f, p))
+}
+
+/// Copies `from` to `to` whole or not at all (a temporary file, then a rename), so a power cut
+/// never leaves half a file there.
+fn copy_atomic(from: &Path, to: &Path) -> Result<(), String> {
+    let bytes = std::fs::read(from).map_err(|e| e.to_string())?;
+    setlist::write_atomic(to, &bytes).map_err(|e| e.to_string())
 }
 
 /// A preset as it was before the player first updated it (`update`).
@@ -228,5 +236,21 @@ mod tests {
         let (_, done) = update(&d, own).unwrap();
         assert_eq!(done.tags, ["pad", EDITED]);
         assert!(original(&d, Kind::Sound, "Mine").is_some());
+    }
+
+    #[test]
+    fn a_replace_that_cannot_write_leaves_the_old_preset_in_place() {
+        let d = std::env::temp_dir().join(format!("rig-library-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let p = Preset { format: FORMAT, kind: Kind::Sound, name: "Pad".into(), notes: String::new(), tags: Vec::new(), from: String::new(), layers: vec![Layer::new("Pad")], scene_ii: false, fx: Default::default() };
+        let f = save(&d, &p, false).unwrap();
+        // The new one cannot be written: a folder sits where its temporary file goes.
+        let mut tmp = f.file_name().unwrap().to_os_string();
+        tmp.push(format!(".tmp{}", std::process::id()));
+        std::fs::create_dir_all(f.with_file_name(tmp).join("in the way")).unwrap();
+        let mut newer = p.clone();
+        newer.layers[0].level_db = -6.0;
+        assert!(save(&d, &newer, true).is_err());
+        assert_eq!(load(&d, Kind::Sound, "Pad").unwrap(), p, "the old one is still the preset");
     }
 }

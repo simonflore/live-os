@@ -11,11 +11,15 @@ use std::rc::Rc;
 
 /// The brain's end of the link. The engine going away is the end of the brain too: there is
 /// nothing left to play, and the supervisor starts both again.
-pub(super) struct Asker(pub(super) Client);
+/// Each ask is a beat (`Shared::brain_beat`): a brain busy with many of them is no hung brain.
+pub(super) struct Asker(pub(super) Client, pub(super) &'static Shared);
 
 impl Asker {
     pub(super) fn ask(&mut self, a: &Ask) -> Tell {
-        match self.0.ask(a) {
+        self.1.beat();
+        let told = self.0.ask(a);
+        self.1.beat();
+        match told {
             Ok(Tell::Failed(e)) => {
                 eprintln!("lived brain: the engine refused: {e}");
                 Tell::Failed(e)
@@ -49,7 +53,12 @@ pub(super) struct RealHosts {
 impl RealHosts {
     fn assign_env(&mut self, slot: usize, plugin: &Path, state: &PluginState, env: Option<Vec<(String, String)>>) {
         self.has.remove(&slot);
-        self.link.borrow_mut().ask(&Ask::Assign { slot, plugin: plugin.to_path_buf(), state: state.clone(), env, adopt: self.adopting });
+        let told = self.link.borrow_mut().ask(&Ask::Assign { slot, plugin: plugin.to_path_buf(), state: state.clone(), env, adopt: self.adopting });
+        if told == Tell::KeptOtherSound {
+            // The host plays an edit the old brain never saved: give it the saved sound without
+            // restarting it, so what plays matches the screen and nothing is cut.
+            self.call(slot, Req::SetState { state: state.clone() });
+        }
     }
 
     /// The brain has asked for all it plays now.
@@ -99,6 +108,33 @@ impl Hosts for RealHosts {
         self.has.remove(&slot);
         self.link.borrow_mut().ask(&Ask::Restart { slot });
     }
+    fn engine_stats(&self) -> Option<live::brain::RawStats> {
+        let st = &self.sh.stats;
+        if st.gen.load(Ordering::Acquire) == 0 {
+            return None; // the engine has not published yet
+        }
+        let slots = (0..SLOTS)
+            .map(|i| {
+                let pid = self.sh.pid[i].load(Ordering::Relaxed);
+                let cpu = st.cpu[i].load(Ordering::Relaxed);
+                live::brain::RawSlot {
+                    cpu: (cpu != CPU_NONE).then_some(cpu as u32),
+                    peak_us: st.peak_us[i].load(Ordering::Relaxed),
+                    p99_us: st.p99_us[i].load(Ordering::Relaxed),
+                    faults: (pid != 0).then(|| stats::proc_stat(pid).map(|(f, _)| f)).flatten(),
+                    rss_mb: if pid != 0 { self.rss_mb(i) } else { None },
+                }
+            })
+            .collect();
+        Some(live::brain::RawStats {
+            block: st.block.load(Ordering::Relaxed),
+            period_us: st.period_us.load(Ordering::Relaxed),
+            slots,
+            core_us: (0..CPUS).map(|c| st.core_us[c].load(Ordering::Relaxed)).collect(),
+            cpu_ticks: stats::cpu_busy(),
+            mem: stats::meminfo(),
+        })
+    }
     fn mem_free_mb(&self) -> Option<u64> {
         let m = std::fs::read_to_string("/proc/meminfo").ok()?;
         let kb: u64 = m.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.trim().strip_suffix("kB")?.trim().parse().ok())?;
@@ -111,7 +147,10 @@ impl Hosts for RealHosts {
             }
         }
         let path = hostlink::ctl::path_for(&HostManager::slot_file(&self.base, SlotId(slot as u32), "shm"));
-        match hostlink::ctl::call(&path, &req, CTL_TIMEOUT) {
+        self.sh.beat();
+        let answer = hostlink::ctl::call(&path, &req, CTL_TIMEOUT);
+        self.sh.beat();
+        match answer {
             Ok(Resp::Error { message }) => {
                 eprintln!("lived: slot {slot}: {message}");
                 None
@@ -143,7 +182,9 @@ impl Out for RealOut {
             ToRender::Kit(addr) => {
                 // SAFETY: the brain made this address with `kit_to_addr` for this call, once.
                 let kit = unsafe { live::pads::kit_from_addr(addr) };
+                self.sh.beat();
                 let told = self.link.borrow_mut().0.kit(&kit);
+                self.sh.beat();
                 match told {
                     Ok(Tell::Handle(h)) => self.push(ToRender::Kit(h)),
                     Ok(t) => eprintln!("lived brain: kit not sent: {t:?}"),

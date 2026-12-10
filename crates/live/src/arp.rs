@@ -174,6 +174,8 @@ impl Arp {
         if s.on && !self.latched() && (was.latch || was.pedal_latches) {
             self.held = self.keys;
             self.nheld = self.nkeys;
+            // The note order was built for the latched chord: build it again for these keys.
+            self.seq_stale = true;
         }
         if was.mode != s.mode || was.octaves != s.octaves || was.octave_dir != s.octave_dir {
             self.seq_stale = true;
@@ -192,7 +194,10 @@ impl Arp {
 
     /// The sustain pedal. True when the arp took it (it latches), so it must not reach the sound.
     pub fn pedal(&mut self, down: bool) -> bool {
-        if !self.s.on || !self.s.pedal_latches {
+        // The release belongs to whoever got the press: the arp when it took it (even when ARP
+        // went off since), else the sound (even when ARP came on since).
+        let taken = if down { self.s.on && self.s.pedal_latches } else { self.pedal };
+        if !taken {
             return false;
         }
         self.pedal = down;
@@ -243,6 +248,10 @@ impl Arp {
         let note = note.min(127);
         if self.through[note as usize] & (1 << ch) != 0 {
             self.through[note as usize] &= !(1 << ch);
+            emit(0, [0x80 | ch, note, 0]);
+        } else if !self.keys[..self.nkeys].iter().any(|k| k.note == note && k.ch == ch) {
+            // A key this arp never saw go down (it was pressed before the slot had an arp, so it
+            // sounds straight): its off goes straight to the sound too, or the note would hang.
             emit(0, [0x80 | ch, note, 0]);
         }
         remove(&mut self.keys, &mut self.nkeys, ch, note);

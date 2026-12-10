@@ -349,6 +349,17 @@ fn played_notes_are_let_go_after_their_time() {
 }
 
 #[test]
+fn play_refuses_a_note_that_does_not_exist_and_plays_none() {
+    let (_d, mut b, mut h, mut o) = started("remote-play-bad");
+    let mut r = Remote::new();
+    let e = r.answer(&mut b, Ask::Play { notes: vec![60, 200], velocity: 90, ms: 100 }, &mut h, &mut o).unwrap_err();
+    assert!(e.contains("0..127"), "{e}");
+    assert!(!o.render.contains(&ToRender::Keys([0x90, 60, 90])), "nothing was played");
+    r.tick(&mut o, Instant::now() + Duration::from_millis(150));
+    assert!(!o.render.contains(&ToRender::Keys([0x80, 60, 0])), "and nothing is let go");
+}
+
+#[test]
 fn a_sound_saved_as_a_preset_loads_onto_another_step_with_its_sound_and_settings() {
     let (d, mut b, mut h, mut o) = started("remote-preset-sound");
     let mut r = Remote::new();
@@ -969,6 +980,73 @@ fn a_midi_out_layer_is_added_and_shaped_and_the_program_table_filled() {
 }
 
 #[test]
+fn the_mpc_keys_go_to_aux_and_back_with_undo() {
+    let (_d, mut b, mut h, mut o) = started("remote-keybed");
+    let mut r = Remote::new();
+    use rig::control::MidiEdit;
+    assert_eq!(ask(&mut r, &mut b, &mut h, &mut o, Ask::Midi)["keybed"]["aux"], false);
+    let m = ask(&mut r, &mut b, &mut h, &mut o, Ask::SetMidi(MidiEdit { keybed_aux: Some(true), ..Default::default() }));
+    assert_eq!(m["keybed"]["aux"], true);
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::Undo);
+    assert_eq!(ask(&mut r, &mut b, &mut h, &mut o, Ask::Midi)["keybed"]["aux"], false);
+}
+
+#[test]
+fn a_sound_removed_from_a_step_with_a_midi_out_layer_comes_back_on_undo() {
+    let (_d, mut b, mut h, mut o) = started("remote-midi-out-undo");
+    let mut r = Remote::new();
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Piano".into() });
+    let a = ask(&mut r, &mut b, &mut h, &mut o, Ask::AddMidiOut);
+    let layer = a["layer"].as_u64().unwrap() as usize;
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::RemoveSound { layer: 0 });
+    assert_eq!(here(&mut r, &mut b, &mut h, &mut o)["sounds"].as_array().unwrap().len(), layer, "the piano is gone");
+    let back = r.answer(&mut b, Ask::Undo, &mut h, &mut o);
+    assert!(back.is_ok(), "{back:?}");
+    let s = here(&mut r, &mut b, &mut h, &mut o);
+    assert_eq!(s["sounds"].as_array().unwrap().len(), layer + 1, "both sounds are back");
+    assert_eq!(s["sounds"][layer]["midi_out"]["device"], "MIDI", "the MIDI out layer in its place");
+}
+
+#[test]
+fn a_step_preset_with_a_midi_out_layer_loads() {
+    let (_d, mut b, mut h, mut o) = started("remote-midi-out-preset");
+    let mut r = Remote::new();
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Piano".into() });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::AddMidiOut);
+    let saved = r.answer(&mut b, Ask::SavePreset { kind: "step".into(), name: "Piano and out".into(), layer: None, notes: None, tags: None, replace: false }, &mut h, &mut o);
+    assert!(saved.is_ok(), "saving: {saved:?}");
+    let back = r.answer(&mut b, Ask::LoadPreset { kind: "step".into(), name: "Piano and out".into() }, &mut h, &mut o);
+    assert!(back.is_ok(), "loading: {back:?}");
+    assert_eq!(here(&mut r, &mut b, &mut h, &mut o)["sounds"][1]["midi_out"]["device"], "MIDI", "the MIDI out layer came with it");
+}
+
+#[test]
+fn own_fx_that_was_not_added_is_answered_as_an_error_not_as_done() {
+    // A MIDI out layer makes no sound, so it gets no FX chain of its own.
+    let (_d, mut b, mut h, mut o) = started("remote-midi-out-insert");
+    let mut r = Remote::new();
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::AddMidiOut);
+    let a = r.answer(&mut b, Ask::Insert { layer: 0, on: true }, &mut h, &mut o);
+    assert!(a.is_err(), "{a:?}");
+    assert!(r.answer(&mut b, Ask::Params { target: Target::Insert { layer: 0 }, filter: None }, &mut h, &mut o).is_err(), "there is no chain");
+}
+
+#[test]
+fn a_midi_out_layer_refuses_messages_that_are_not_midi() {
+    let (_d, mut b, mut h, mut o) = started("remote-midi-send");
+    let mut r = Remote::new();
+    let a = ask(&mut r, &mut b, &mut h, &mut o, Ask::AddMidiOut);
+    let layer = a["layer"].as_u64().unwrap() as usize;
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::SetMidiOut { layer, settings: serde_json::json!({ "send": [[176, 74, 64]] }), replace: false });
+    // A data byte over 127 reaches the instrument as a status byte; a status outside 128..239 is no channel message.
+    for bad in [serde_json::json!([[176, 74, 200]]), serde_json::json!([[176, 200, 1]]), serde_json::json!([[74, 1, 1]]), serde_json::json!([[240, 1, 1]])] {
+        let e = r.answer(&mut b, Ask::SetMidiOut { layer, settings: serde_json::json!({ "send": bad }), replace: false }, &mut h, &mut o).unwrap_err();
+        assert!(e.contains("0..127"), "{e}");
+    }
+    assert_eq!(here(&mut r, &mut b, &mut h, &mut o)["sounds"][layer]["midi_out"]["send"], serde_json::json!([[176, 74, 64]]), "nothing changed");
+}
+
+#[test]
 fn global_settings_reach_the_engine_and_come_back() {
     let (_d, mut b, mut h, mut o) = started("remote-settings");
     let mut r = Remote::new();
@@ -990,4 +1068,105 @@ fn device_sounds_are_only_for_a_device_with_a_catalogue() {
     let e = r.answer(&mut b, Ask::DeviceSounds { layer: 0, category: None }, &mut h, &mut o).unwrap_err();
     assert!(e.contains("not a device"), "{e}");
     assert!(r.answer(&mut b, Ask::PickDeviceSound { layer: 0, item: "x".into() }, &mut h, &mut o).is_err());
+}
+
+/// Song 0's verse plays "Mine" (a Piano), saved; the library holds step presets "Alpha" (an
+/// Organ) and "Beta" (Piano + Organ) and the sound preset "Solo Organ".
+fn trying_ready(name: &str) -> (PathBuf, Brain, FakeHosts, Rec, Remote) {
+    let (d, mut b, mut h, mut o) = started(name);
+    let mut r = Remote::new();
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Organ".into() });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::SavePreset { kind: "step".into(), name: "Alpha".into(), layer: None, notes: None, tags: None, replace: false });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::SavePreset { kind: "sound".into(), name: "Solo Organ".into(), layer: Some(0), notes: None, tags: None, replace: false });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Piano".into() });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::SavePreset { kind: "step".into(), name: "Beta".into(), layer: None, notes: None, tags: None, replace: false });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::RemoveSound { layer: 0 });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::SetSound { layer: 0, edit: SoundEdit { name: Some("Mine".into()), ..Default::default() } });
+    b.tick(&mut h, Instant::now() + Duration::from_secs(5));
+    assert!(song_file(&d, "s1").unwrap().contains("Mine"));
+    (d, b, h, o, r)
+}
+
+fn sound_names(r: &mut Remote, b: &mut Brain, h: &mut FakeHosts, o: &mut Rec) -> Vec<String> {
+    let st = ask(r, b, h, o, Ask::Step { song: None, step: None });
+    st["sounds"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap_or("").to_string()).collect()
+}
+
+#[test]
+fn trying_presets_plays_them_one_by_one_and_done_puts_the_step_back_unsaved() {
+    let (d, mut b, mut h, mut o, mut r) = trying_ready("try-done");
+    let before = song_file(&d, "s1").unwrap();
+    b.command(Cmd::TryPresets { kind: "step".into(), from: None, letter: None }, &mut h, &mut o);
+    assert_eq!(sound_names(&mut r, &mut b, &mut h, &mut o).len(), 1, "Alpha: one organ");
+    let t = b.take_view(&h, &[], 0.0, 0.0, true).unwrap().trying.expect("trying");
+    assert_eq!((t.name.as_str(), t.index, t.total), ("Alpha", 1, 2));
+    b.command(Cmd::TryMove { delta: 1 }, &mut h, &mut o);
+    assert_eq!(sound_names(&mut r, &mut b, &mut h, &mut o).len(), 2, "Beta: piano and organ");
+    b.tick(&mut h, Instant::now() + Duration::from_secs(5));
+    b.save_all(&mut h);
+    assert_eq!(song_file(&d, "s1").unwrap(), before, "nothing tried is written");
+    b.command(Cmd::TryMove { delta: 1 }, &mut h, &mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().trying.unwrap().name, "Alpha", "wraps around");
+    b.command(Cmd::TryEnd, &mut h, &mut o);
+    assert_eq!(sound_names(&mut r, &mut b, &mut h, &mut o), vec!["Mine".to_string()]);
+    assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().trying.is_none());
+    b.tick(&mut h, Instant::now() + Duration::from_secs(5));
+    assert!(song_file(&d, "s1").unwrap().contains("Mine"));
+}
+
+#[test]
+fn a_tried_preset_added_to_the_song_is_saved() {
+    let (d, mut b, mut h, mut o, mut r) = trying_ready("try-keep");
+    b.command(Cmd::TryPresets { kind: "step".into(), from: Some("Beta".into()), letter: None }, &mut h, &mut o);
+    b.command(Cmd::TryKeep, &mut h, &mut o);
+    assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().trying.is_none());
+    b.tick(&mut h, Instant::now() + Duration::from_secs(5));
+    let f = song_file(&d, "s1").unwrap();
+    assert!(!f.contains("Mine") && f.contains("Beta"), "{f}");
+    assert_eq!(sound_names(&mut r, &mut b, &mut h, &mut o).len(), 2);
+}
+
+#[test]
+fn moving_on_while_trying_puts_the_step_back_first() {
+    let (_d, mut b, mut h, mut o, mut r) = trying_ready("try-move");
+    b.command(Cmd::TryPresets { kind: "step".into(), from: Some("Beta".into()), letter: None }, &mut h, &mut o);
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::Goto { song: 1, step: 0 });
+    assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().trying.is_none());
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::Goto { song: 0, step: 0 });
+    assert_eq!(sound_names(&mut r, &mut b, &mut h, &mut o), vec!["Mine".to_string()]);
+}
+
+#[test]
+fn while_trying_the_wheel_and_next_step_through_presets_not_the_set() {
+    let (_d, mut b, mut h, mut o, _r) = trying_ready("try-keys");
+    b.command(Cmd::TryPresets { kind: "step".into(), from: None, letter: None }, &mut h, &mut o);
+    b.surface(live::brain::FromRender::Wheel(1), &mut h, &mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().trying.unwrap().name, "Beta");
+    b.surface(live::brain::FromRender::Button { button: engine::controls::Button::Plus, down: true }, &mut h, &mut o);
+    b.surface(live::brain::FromRender::Button { button: engine::controls::Button::Plus, down: false }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!((v.song, v.step), (0, 0), "the set stays where it is");
+    assert_eq!(v.trying.unwrap().name, "Alpha");
+}
+
+#[test]
+fn trying_sound_presets_plays_each_alone() {
+    let (_d, mut b, mut h, mut o, mut r) = trying_ready("try-sound");
+    b.command(Cmd::TryPresets { kind: "sound".into(), from: None, letter: None }, &mut h, &mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().trying.unwrap().name, "Solo Organ");
+    assert_eq!(sound_names(&mut r, &mut b, &mut h, &mut o).len(), 1);
+    b.command(Cmd::TryEnd, &mut h, &mut o);
+    assert_eq!(sound_names(&mut r, &mut b, &mut h, &mut o), vec!["Mine".to_string()]);
+}
+
+#[test]
+fn pushing_the_wheel_while_trying_adds_the_preset_to_the_song() {
+    let (d, mut b, mut h, mut o, _r) = trying_ready("try-push");
+    b.command(Cmd::TryPresets { kind: "step".into(), from: Some("Beta".into()), letter: None }, &mut h, &mut o);
+    b.surface(live::brain::FromRender::Button { button: engine::controls::Button::WheelPush, down: true }, &mut h, &mut o);
+    b.surface(live::brain::FromRender::Button { button: engine::controls::Button::WheelPush, down: false }, &mut h, &mut o);
+    assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().trying.is_none());
+    b.tick(&mut h, Instant::now() + Duration::from_secs(5));
+    let f = song_file(&d, "s1").unwrap();
+    assert!(!f.contains("Mine") && f.contains("Beta"), "{f}");
 }

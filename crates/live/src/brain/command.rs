@@ -17,6 +17,8 @@ impl Brain {
                 }
             }
             Cmd::Hello => {
+                // A screen (re)connected: whatever help it had open is gone.
+                self.help_until = None;
                 self.library_send = true;
                 self.desk.resend();
                 self.lists_sent = None;
@@ -47,9 +49,13 @@ impl Brain {
                 }
                 Err(e) => self.message = e.to_string(),
             },
+            Cmd::SelectLayer { layer } if self.screen == "play" => self.play_select(layer, h, o),
             Cmd::SelectLayer { layer } => self.select(layer, h, o),
             Cmd::AddLayer { plugin } => self.add_layer(&plugin, h, o),
             Cmd::RemoveLayer => self.remove_layer(h, o),
+            Cmd::MoveLayer { from, to } => self.move_layer(from, to, h, o),
+            Cmd::RenameLayer { layer, name } => self.rename_layer(layer, &name),
+            Cmd::PlayFx { on } => self.set_play_fx(on, h, o),
             Cmd::SetPlugin { plugin } => self.set_plugin(&plugin, h, o),
             Cmd::Program { delta } => self.step_program(delta, h, o),
             Cmd::SetProgram { index } => self.set_program(index, h, o),
@@ -94,6 +100,7 @@ impl Brain {
                     self.pick_section(index, h, o)
                 }
             }
+            Cmd::Knob { knob, delta } if self.screen == "play" => self.play_knob(knob, delta, h, o),
             Cmd::Knob { knob, delta } => self.knob(knob, delta, h, o),
             Cmd::PinKnob { knob } => self.pin_knob(knob, h),
             Cmd::QuickKnob { knob } => self.quick_knob(knob, h),
@@ -114,7 +121,8 @@ impl Brain {
             Cmd::ForgetScene => self.forget_scene(h, o),
             Cmd::SceneLayer { layer } => self.scene_layer(layer, h, o),
             Cmd::LayerSolo { layer } => {
-                if let Some(&s) = self.cur_layers().and_then(|(_, slots)| slots.get(layer)).filter(|&&s| s != NO_SLOT) {
+                let key = self.cur_layers().and_then(|(ls, slots)| Some(solo_key(layer, ls.get(layer)?, *slots.get(layer)?)));
+                if let Some(s) = key.filter(|&s| s != NO_SLOT) {
                     if !self.solo.remove(&s) {
                         self.solo.insert(s);
                     }
@@ -139,6 +147,9 @@ impl Brain {
             Cmd::ArpEdit { field, delta } => self.arp_edit(&field, delta, o),
             Cmd::MidiRole { device, role } => self.midi_role(&device, &role, o),
             Cmd::MidiPanic { device } => self.midi_device_panic(&device, o),
+            Cmd::DeviceShape { device, field, delta } => self.device_shape(&device, &field, delta, o),
+            Cmd::MapLearn { device, target } => self.map_learn(&device, &target, o),
+            Cmd::MapRemove { device, row } => self.map_remove(&device, row, o),
             Cmd::FollowPc { on } => {
                 self.midi.follow_pc = on;
                 self.save_global();
@@ -276,6 +287,7 @@ impl Brain {
                     }
                 }
             }
+            Cmd::EngineStats { open } => self.engine_stats_open(open),
             Cmd::Limiter => {
                 self.limiter = !self.limiter;
                 o.render(ToRender::Limiter(self.limiter));
@@ -285,7 +297,14 @@ impl Brain {
                 self.light = light;
                 self.save_global();
             }
+            Cmd::HelpKey { on } => {
+                self.hide_help = !on;
+                self.message = format!("Help key {}", if on { "shown" } else { "hidden" });
+                self.save_global();
+                self.changed = true;
+            }
             Cmd::ClockOut { on } => self.set_clock_out(on, o),
+            Cmd::KeybedAux => self.keybed_swap(o),
             Cmd::KeybedOctave { delta } => {
                 // C3..C6 moved stays on 0..127: four down reaches C-1, three up C9.
                 self.keybed_oct = (self.keybed_oct as i32 + delta as i32).clamp(-4, 3) as i8;
@@ -296,6 +315,12 @@ impl Brain {
                 };
                 self.button_lights(o);
             }
+            Cmd::Simple { on } => {
+                self.simple = on;
+                self.message = format!("{} mode", if on { "Simple" } else { "Full" });
+                self.save_global();
+            }
+            Cmd::Notes { on } => self.set_notes(on),
             Cmd::Sequencer { on } => self.set_sequencer(on, o),
             Cmd::PartMute { part } => self.toggle_part_mute(part, o),
             Cmd::PartTarget { part, delta } => self.cycle_part_target(part, delta, o),
@@ -306,6 +331,10 @@ impl Brain {
                 if !self.start_parts(count_in, o) {
                     self.say("This song has no parts");
                 }
+            }
+            Cmd::PartsVariation { v, store } => {
+                self.variation(v, store, o);
+                self.pad_lights(o);
             }
             Cmd::PartsStop => {
                 if self.seq.playing {
@@ -340,6 +369,11 @@ impl Brain {
                     self.message = e;
                 }
             }
+            Cmd::TryPresets { kind, from, letter } => self.try_presets(&kind, from, letter, h, o),
+            Cmd::TryMove { delta } => self.try_move(delta, h, o),
+            Cmd::TryLetter { delta } => self.try_letter(delta, h, o),
+            Cmd::TryKeep => self.try_keep(),
+            Cmd::TryEnd => self.try_end(h, o),
             Cmd::SavePreset { .. } | Cmd::UpdatePreset { .. } | Cmd::DeletePreset { .. } if self.save_mode == SaveMode::Locked => {
                 self.message = LOCKED.into();
             }
@@ -449,6 +483,12 @@ impl Brain {
             }
             Cmd::Insert => {
                 let Some(s) = self.layer_slot() else { return };
+                // A MIDI out layer makes no sound: a chain on it would be saved with the step
+                // and never run (the control socket refuses it too).
+                if self.sel_layer_mut().is_some_and(|l| l.is_midi_out()) {
+                    self.message = "A MIDI out layer makes no sound here, so it has no FX of its own".into();
+                    return;
+                }
                 if self.sel_layer_mut().is_some_and(|l| l.insert.is_none()) {
                     if let Some(l) = self.sel_layer_mut() {
                         l.insert = Some(PluginState::default());
@@ -504,17 +544,28 @@ impl Brain {
             Cmd::Wheel { run: cmd, step } => {
                 self.wheel = (!cmd.is_empty()).then_some((cmd, step));
             }
+            Cmd::Help { on } => {
+                self.help_until = on.then(|| Instant::now() + HELP_IDLE);
+            }
             Cmd::Screen { name } => {
                 if name != self.screen {
                     self.wheel = None;
                 }
                 let was = self.screen != "sound";
                 let was_editing = pads::editing_screen(&self.screen);
+                let to_play = name == "play" && self.screen != "play";
+                if self.screen == "play" && name != "play" {
+                    self.play_left();
+                }
                 self.screen = name;
+                self.browse = None;
+                if to_play {
+                    self.play_shown(h, o);
+                }
                 if was_editing && !pads::editing_screen(&self.screen) {
                     o.render(ToRender::PadHit { pad: engine::sampler::PREVIEW as u8, velocity: 0 });
                 }
-                if was != (self.screen != "sound") {
+                if was != (self.screen != "sound") || self.screen == "play" {
                     self.pad_lights(o);
                 }
                 self.refresh_pads(false, o);

@@ -39,6 +39,9 @@ jobs:
       - name: Package
         env:
           LIVEOS_SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}/tree/${{ github.ref_name }}
+          # Where crash reports and feedback go (docs/reporting.md): a repository secret, never in
+          # the source. Without it the package sends nothing and says so.
+          LIVEOS_REPORT_DSN: ${{ secrets.LIVEOS_REPORT_DSN }}
         run: tools/release/package.sh "${GITHUB_REF_NAME#v}"
       - name: Draft release
         env:

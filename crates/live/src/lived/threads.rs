@@ -258,8 +258,9 @@ pub(super) struct PortThreads {
 /// Looks for USB MIDI devices every two seconds and opens the new ones. One that fails to open
 /// is tried again on the next look.
 pub(super) fn ports_thread(skip: Vec<u32>, t: PortThreads) {
+    let mut found = Vec::new();
     loop {
-        let found = live::ports::scan(Path::new("/proc/asound"), &skip);
+        found = live::ports::scan(Path::new("/proc/asound"), &skip, &found);
         let open = t.table.lock().unwrap_or_else(|e| e.into_inner()).update(&found);
         for (id, f) in open {
             let i = id as usize;

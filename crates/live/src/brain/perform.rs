@@ -123,15 +123,53 @@ impl Brain {
             self.touched = knob;
             return;
         }
+        let step = self.tick_step(KNOB_STEP);
+        self.perform_nudge(knob, ticks as f32 * step, Some(ticks), h);
+    }
+
+    /// A Perform Q-Link set to `x` (0..=1) by a learned controller (`rig::midi::ControlMap`):
+    /// its morphs go there, or what is pinned on it moves by the difference from where the
+    /// first parameter is, so parameters pinned together keep their distance.
+    pub(super) fn perform_set(&mut self, knob: u8, x: f32, h: &mut dyn Hosts) {
+        if !(1..=PERFORM_KNOBS as u8).contains(&knob) {
+            return;
+        }
+        let k = knob as usize - 1;
+        let src = sounds::MorphSource::Knob(knob);
+        if self.cur_step().is_some_and(|(st, _)| st.perform_knob(k).is_none() && st.has_morphs(src)) {
+            self.morph_moved(src, x.clamp(0.0, 1.0));
+            self.apply_morphs(h);
+            self.touched = knob;
+            self.changed = true;
+            return;
+        }
+        let delta = x.clamp(0.0, 1.0) - self.perform[k].value;
+        if delta != 0.0 {
+            self.perform_nudge(knob, delta, None, h);
+        }
+    }
+
+    /// What is pinned on Perform Q-Link `knob` moved by `delta` (0..=1 scale); `ticks` when the
+    /// Q-Link itself turned.
+    fn perform_nudge(&mut self, knob: u8, delta: f32, ticks: Option<i32>, h: &mut dyn Hosts) {
+        let k = knob as usize - 1;
         let targets: Vec<(usize, i32)> = self
             .cur_step()
             .and_then(|(st, slots)| st.perform_knob(k).map(|p| p.targets().into_iter().filter_map(|t| slots.get(t.layer).map(|&s| (s, t.param))).collect()))
             .unwrap_or_default();
-        let step = self.tick_step(KNOB_STEP);
         let mut moved = false;
         for (i, &(s, param)) in targets.iter().enumerate() {
             self.shapes.remove(&s); // a shared slot stays shared: on stage the Q-Link moves both
-            if let Some(Resp::Param { param }) = h.call(s, Req::Nudge { index: param, delta: ticks as f32 * step }) {
+            // A Q-Link's first target carries what a stepped parameter has not taken yet
+            // (`nudge`); a learned controller's set and the other targets nudge as they are.
+            let r = match ticks {
+                Some(t) if i == 0 => self.nudge(knob, s, param, t, KNOB_STEP, h),
+                _ => match h.call(s, Req::Nudge { index: param, delta }) {
+                    Some(Resp::Param { param }) => Some(param),
+                    _ => None,
+                },
+            };
+            if let Some(param) = r {
                 if i == 0 {
                     self.perform[k].display = show(&param.display, &param.label);
                     self.perform[k].value = param.value;
