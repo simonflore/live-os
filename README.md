@@ -9,7 +9,13 @@ Status: early test release, open to anyone who wants to try it. Tested on the MP
 
 ## Install
 
-Download a release package (`live-os-<version>-aarch64.tar.gz`) and follow `docs/INSTALL.md`.
+The easiest way is **Live OS Installer**, an app for Mac and Windows: download it from the
+[latest release](../../releases/latest) (`Live-OS-Installer-<version>-mac.zip`
+or `-windows.exe`), turn on Developer mode on the MPC, then Connect and Install. It downloads the latest
+release, checks its signature and installs it. From 0.2.0 on, Live OS updates itself (Settings > UPDATES).
+
+To install by hand, download the release package (`live-os-<version>-aarch64.tar.gz`) and follow
+`docs/INSTALL.md`. The installer is built from `installer/` (`cargo build --release` there).
 
 ## Build from source
 
