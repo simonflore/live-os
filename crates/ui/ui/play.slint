@@ -10,7 +10,7 @@
 
 import { Pointer, Palette, Label, Mono, Pressable, Key, Lamp, QBadge, Type, Shape } from "theme.slint";
 import { Icon } from "icons.slint";
-import { Button, KeyCap } from "widgets.slint";
+import { Button, KeyCap, Keys, KeyGeo } from "widgets.slint";
 import { LayerItem, KnobItem, StepCell, ChordItem } from "types.slint";
 
 // A Q-Link of the open sound: its badge, a ring of lamps, the value and the name. The left half
@@ -81,40 +81,35 @@ component PlayKnob inherits Rectangle {
     }
 }
 
-// The keybed with each playing sound's zone as a bar in its colour over it.
+// The keybed with each playing sound's zone as a bar in its colour over it, lined up with the
+// keys; keys held now light amber.
 component ZoneKeys inherits Rectangle {
     in property <[LayerItem]> layers;
     in property <int> keys: 37;
-    property <int> whites: round(root.keys * 7 / 12);
-    property <length> ww: root.width / max(1, root.whites);
-    property <int> lit: 0;
+    in property <int> lo-note: 48;
+    in property <[bool]> down;
+    property <length> ww: root.width / max(1, KeyGeo.whites(root.lo-note, root.keys));
     // A bar per sound over the keys; with many sounds they pack closer so the keys keep 24 px.
     property <length> stride: min(7px, max(3px, (root.height - 28px) / max(1, root.layers.length)));
     for l[i] in root.layers: Rectangle {
-        x: l.zone-from * root.width;
+        property <int> lo: Math.round(l.zone-from * (root.keys - 1));
+        property <int> hi: Math.round(l.zone-to * (root.keys - 1));
+        x: KeyGeo.left(root.lo-note, self.lo) * root.ww;
         y: i * root.stride;
-        width: max(4px, (l.zone-to - l.zone-from) * root.width - 2px);
+        width: max(4px, (KeyGeo.right(root.lo-note, self.hi) - KeyGeo.left(root.lo-note, self.lo)) * root.ww - 2px);
         height: max(2px, root.stride - 2px);
         border-radius: 2px;
         visible: !l.mute;
         background: l.color;
     }
     property <length> top: root.layers.length * root.stride + 4px;
-    for k in root.whites: Rectangle {
-        x: k * root.ww;
+    Keys {
         y: root.top;
-        width: root.ww - 2px;
         height: root.height - root.top;
-        background: Palette.white-key;
-    }
-    for k in root.whites - 1: Rectangle {
-        property <int> n: mod(k, 7);
-        visible: self.n != 2 && self.n != 6;
-        x: (k + 1) * root.ww - root.ww * 0.3;
-        y: root.top;
-        width: root.ww * 0.6 - 1px;
-        height: (root.height - root.top) * 0.6;
-        background: Palette.black-key;
+        count: root.keys;
+        lo-note: root.lo-note;
+        down: root.down;
+        plain: true;
     }
 }
 
@@ -133,6 +128,8 @@ export component PlayPage inherits Rectangle {
     in property <string> browse;
     in property <[string]> extras;
     in property <int> key-count: 37;
+    in property <int> key-lo: 48;
+    in property <[bool]> keys-down;
     // The FX row: open (Q1-Q4 on reverb and delay for the lit sounds), and its line at rest.
     in property <bool> fx-open;
     in property <string> fx-line;
@@ -351,19 +348,17 @@ export component PlayPage inherits Rectangle {
             clicked => { root.more(); }
         }
         // At rest and folded: the zone over the keys and the level.
-        if !row.is-open: Rectangle {
+        if !row.is-open: Keys {
             x: parent.width - 350px;
-            y: (parent.height - 8px) / 2;
+            y: (parent.height - 24px) / 2;
             width: 150px;
-            height: 8px;
-            border-radius: 2px;
-            background: Palette.well;
-            Rectangle {
-                x: row.l.zone-from * parent.width;
-                width: max(4px, (row.l.zone-to - row.l.zone-from) * parent.width);
-                border-radius: 2px;
-                background: row.l.mute ? Palette.lamp-off : row.l.color;
-            }
+            height: 24px;
+            from: row.l.zone-from;
+            to: row.l.zone-to;
+            count: root.key-count;
+            lo-note: root.key-lo;
+            down: root.keys-down;
+            tint: row.l.mute ? Palette.lamp-off : row.l.color;
         }
         if !row.is-open: Mono {
             x: parent.width - 186px;
@@ -624,5 +619,7 @@ export component PlayPage inherits Rectangle {
         height: 58px;
         layers: root.layers;
         keys: root.key-count;
+        lo-note: root.key-lo;
+        down: root.keys-down;
     }
 }

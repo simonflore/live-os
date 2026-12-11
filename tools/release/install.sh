@@ -3,7 +3,7 @@
 # Copyright (C) 2026 Gigmeister
 # Runs on the MPC, as root, from the unpacked package: copies Live OS into /storage/mpc-live-os.
 # It writes nothing outside /storage, stops nothing and starts nothing: start it afterwards with
-#   sh /storage/mpc-live-os/live/live-start.sh --net 15
+#   sh /storage/mpc-live-os/live/live-start.sh
 # usage: sh install.sh [--no-plugin]   (--no-plugin: leave /storage/VST2 Plugins alone)
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -25,11 +25,20 @@ echo "unit: $model"
 echo "Live OS is tested on the MPC Key 37 G2 only."
 
 mkdir -p "$LIVE/bin" "$LIVE/plugins"
+# Every binary is copied first, then all are renamed into place: a copy that fails (a full
+# /storage) stops the install before any binary is replaced. One command per line: in a list
+# `cp && chmod && mv`, `set -e` passes over a cp that fails, and the install went on to say
+# "installed" with some binaries new and some old.
 for b in "$HERE"/bin/*; do
     n="$(basename "$b")"
-    cp "$b" "$LIVE/bin/.$n.new" && chmod 0755 "$LIVE/bin/.$n.new" && mv "$LIVE/bin/.$n.new" "$LIVE/bin/$n"
+    cp "$b" "$LIVE/bin/.$n.new"
+    chmod 0755 "$LIVE/bin/.$n.new"
 done
-cp "$HERE"/live/live-start.sh "$HERE"/live/live-stop.sh "$HERE"/live/live.conf.example "$LIVE/"
+for b in "$HERE"/bin/*; do
+    n="$(basename "$b")"
+    mv "$LIVE/bin/.$n.new" "$LIVE/bin/$n"
+done
+cp "$HERE"/live/live-start.sh "$HERE"/live/live-stop.sh "$HERE"/live/live-update.sh "$HERE"/live/live.conf.example "$LIVE/"
 # Where crash reports and feedback go, if the package has it (docs/reporting.md).
 [ ! -f "$HERE/live/report.dsn" ] || cp "$HERE/live/report.dsn" "$LIVE/"
 cp "$HERE/uninstall.sh" "$HERE/VERSION" "$LIVE/"
@@ -45,4 +54,4 @@ if [ "$add_plugin" = 1 ]; then
 fi
 "$LIVE/bin/superd" "$LIVE/live.conf" --check
 echo "installed Live OS $(cat "$HERE/VERSION") in $ROOT"
-echo "start: sh $LIVE/live-start.sh --net 15   (the stock app comes back by itself after 15 minutes)"
+echo "start: sh $LIVE/live-start.sh   (SHIFT + MENU for 2 s, or a restart, brings the stock app back)"

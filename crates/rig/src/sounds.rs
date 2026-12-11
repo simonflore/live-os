@@ -132,6 +132,9 @@ pub struct Layer {
     /// Its arpeggiator (`crate::arp`); None plays straight. Ours (2026-12-10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arp: Option<crate::arp::Arp>,
+    /// Its scale lock (`crate::harmony`); None plays every key as it is. Ours (2026-12-11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<crate::harmony::ScaleLock>,
 }
 
 /// Which library preset a sound or a step started from, and whether it was changed since it
@@ -251,6 +254,7 @@ impl Layer {
             morphs: Vec::new(),
             preset: None,
             arp: None,
+            scale: None,
         }
     }
 
@@ -757,6 +761,89 @@ pub struct SongSounds {
     /// The song's sequencer parts (`crate::parts`, docs/sequencer.md).
     #[serde(default, skip_serializing_if = "crate::parts::Parts::is_empty")]
     pub parts: crate::parts::Parts,
+    /// How each step keeps its tempo, by setlist step id (`StepTempo`). A step not in it keeps
+    /// the one of the step before it in the sequence; the first, the song's. Ours (2026-12-11).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tempo: BTreeMap<String, StepTempo>,
+}
+
+/// Where a step's tempo comes from (`SongSounds::tempo`). Ours (2026-12-11, design "tempo
+/// volgen"): per step, since an intro can be free and the chorus followed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepTempo {
+    /// The song's tempo (or the one tapped).
+    #[default]
+    Song,
+    /// Follows the drummer (`Global::tempo_source`), all the step long.
+    Follow,
+    /// Listens until it locks, then keeps that tempo for the rest of the step.
+    Catch,
+}
+
+impl StepTempo {
+    pub const ALL: [StepTempo; 3] = [StepTempo::Song, StepTempo::Follow, StepTempo::Catch];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StepTempo::Song => "song",
+            StepTempo::Follow => "follow",
+            StepTempo::Catch => "catch",
+        }
+    }
+
+    /// As the screen says it.
+    pub fn label(self) -> &'static str {
+        match self {
+            StepTempo::Song => "Song",
+            StepTempo::Follow => "Follow",
+            StepTempo::Catch => "Catch & hold",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<StepTempo> {
+        StepTempo::ALL.into_iter().find(|t| t.as_str() == s)
+    }
+}
+
+/// Where a followed tempo is heard (`Global::tempo_source`). Ours (2026-12-11): the drummer on
+/// the line in (the owner), or a MIDI clock when the drummer plays to a click that sends one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TempoSource {
+    /// Both channels of the line in.
+    #[default]
+    Line,
+    LineLeft,
+    LineRight,
+    /// MIDI clock coming in on any input.
+    MidiClock,
+}
+
+impl TempoSource {
+    pub const ALL: [TempoSource; 4] = [TempoSource::Line, TempoSource::LineLeft, TempoSource::LineRight, TempoSource::MidiClock];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TempoSource::Line => "line",
+            TempoSource::LineLeft => "line_left",
+            TempoSource::LineRight => "line_right",
+            TempoSource::MidiClock => "midi_clock",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TempoSource::Line => "Line in L+R",
+            TempoSource::LineLeft => "Line in L",
+            TempoSource::LineRight => "Line in R",
+            TempoSource::MidiClock => "MIDI clock",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<TempoSource> {
+        TempoSource::ALL.into_iter().find(|t| t.as_str() == s)
+    }
 }
 
 /// How a song keeps time (`SongSounds::timing`).
@@ -788,12 +875,17 @@ fn is_zero_i8(v: &i8) -> bool {
 
 impl SongSounds {
     pub fn new(song_id: &str, title: &str) -> SongSounds {
-        SongSounds { format: FORMAT, song_id: song_id.into(), title: title.into(), steps: BTreeMap::new(), transpose: 0, same: BTreeMap::new(), pads: Vec::new(), timing: Timing::Free, swing: 50.0, parts: Default::default() }
+        SongSounds { format: FORMAT, song_id: song_id.into(), title: title.into(), steps: BTreeMap::new(), transpose: 0, same: BTreeMap::new(), pads: Vec::new(), timing: Timing::Free, swing: 50.0, parts: Default::default(), tempo: BTreeMap::new() }
     }
 
     /// The step id whose sounds play at position `index` of `sequence` (step ids in order):
     /// the step itself if it has sounds, else the nearest earlier one that has, else the first
     /// later one that has. None when no step of the song has sounds.
+    /// How step `index` of `sequence` keeps its tempo: its own setting, else the step before's.
+    pub fn tempo_at(&self, sequence: &[String], index: usize) -> StepTempo {
+        (0..=index.min(sequence.len().saturating_sub(1))).rev().find_map(|i| sequence.get(i).and_then(|id| self.tempo.get(id)).copied()).unwrap_or_default()
+    }
+
     pub fn source_step<'a>(&self, sequence: &'a [String], index: usize) -> Option<&'a str> {
         // A step's own sounds, or those of the step it is set to play the same as (`same`).
         let has = |i: usize| {
@@ -893,7 +985,7 @@ pub struct Global {
     #[serde(default = "yes")]
     pub limiter: bool,
     /// Pedals and foot controllers learned from DIN, Bluetooth or USB.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::midi::known")]
     pub pedals: Vec<crate::pedals::Binding>,
     /// Master EQ: low shelf, mid bell, high shelf, dB.
     #[serde(default)]
@@ -975,6 +1067,22 @@ pub struct Global {
     /// Ours (2026-12-10).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keybed_aux: bool,
+    /// The footswitch on the MPC's jack reads the wrong way round (a normally-closed switch):
+    /// up is down. MIDI gives no state at start, so lived can't tell by itself. Ours (2026-12-11,
+    /// a setting; it was the launch flag `--footswitch-reversed`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub footswitch_reversed: bool,
+    /// Chord and key detection from the notes played (the Perform page shows them; a scale lock
+    /// can follow the key heard or the chord held). Off by default. Ours (2026-12-11).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chord_detect: bool,
+    /// Where a step that follows the tempo hears it (`TempoSource`). Ours (2026-12-11).
+    #[serde(default, skip_serializing_if = "is_line")]
+    pub tempo_source: TempoSource,
+}
+
+fn is_line(t: &TempoSource) -> bool {
+    *t == TempoSource::Line
 }
 
 fn aux_device() -> String {
@@ -1175,7 +1283,7 @@ fn yes() -> bool {
 
 impl Default for Global {
     fn default() -> Global {
-        Global { line_db: 0.0, limiter: true, pedals: Vec::new(), eq: [0.0; 3], devices: None, fx: Fx::default(), racks: default_racks(), rack_kept: Vec::new(), expression_cc: 11, light: false, scenes: false, clock_out: true, autosave: true, save_mode: None, aux_device: aux_device(), aux_channel: aux_channel(), voice_in: VoiceIn::Auto, midi_roles: Vec::new(), follow_pc: false, patches: Vec::new(), simple: false, notes_songs: Vec::new(), sequencer: false, hide_help: false, keybed_aux: false }
+        Global { line_db: 0.0, limiter: true, pedals: Vec::new(), eq: [0.0; 3], devices: None, fx: Fx::default(), racks: default_racks(), rack_kept: Vec::new(), expression_cc: 11, light: false, scenes: false, clock_out: true, autosave: true, save_mode: None, aux_device: aux_device(), aux_channel: aux_channel(), voice_in: VoiceIn::Auto, midi_roles: Vec::new(), follow_pc: false, patches: Vec::new(), simple: false, notes_songs: Vec::new(), sequencer: false, hide_help: false, keybed_aux: false, footswitch_reversed: false, chord_detect: false, tempo_source: TempoSource::Line }
     }
 }
 
@@ -1223,6 +1331,34 @@ impl Global {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A global.json from a later version, with a touch, a control target and a pedal action this
+    /// version does not know: those are left out (the touch falls back to Normal), and the rest of
+    /// the file loads instead of the defaults.
+    #[test]
+    fn a_global_file_with_values_from_a_later_version_still_loads() {
+        let d = dir("global-later");
+        let sounds = d.join("sounds");
+        std::fs::write(
+            Global::path(&sounds),
+            r#"{"line_db": -4.0,
+                "pedals": [{"msg": [176, 64], "tap": "looper"}, {"msg": [176, 67], "tap": "next_step"}],
+                "midi_roles": [{"name": "Keystation", "roles": ["keys"],
+                                "shape": {"touch": "feather", "transpose": 12},
+                                "maps": [{"channel": 1, "num": 20, "target": "looper"},
+                                         {"channel": 1, "num": 21, "target": "panic"}]}]}"#,
+        )
+        .unwrap();
+        let g = Global::load_checked(&sounds).expect("the file loads");
+        assert_eq!(g.line_db, -4.0);
+        assert_eq!(g.pedals.len(), 1);
+        assert_eq!(g.pedals[0].tap, crate::pedals::Action::NextStep);
+        let k = &g.midi_roles[0];
+        assert_eq!(k.shape.touch, crate::midi::Touch::Normal);
+        assert_eq!(k.shape.transpose, 12);
+        assert_eq!(k.maps.len(), 1);
+        assert_eq!(k.maps[0].target, crate::midi::Target::Panic);
+    }
 
     fn dir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("rig-sounds-{name}-{}", std::process::id()));
@@ -1533,5 +1669,24 @@ mod tests {
         assert!(back.contains(r#""song_id":"g""#), "{back}");
         let g: Global = serde_json::from_str("{}").unwrap();
         assert!(g.clock_out, "on by default");
+    }
+}
+
+#[cfg(test)]
+mod tempo_tests {
+    use super::*;
+
+    #[test]
+    fn a_step_keeps_the_tempo_setting_of_the_step_before() {
+        let mut s = SongSounds::new("s", "S");
+        let seq: Vec<String> = ["intro", "verse", "chorus", "verse", "outro"].iter().map(|x| x.to_string()).collect();
+        assert_eq!(s.tempo_at(&seq, 2), StepTempo::Song);
+        s.tempo.insert("verse".into(), StepTempo::Follow);
+        s.tempo.insert("outro".into(), StepTempo::Song);
+        assert_eq!(s.tempo_at(&seq, 0), StepTempo::Song);
+        assert_eq!(s.tempo_at(&seq, 1), StepTempo::Follow);
+        assert_eq!(s.tempo_at(&seq, 2), StepTempo::Follow, "the chorus follows on");
+        assert_eq!(s.tempo_at(&seq, 4), StepTempo::Song);
+        assert_eq!(s.tempo_at(&seq, 9), StepTempo::Song, "past the end: the last step's");
     }
 }

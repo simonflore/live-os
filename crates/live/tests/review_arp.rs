@@ -80,3 +80,26 @@ fn a_pedal_let_go_after_arp_was_switched_goes_where_its_press_went() {
     a.set(on, &mut quiet);
     assert!(!a.pedal(false), "so its release reaches the sound too");
 }
+
+/// Ours (2026-12-10): a held note that the octave range pushes over 127 is left out (a rest),
+/// as the lane's own octave shift does; it never plays as note 127.
+#[test]
+fn a_note_the_octave_range_pushes_over_127_is_left_out() {
+    let mut s = ArpSet::default().settings();
+    s.on = true;
+    s.octaves = 4;
+    let mut a = Arp::new(s);
+    let mut quiet = |_: usize, _: [u8; 3]| {};
+    a.note_on(0, 100, 100, &mut quiet);
+    a.note_on(0, 110, 100, &mut quiet);
+    let mut out: Vec<[u8; 3]> = Vec::new();
+    for _ in 0..3000 {
+        a.render(256, &free(120.0), &mut |_, m| out.push(m));
+    }
+    let played: Vec<u8> = out.iter().filter(|m| m[0] & 0xF0 == 0x90).map(|m| m[1]).collect();
+    // 100 and 110, an octave up 112 and 122, two up 124 (134 is out), three up nothing.
+    for n in [100u8, 110, 112, 122, 124] {
+        assert!(played.contains(&n), "{n} plays: {played:?}");
+    }
+    assert!(played.iter().all(|n| [100, 110, 112, 122, 124].contains(n)), "nothing else, and never 127: {played:?}");
+}

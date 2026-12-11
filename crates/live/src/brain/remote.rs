@@ -120,6 +120,7 @@ fn describe(a: &Ask) -> String {
         Ask::LoadPreset { kind, name } => format!("{kind} preset '{name}' loaded"),
         Ask::RemoveSound { layer } => format!("sound {layer} removed"),
         Ask::SetArp { layer, .. } => format!("arp of sound {layer}"),
+        Ask::SetScaleLock { layer, .. } => format!("scale lock of sound {layer}"),
         Ask::SetMorph { target, source, .. } => format!("{source} morph on {}", t(target)),
         Ask::RemoveMorph { target, source, .. } => format!("{source} morph removed from {}", t(target)),
         Ask::SetSong(_) => "the song's settings".into(),
@@ -354,6 +355,7 @@ impl Brain {
             }
             a @ (Ask::ArpPatterns
             | Ask::SetArp { .. }
+            | Ask::SetScaleLock { .. }
             | Ask::SetMorph { .. }
             | Ask::RemoveMorph { .. }
             | Ask::RestoreMorphs { .. }
@@ -593,6 +595,7 @@ impl Brain {
                             "aux_keys": l.aux_keys,
                             "audio_in": l.audio_in.map(|v| v.as_str()),
                             "arp": l.arp,
+                            "scale_lock": l.scale, "lock_plays": self.lock_label(l),
                             "morphs": if current { Value::from(self.morphs_json(Target::Sound { layer: i }, &l.morphs, h)) } else { serde_json::to_value(&l.morphs).unwrap_or_default() },
                         })
                     })
@@ -602,7 +605,7 @@ impl Brain {
         let name = |id: &str| song.step(id).and_then(|s| s.name.clone()).unwrap_or_else(|| id.to_string());
         Ok(json!({
             "song": { "index": song_i, "title": song.title, "key": song.key, "tempo": song.tempo, "transpose": ss.transpose, "timing": if ss.timing == sounds::Timing::Grid { "grid" } else { "free" }, "swing": ss.swing },
-            "step": { "index": step_i, "name": name(id), "current": current },
+            "step": { "index": step_i, "name": name(id), "current": current, "tempo": ss.tempo_at(&seq, step_i).as_str() },
             "plays_sounds_of": src.as_ref().filter(|s| *s != id).map(|s| name(s)),
             "scene_ii": step.is_some_and(|s| s.scene_ii),
             "fx": step.map(|s| json!({ "reverb_on": s.fx.reverb, "reverb_db": r2(s.fx.units.reverb_db), "reverb_decay": r2(s.fx.units.reverb_decay), "delay_on": s.fx.delay, "delay_db": r2(s.fx.units.delay_db), "delay_note": s.fx.units.delay_note.label(), "delay_feedback": r2(s.fx.units.delay_feedback), "racks_in_use": s.fx.racks.iter().filter(|r| !r.params.is_empty() || r.chunk.is_some()).count() })),

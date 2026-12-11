@@ -28,7 +28,7 @@
 //! ```
 //!
 //! Song attributes: `key`, `bpm`, `meter`, `count-in`, `end` (stop, continue_click, advance), `medley`
-//! (on, off) and the program ones. Unknown attributes are errors, so a typo is caught before the gig.
+//! (on, off), `id` (the key its sounds are saved under, when not the title's) and the program ones. Unknown attributes are errors, so a typo is caught before the gig.
 //!
 //! Ids come from the titles and step names, not from line numbers, so sounds saved for a song keep
 //! following it when the order changes. Renaming a song or a step is a new song or step.
@@ -103,7 +103,7 @@ impl fmt::Display for FileError {
 impl std::error::Error for FileError {}
 
 /// Lower case letters and digits joined by '-': the base of an id.
-fn slug(s: &str) -> String {
+pub(crate) fn slug(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars().flat_map(char::to_lowercase) {
         if c.is_alphanumeric() {
@@ -396,6 +396,12 @@ pub fn parse_text(text: &str) -> Result<Set, FileError> {
                     }
                 }
                 "medley" => song.medley_override = Some(on_off(&v).ok_or_else(|| err(format!("medley must be on or off, not '{v}'")))?),
+                // The key the song's sounds are saved under, when it is not the title's: a song made
+                // on the MPC (a Jam) keeps its sounds through an export and an import.
+                "id" if !v.is_empty() => {
+                    song.entry_id = format!("{v}#{c}");
+                    song.song_id = v;
+                }
                 _ => return Err(err(format!("unknown song attribute '{k}'"))),
             }
         }
@@ -411,6 +417,105 @@ pub fn parse_text(text: &str) -> Result<Set, FileError> {
         set.name = "Setlist".into();
     }
     Ok(set)
+}
+
+/// The set in the text form, for a person to read and edit (an export to a USB stick or card).
+/// `parse_text` reads it back to the same songs, steps and ids; what the text form has no words
+/// for (chord charts, step programs' bank bytes beyond `pc`) stays out. Ours (2026-12-11).
+pub fn write_text(set: &Set) -> String {
+    let mut out = String::new();
+    // One line, no attribute bar, and no " #" (a comment); "C#m" stays.
+    let one = |s: &str| s.replace(['\n', '\r', '|'], " ").replace(" #", " ").trim().to_string();
+    out.push_str(&format!("title: {}\n", one(&set.name)));
+    if let Some(d) = &set.date {
+        out.push_str(&format!("date: {d}\n"));
+    }
+    if set.medley_mode {
+        out.push_str("medley: on\n");
+    }
+    if !set.setlist_id.is_empty() {
+        out.push_str(&format!("id: {}\n", one(&set.setlist_id)));
+    }
+    let mut section: Option<String> = None;
+    let mut group: Option<String> = None;
+    for e in &set.entries {
+        let (marker, gid) = match e {
+            Entry::Song(s) => (s.section_marker.clone(), s.group.as_ref().and_then(|g| g.instance_id.clone().or(Some(g.id.clone())))),
+            Entry::Note(_) => (section.clone(), None),
+        };
+        if group.is_some() && group != gid {
+            out.push_str(">>\n");
+            group = None;
+        }
+        if marker != section {
+            out.push_str(&match &marker {
+                Some(m) => format!("\n== {}\n", one(m)),
+                None => "\n==\n".into(),
+            });
+            section = marker;
+        }
+        match e {
+            Entry::Note(n) => {
+                let t = one(&n.text);
+                out.push_str(&match n.kind {
+                    NoteKind::Break => match n.break_seconds.filter(|s| *s > 0) {
+                        Some(sec) => format!("! {t} | {}\n", sec.div_ceil(60)),
+                        None => format!("! {t}\n"),
+                    },
+                    NoteKind::Cue => format!("> {t}\n"),
+                    NoteKind::Line => format!("- {t}\n"),
+                });
+            }
+            Entry::Song(s) => {
+                if group.is_none() {
+                    if let (Some(g), Some(id)) = (&s.group, &gid) {
+                        let name = one(g.name.as_deref().unwrap_or("Group"));
+                        let bundle = if g.kind == Some(GroupKind::Bundle) { " | bundle" } else { "" };
+                        out.push_str(&format!("<< {name}{bundle}\n"));
+                        group = Some(id.clone());
+                    }
+                }
+                let mut line = one(&s.title);
+                let mut attr = |k: &str, v: String| line.push_str(&format!(" | {k}={v}"));
+                if let Some(k) = &s.key {
+                    attr("key", one(k));
+                }
+                if let Some(t) = s.tempo {
+                    attr("bpm", format!("{t}"));
+                }
+                if let Some(m) = s.meter {
+                    attr("meter", format!("{}/{}", m.beats, m.unit));
+                }
+                if let Some(c) = s.count_in_bars {
+                    attr("count-in", c.to_string());
+                }
+                match s.end_rule {
+                    EndRule::Stop => {}
+                    EndRule::ContinueClick => attr("end", "continue_click".into()),
+                    EndRule::Advance => attr("end", "advance".into()),
+                }
+                if let Some(m) = s.medley_override {
+                    attr("medley", if m { "on" } else { "off" }.into());
+                }
+                if let Some(pc) = s.program.as_ref().and_then(|p| p.wire) {
+                    attr("pc", pc.pc.to_string());
+                }
+                if s.song_id != format!("file:{}", slug(&s.title)) {
+                    attr("id", one(&s.song_id));
+                }
+                out.push_str(&line);
+                out.push('\n');
+                for id in &s.step_sequence {
+                    let name = s.step(id).and_then(|st| st.name.clone()).unwrap_or_else(|| "Step".into());
+                    out.push_str(&format!("    {}\n", one(&name)));
+                }
+            }
+        }
+    }
+    if group.is_some() {
+        out.push_str(">>\n");
+    }
+    out
 }
 
 #[cfg(test)]

@@ -44,6 +44,7 @@ The Sound page: the sounds of this step, to pick and shape.
 ## NextSeq
 label: NEXT SEQ
 The Setlist page: the whole running order. Tap a song to go there.
+shift: a Jam. A blank song goes in right after this one, with the sounds you are playing, and the set goes there. NEXT then goes on to the planned song.
 when perform-parts: Held while the parts play: vamp. The bar just played repeats until you let go, then the parts go on. A tap still opens the Setlist.
 
 ## Browser

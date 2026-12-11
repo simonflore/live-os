@@ -63,6 +63,36 @@ fn pin(_cpu: usize) -> bool {
     false
 }
 
+/// Moves the threads of process `pid` that are pinned to `from` alone (its audio thread) to
+/// `to`. True when at least one moved. Needs the right to change the process's affinity (root
+/// on the unit).
+#[cfg(target_os = "linux")]
+pub fn repin(pid: u32, from: usize, to: usize) -> bool {
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return false };
+    let mut moved = false;
+    for t in tasks.flatten() {
+        let Some(tid) = t.file_name().to_str().and_then(|s| s.parse::<libc::pid_t>().ok()) else { continue };
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            if libc::sched_getaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+                continue;
+            }
+            if libc::CPU_COUNT(&set) != 1 || !libc::CPU_ISSET(from, &set) {
+                continue;
+            }
+            let mut to_set: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_SET(to, &mut to_set);
+            moved |= libc::sched_setaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &to_set) == 0;
+        }
+    }
+    moved
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn repin(_pid: u32, _from: usize, _to: usize) -> bool {
+    false
+}
+
 #[cfg(target_os = "linux")]
 fn lock_memory() -> bool {
     unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) == 0 }

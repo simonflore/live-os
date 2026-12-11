@@ -27,3 +27,4 @@ pub mod control;
 pub mod library;
 pub mod samples;
 pub mod midi;
+pub mod harmony;

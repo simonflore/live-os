@@ -72,6 +72,9 @@ impl Reverb {
     /// Decay, 0..=1: from a small room to a long hall. Ours: Freeverb's room size and damping
     /// moved together (a longer tail is also a darker one).
     pub fn set(&mut self, decay: f32) {
+        if decay.is_nan() {
+            return; // a NaN would go into the feedback and stay in the combs for good
+        }
         let d = decay.clamp(0.0, 1.0);
         self.feedback = 0.7 + 0.28 * d;
         self.damp = 0.5 - 0.3 * d;
@@ -81,7 +84,9 @@ impl Reverb {
     pub fn process(&mut self, in_l: &[f32], in_r: &[f32], level: f32, out_l: &mut [f32], out_r: &mut [f32]) {
         let (fb, damp) = (self.feedback, self.damp);
         for i in 0..in_l.len() {
-            let x = (in_l[i] + in_r[i]) * INPUT_GAIN;
+            // `sane`: a NaN or an infinity on the sends would ring in the combs for good, and
+            // reach the output even at level 0.
+            let x = crate::mix::sane(in_l[i] + in_r[i]) * INPUT_GAIN;
             for (ch, out) in [(0usize, &mut out_l[i]), (1, &mut out_r[i])] {
                 let mut acc = 0.0;
                 for c in &mut self.combs[ch] {
@@ -133,5 +138,22 @@ mod tests {
         x[0] = 1.0;
         r.process(&x, &x, 0.0, &mut l, &mut rr);
         assert!(l.iter().chain(&rr).all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn garbage_in_leaves_no_nan_and_the_tail_dies_away() {
+        let mut r = Reverb::new(44_100.0);
+        let bad = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e30, f32::MAX, -f32::MAX];
+        let (mut l, mut rr) = (vec![0.0; bad.len()], vec![0.0; bad.len()]);
+        // Level 0 too: a NaN times 0 is still a NaN.
+        r.process(&bad, &bad, 0.0, &mut l, &mut rr);
+        r.process(&bad, &bad, 1.0, &mut l, &mut rr);
+        r.set(f32::NAN); // a setting that is no number leaves the decay as it was
+        let n = 44_100 * 8;
+        let z = vec![0.0; n];
+        let (mut tl, mut tr) = (vec![0.0; n], vec![0.0; n]);
+        r.process(&z, &z, 1.0, &mut tl, &mut tr);
+        assert!(l.iter().chain(&rr).chain(&tl).chain(&tr).all(|v| v.is_finite()), "no NaN or infinity leaves the reverb");
+        assert!(tl[n - 4410..].iter().chain(&tr[n - 4410..]).all(|v| v.abs() < 1e-4), "silent again after 8 s");
     }
 }

@@ -147,6 +147,10 @@ pub struct StepEdit {
     /// The step plays the sounds of this step of the song (index in its steps), its own removed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub same_as: Option<usize>,
+    /// The step's tempo: "song", "follow" (the drummer, all the step long) or "catch" (until it
+    /// locks, then held), saved with the song (`sounds::StepTempo`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tempo: Option<String>,
 }
 
 /// The current song's settings (`sounds::SongSounds`); the ones left out stay as they are.
@@ -186,6 +190,12 @@ pub struct SettingsEdit {
     /// Scenes (I and II per step) in use.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scenes: Option<bool>,
+    /// Chord and key detection from the notes played.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chord_detect: Option<bool>,
+    /// Where a followed tempo is heard: "line", "line_left", "line_right", "midi_clock".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tempo_source: Option<String>,
 }
 
 /// MIDI settings (`Ask::SetMidi`); the ones left out stay as they are.
@@ -279,6 +289,17 @@ pub enum Ask {
         remove: bool,
         #[serde(default)]
         pattern: Option<String>,
+        #[serde(default)]
+        settings: Option<Value>,
+        #[serde(default)]
+        replace: bool,
+    },
+    /// Sound `layer`'s scale lock (`harmony::ScaleLock`): removed (`remove`), or the fields in
+    /// `settings` changed (a sound without one gets one first; with `replace`, the whole lock).
+    SetScaleLock {
+        layer: usize,
+        #[serde(default)]
+        remove: bool,
         #[serde(default)]
         settings: Option<Value>,
         #[serde(default)]

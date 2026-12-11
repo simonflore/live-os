@@ -23,8 +23,10 @@ pub fn on_keybed(n: u8) -> f32 {
 }
 
 /// The keys the keyboards on screen show (2026-12-08: sounds reach past the 37 keys): the
-/// keybed where the octave buttons put it, and every sound's zone, from a C to a C. A sound over
-/// the whole range does not widen it.
+/// keybed where the octave buttons put it, every sound's zone, and the keyboards that play them
+/// (`LayerView::keyboard`, 2026-12-11). A zone widens it to the Cs around it; a keyboard
+/// widens it to its own end keys (E to E for a 73), moved to a white key if transposed onto a
+/// black one. A sound over the whole range widens nothing by its zone.
 pub fn key_view(layers: &[LayerView], octave: i8) -> (u8, u8) {
     let k = octave as i32 * 12;
     let (mut lo, mut hi) = (KEYBED_LO as i32 + k, KEYBED_HI as i32 + k);
@@ -32,9 +34,29 @@ pub fn key_view(layers: &[LayerView], octave: i8) -> (u8, u8) {
         lo = lo.min(l.lo as i32);
         hi = hi.max(l.hi as i32);
     }
-    let lo = (lo.clamp(0, 127) / 12) * 12;
-    let hi = ((hi.clamp(0, 127) + 11) / 12 * 12).min(127);
+    let (mut lo, mut hi) = ((lo.clamp(0, 127) / 12) * 12, ((hi.clamp(0, 127) + 11) / 12 * 12).min(127));
+    for (a, b) in layers.iter().filter_map(|l| l.keyboard) {
+        let a = if is_black(a) { a - 1 } else { a } as i32;
+        let b = if is_black(b) { b.saturating_add(1).min(127) } else { b } as i32;
+        lo = lo.min(a);
+        hi = hi.max(b);
+    }
     (lo as u8, hi as u8)
+}
+
+fn is_black(n: u8) -> bool {
+    matches!(n % 12, 1 | 3 | 6 | 8 | 10)
+}
+
+/// Per note 0..127: held down now (`View::keys_down`), for the keyboards to light.
+pub fn keys_held(notes: &[u8]) -> Vec<bool> {
+    let mut v = vec![false; 128];
+    for &n in notes {
+        if let Some(k) = v.get_mut(n as usize) {
+            *k = true;
+        }
+    }
+    v
 }
 
 /// A key's place on keys `view` shows, 0..1 (outside it, clamped).
@@ -133,6 +155,15 @@ mod tests {
         assert_eq!(key_view(&[z(85, 96), z(30, 47)], 0), (24, 96), "zones past it widen it, C to C");
         assert_eq!(key_view(&[], 1), (60, 96), "the keybed an octave up");
         assert_eq!(key_view(&[], 3), (84, 120));
+        let kb = |lo, hi, k| LayerView { lo, hi, keyboard: Some(k), ..Default::default() };
+        assert_eq!(key_view(&[kb(0, 127, (28, 100))], 0), (28, 100), "a whole-range sound on a 73: E1 to E7");
+        assert_eq!(key_view(&[kb(0, 127, (28, 100)), z(12, 20)], 0), (12, 100), "a zone past it still widens to a C");
+        assert_eq!(key_view(&[kb(0, 127, (30, 102))], 0), (29, 103), "transposed onto black keys: the white ones beside");
+        assert_eq!(key_view(&[kb(60, 72, (48, 72))], 0), (48, 84), "a small keyboard inside the keybed changes nothing");
+        let held = keys_held(&[0, 60, 127]);
+        assert_eq!(held.len(), 128);
+        assert_eq!(held.iter().filter(|&&h| h).count(), 3);
+        assert!(held[60] && !held[61]);
         assert_eq!(on_keys(72, (48, 96)), 0.5);
         assert_eq!(on_keybed(48), 0.0);
         assert_eq!(on_keybed(127), 1.0);
@@ -223,6 +254,7 @@ pub fn demo_view() -> View {
         sustain: true,
         fade: 3,
         played_by: "MPC keys".into(),
+        keyboard: None,
         input: String::new(),
         aux: false,
         aux_keys: false,
@@ -230,6 +262,10 @@ pub fn demo_view() -> View {
         audio_in: String::new(),
         midi_out: None,
         arp: None,
+        lock: String::new(),
+        lock_key: String::new(),
+        lock_notes: 0,
+        scale: None,
         panel: true,
         morphs: String::new(),
     };

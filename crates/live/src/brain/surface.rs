@@ -59,6 +59,7 @@ impl Brain {
                 self.command(Cmd::Prev, h, o)
             }
             FromRender::Key(n) => {
+                self.harmony_note(n);
                 if let Some(first) = self.learning {
                     self.changed = true;
                     match first {
@@ -240,6 +241,9 @@ impl Brain {
                     Button::Main if self.screen == "play" => self.set_notes(!self.notes_on()),
                     Button::Main => self.ask_screen("perform", o),
                     Button::Browser => self.ask_screen("browser", o),
+                    // SHIFT + NEXT SEQ: a Jam, a blank song right after this one with the sounds
+                    // playing; the screen adds it to the set (ours, 2026-12-11).
+                    Button::NextSeq if self.shift => self.ask_screen("jam", o),
                     Button::NextSeq => self.ask_screen("setlist", o),
                     // Ours, by their printed labels (2026-12-08).
                     Button::Plus => self.pedal_action(if self.shift { Action::NextSong } else { Action::NextStep }, h, o),
@@ -357,7 +361,7 @@ impl Brain {
     pub(super) fn ask_screen(&mut self, name: &str, o: &mut dyn Out) {
         self.screen_ask = name.into();
         self.screen_seq = self.screen_seq.wrapping_add(1);
-        if name == "global" {
+        if name == "global" || name == "jam" {
             // A sheet over whatever page is up.
         } else if name != "setlist" && name != "perform" && name != "mixer" {
             self.screen = "sound".into();

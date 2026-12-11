@@ -133,8 +133,12 @@ export global Palette {
     out property <color> part8: root.light ? #62656e : #b9bcc6;
     out property <color> thumb: #05080b;
     // The keybed's keys.
-    out property <color> white-key: root.light ? #fbfaf6 : #3a3a3e;
-    out property <color> black-key: root.light ? #a9a59b : #252527;
+    // Drawn as a keyboard (widgets.slint Keys): the black keys dark on both looks, so it reads
+    // as keys at arm's length; the white keys a warm grey on the dark look, not a glare.
+    out property <color> white-key: root.light ? #fbfaf6 : #a9a7a0;
+    out property <color> black-key: root.light ? #2b2a27 : #101011;
+    // The C labels printed on the white keys.
+    out property <color> key-ink: root.light ? #6b6a64 : #3a3936;
     pure public function kind(k: int) -> color {
         k == 1 ? verse : (k == 2 ? chorus : (k == 3 ? bridge : (k == 4 ? intro : (k == 5 ? solo : other))))
     }

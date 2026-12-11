@@ -56,7 +56,10 @@ mod play;
 mod trying;
 mod parts;
 mod stats;
+mod harmony;
+mod follow;
 pub use stats::{RawSlot, RawStats};
+pub use follow::FollowInput;
 pub use remote::Remote;
 
 /// The quick page's section name.
@@ -157,6 +160,8 @@ pub enum ToRender {
     Transport { bpm: f64, beats: u8, unit: u8, swing: f32, grid: bool, start: bool },
     /// The song transport stopped (no song).
     TransportStop,
+    /// Moves the song transport this many beats (tempo following keeps it on the drummer's beat).
+    TransportNudge { beats: f64 },
     /// The keybed moved this many octaves (before any zone, MIDI OUT too).
     KeybedOctave(i8),
     /// The keybed stands in for the aux keyboard: its messages come from this input on this
@@ -304,6 +309,8 @@ pub trait Out {
     fn render(&mut self, c: ToRender);
     fn din(&mut self, bytes: &[u8]);
     fn led(&mut self, l: Led);
+    /// The footswitch reads the wrong way round (a setting): lived reads the footswitch.
+    fn footswitch_reversed(&mut self, _on: bool) {}
     /// A message to MIDI device `port` (`crate::ports`), outside the keys: a program change, a
     /// volume. DIN's go the way of `din`.
     fn midi(&mut self, port: u8, bytes: &[u8]) {
@@ -399,6 +406,8 @@ pub struct Brain {
     /// The keybed's octave move, -4..+3 (`Cmd::KeybedOctave`).
     keybed_oct: i8,
     learning: Option<Option<u8>>,
+    /// The keys held now (`crate::zone::KeysDown::bits`), as the render thread last told.
+    keys_down: [u64; 2],
     dirty_since: Option<Instant>,
     /// How much longer than `AUTOSAVE_AFTER` the next autosave waits: zero, or growing while
     /// writes keep failing (a full card), so they are tried again without a new edit.
@@ -550,6 +559,16 @@ pub struct Brain {
     fx_due: bool,
     /// MIDI clock out on (`sounds::Global::clock_out`).
     clock_out: bool,
+    /// The footswitch reads the wrong way round (`sounds::Global::footswitch_reversed`).
+    footswitch_reversed: bool,
+    /// Chord and key detection from the notes played (`sounds::Global::chord_detect`).
+    chord_detect: bool,
+    /// The key heard, the chord held, the locks sent (`harmony`).
+    harmony: harmony::Harmony,
+    /// Where tempo following listens (`sounds::Global::tempo_source`).
+    tempo_source: sounds::TempoSource,
+    /// The drummer's tempo, per step (`follow`).
+    following: follow::Following,
     /// How song edits are kept (`sounds::SaveMode`).
     save_mode: SaveMode,
     /// A panic was caught since the last save by hand (`fault`): autosave holds off, since what
@@ -655,6 +674,7 @@ impl Brain {
             shift: false,
             keybed_oct: 0,
             learning: None,
+            keys_down: [0; 2],
             dirty_since: None,
             save_wait: Duration::ZERO,
             unreadable: HashSet::new(),
@@ -740,6 +760,11 @@ impl Brain {
             tapped: None,
             fx_due: false,
             clock_out: global.clock_out,
+            footswitch_reversed: global.footswitch_reversed,
+            chord_detect: global.chord_detect,
+            harmony: harmony::Harmony::default(),
+            tempo_source: global.tempo_source,
+            following: follow::Following::default(),
             save_mode: global.save_mode(),
             faulted: false,
             voice_in: global.voice_in,
@@ -1073,6 +1098,8 @@ impl Brain {
             }
         };
         let mut sounds = sounds;
+        let seeded = self.seed_extra(song, &mut sounds);
+        let edited = edited || seeded;
         let mut slots = HashMap::new();
         for (step, st) in sounds.steps.iter_mut() {
             // Each device layer gets a device of its kind the step does not use yet.
@@ -1098,6 +1125,23 @@ impl Brain {
             slots.insert(step.clone(), v);
         }
         self.loaded.insert(song.song_id.clone(), Loaded { sounds, slots, edited });
+    }
+
+    /// A song added during the gig (a Jam, a song from the library played next) that has no
+    /// sounds of its own yet starts with the sounds of the step playing, so the player plays on
+    /// without a gap to fill. Its other steps follow its first, as in any song. True when it did.
+    /// Ours (2026-12-11).
+    fn seed_extra(&self, song: &Song, sounds: &mut SongSounds) -> bool {
+        if !song.is_extra() || !sounds.steps.is_empty() || sounds::path(&self.paths.sounds, &song.song_id).exists() {
+            return false;
+        }
+        if self.song().is_none_or(|s| s.song_id == song.song_id) {
+            return false;
+        }
+        let Some((st, _)) = self.cur_step() else { return false };
+        let Some(first) = Self::sequence(song).into_iter().next() else { return false };
+        sounds.steps.insert(first, st.clone());
+        true
     }
 
     /// Gives the layer a free slot and starts its plugin there.
@@ -1217,6 +1261,7 @@ impl Brain {
         self.render_fx(o);
         self.tell_tempo(h);
         self.tell_clock(o);
+        o.footswitch_reversed(self.footswitch_reversed);
         self.tell_parts(o);
         let now = Instant::now();
         for s in 0..SLOTS {

@@ -8,7 +8,7 @@ impl Brain {
     /// Tells every running plugin the song's tempo (120 when it has none), once per change:
     /// their delays, LFOs and arpeggiators sync to it.
     pub(super) fn tell_tempo(&mut self, h: &mut dyn Hosts) {
-        let bpm = self.tapped_bpm().or(self.song().and_then(|s| s.tempo)).filter(|t| (20.0..=300.0).contains(t)).unwrap_or(120.0);
+        let bpm = self.song_bpm();
         for s in 0..self.used.len() {
             if self.used[s] && self.tempo_told.get(&s) != Some(&bpm) && h.call(s, Req::Tempo { bpm }).is_some() {
                 self.tempo_told.insert(s, bpm);
@@ -20,7 +20,7 @@ impl Brain {
     /// inside a song (no restart), Stop when it is turned off or no song plays. Ours.
     pub(super) fn tell_clock(&mut self, o: &mut dyn Out) {
         let song = self.song().filter(|_| self.clock_out).map(|s| s.song_id.clone());
-        let bpm = self.tapped_bpm().or(self.song().and_then(|s| s.tempo)).filter(|t| (20.0..=300.0).contains(t)).unwrap_or(120.0);
+        let bpm = self.song_bpm();
         match (song, &self.clock_told) {
             (None, None) => {}
             (None, Some(_)) => {
@@ -42,6 +42,14 @@ impl Brain {
     }
 
     /// MIDI clock out on or off (the Global setting), saved; the Settings page's toggle.
+    /// The footswitch reads the wrong way round, or not: saved, and told to lived.
+    pub fn set_footswitch_reversed(&mut self, on: bool, o: &mut dyn Out) {
+        self.footswitch_reversed = on;
+        self.save_global();
+        o.footswitch_reversed(on);
+        self.changed = true;
+    }
+
     pub fn set_clock_out(&mut self, on: bool, o: &mut dyn Out) {
         self.clock_out = on;
         self.save_global();
@@ -73,6 +81,7 @@ impl Brain {
         if let Some(g) = self.song().map(|s| s.song_id.clone()) {
             self.tapped = Some((g, bpm));
         }
+        self.follow_tapped(bpm);
         self.message = format!("Tempo {bpm:.0} (tapped)");
         self.changed = true;
         self.fx_due = true; // the delay follows at the next surface event

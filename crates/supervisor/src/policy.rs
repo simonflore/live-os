@@ -25,6 +25,26 @@ pub const TERM_GRACE: Duration = Duration::from_secs(30);
 /// Pause before restarting after a crash, so a child that dies at once doesn't spin.
 pub const RESTART_DELAY: Duration = Duration::from_millis(500);
 
+/// How long the normal-mode engine must run without exiting, and the screen beside it, before
+/// superd calls the start healthy (`HEALTHY_FILE`). An update waits for it and puts the previous
+/// version back without it (tools/boot/live-update.sh, docs/updates.md). Every version must keep
+/// writing it, or each update to it would be rolled back.
+pub const HEALTHY_AFTER: Duration = Duration::from_secs(20);
+pub const UI_HEALTHY_AFTER: Duration = Duration::from_secs(10);
+/// In the run folder (/run/mpc-live).
+pub const HEALTHY_FILE: &str = "healthy";
+
+/// The start is healthy: normal mode, the engine up `HEALTHY_AFTER`, and the screen (when the
+/// config has one) up `UI_HEALTHY_AFTER`. `ui_up` is `None` when the screen isn't running now.
+pub fn healthy(mode: Mode, engine_up: Duration, has_ui: bool, ui_up: Option<Duration>) -> bool {
+    healthy_after(mode, engine_up, has_ui, ui_up, HEALTHY_AFTER, UI_HEALTHY_AFTER)
+}
+
+/// `healthy` with other times (superd's tests shorten them).
+pub fn healthy_after(mode: Mode, engine_up: Duration, has_ui: bool, ui_up: Option<Duration>, engine: Duration, ui: Duration) -> bool {
+    mode == Mode::Normal && engine_up >= engine && (!has_ui || ui_up.is_some_and(|u| u >= ui))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Normal,
@@ -111,6 +131,17 @@ mod tests {
 
     fn at(t0: Instant, s: f64) -> Instant {
         t0 + Duration::from_secs_f64(s)
+    }
+
+    #[test]
+    fn healthy_needs_normal_mode_the_engine_up_20_s_and_the_screen_up_10_s() {
+        let s = Duration::from_secs;
+        assert!(healthy(Mode::Normal, s(20), true, Some(s(10))));
+        assert!(healthy(Mode::Normal, s(25), false, None), "no screen in the config");
+        assert!(!healthy(Mode::Normal, s(19), true, Some(s(30))));
+        assert!(!healthy(Mode::Normal, s(60), true, Some(s(9))), "the screen restarted lately");
+        assert!(!healthy(Mode::Normal, s(60), true, None), "the screen is down");
+        assert!(!healthy(Mode::Safe, s(600), true, Some(s(600))), "safe mode is never a healthy update");
     }
 
     #[test]

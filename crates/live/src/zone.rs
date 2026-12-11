@@ -3,6 +3,7 @@
 //! What one sound takes from the keybed: its keys, its velocities, transposed and curved.
 //! Runs on the render thread: no allocation.
 
+use rig::harmony::Snap;
 use rig::sounds::{Curve, Layer};
 
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -22,6 +23,9 @@ pub struct Zone {
     /// The input it takes (`PORT_KEYS` the MPC's own keys and pads' port, `PORT_DIN` MIDI IN,
     /// more for USB devices, `PORT_NONE` none); None: any input.
     pub port: Option<u8>,
+    /// Its scale lock as it stands now (`rig::harmony::Snap`; off when `allowed` is 0): a key
+    /// it takes plays the note the lock picks, before the transpose. Ours (2026-12-11).
+    pub snap: Snap,
 }
 
 /// The MPC's own keys (the surface ports).
@@ -47,7 +51,7 @@ pub fn keybed_from(m: [u8; 3], as_aux: Option<(u8, u8)>) -> (u8, [u8; 3]) {
 
 impl Default for Zone {
     fn default() -> Zone {
-        Zone { lo: 0, hi: 127, transpose: 0, vel_lo: 1, vel_hi: 127, curve: Curve::Normal, sustain: true, fade: 0, channel: 0, port: Some(PORT_KEYS) }
+        Zone { lo: 0, hi: 127, transpose: 0, vel_lo: 1, vel_hi: 127, curve: Curve::Normal, sustain: true, fade: 0, channel: 0, port: Some(PORT_KEYS), snap: Snap::default() }
     }
 }
 
@@ -66,7 +70,7 @@ impl Zone {
         // order) plays as the range it names, not as nothing.
         let (lo, hi) = (l.lo.min(l.hi), l.lo.max(l.hi));
         let (vel_lo, vel_hi) = (l.vel_lo.min(l.vel_hi), l.vel_lo.max(l.vel_hi));
-        Zone { lo, hi, transpose, vel_lo, vel_hi, curve: l.curve, sustain: l.sustain, fade: l.fade, channel: l.channel, port }
+        Zone { lo, hi, transpose, vel_lo, vel_hi, curve: l.curve, sustain: l.sustain, fade: l.fade, channel: l.channel, port, snap: Snap::default() }
     }
 
     /// Whether it takes a message on channel `ch` (0-15) from input `port`.
@@ -88,7 +92,12 @@ impl Zone {
 
     /// The message as this sound gets it, or None when it is not for it. A note-off is never
     /// held back for its velocity: it always matches its note-on's key.
-    pub fn apply(&self, mut d: [u8; 3]) -> Option<[u8; 3]> {
+    pub fn apply(&self, d: [u8; 3]) -> Option<[u8; 3]> {
+        self.apply_after(d, None)
+    }
+
+    /// `apply`, with `last` the note this sound played before (a scale lock's tie goes its way).
+    pub fn apply_after(&self, mut d: [u8; 3], last: Option<u8>) -> Option<[u8; 3]> {
         let kind = d[0] & 0xF0;
         if kind == 0xB0 && d[1] == 64 && !self.sustain {
             return None;
@@ -100,7 +109,8 @@ impl Zone {
         if out > self.fade {
             return None;
         }
-        let n = d[1] as i16 + self.transpose as i16;
+        let played = if kind == 0x90 && d[2] > 0 { self.snap.note(d[1], last)? } else { d[1] };
+        let n = played as i16 + self.transpose as i16;
         if !(0..=127).contains(&n) {
             return None;
         }
@@ -175,11 +185,13 @@ pub struct Zones {
     zones: Vec<Zone>,
     /// Per slot, channel and key: the note sent plus one, 0 when not held.
     sent: Vec<[[u8; 128]; 16]>,
+    /// Per slot: the last note it played plus one (0 none), for a scale lock's ties.
+    last: Vec<u8>,
 }
 
 impl Zones {
     pub fn new(slots: usize) -> Zones {
-        Zones { zones: vec![Zone::default(); slots], sent: vec![[[0; 128]; 16]; slots] }
+        Zones { zones: vec![Zone::default(); slots], sent: vec![[[0; 128]; 16]; slots], last: vec![0; slots] }
     }
 
     pub fn set(&mut self, slot: usize, zone: Zone) {
@@ -189,6 +201,7 @@ impl Zones {
     /// Forgets what `slot` holds (it was silenced or given another plugin).
     pub fn forget(&mut self, slot: usize) {
         self.sent[slot] = [[0; 128]; 16];
+        self.last[slot] = 0;
     }
 
     /// Silences `slot` whatever channel its notes came in on: forgets what it holds and calls
@@ -228,15 +241,22 @@ impl Zones {
             if *held == 0 {
                 return None;
             }
-            let note = *held - 1;
+            let sent = *held;
             if off {
                 *held = 0;
+                // Two keys a scale lock sent to one note: the note ends with the last of them.
+                if self.sent[slot][ch].contains(&sent) {
+                    return None;
+                }
             }
-            return Some([d[0], note, d[2]]);
+            return Some([d[0], sent - 1, d[2]]);
         }
-        let out = self.zones[slot].apply(d)?;
+        let last = self.last[slot].checked_sub(1);
+        let out = self.zones[slot].apply_after(d, last)?;
         if kind == 0x90 {
             self.sent[slot][ch][key] = out[1] + 1;
+            // The note as the lock picked it, before the transpose: what a tie compares with.
+            self.last[slot] = (out[1] as i16 - self.zones[slot].transpose as i16).clamp(0, 127) as u8 + 1;
         }
         Some(out)
     }
@@ -322,6 +342,41 @@ mod tests {
         assert_eq!(z.apply_from(0, [0x80, 60, 0], 3), Some([0x80, 60, 0]));
         z.set(1, Zone { port: Some(PORT_NONE), ..Zone::default() });
         assert_eq!(z.apply_from(1, [0x90, 60, 100], PORT_KEYS), None, "a sound nothing plays");
+    }
+
+    fn locked_to(key: &str) -> Snap {
+        let k = rig::harmony::Key::parse(key).unwrap();
+        let (tonic, scale) = rig::harmony::ScaleLock::default().scale_of(k);
+        Snap { allowed: scale, scale, tonic, ..Snap::default() }
+    }
+
+    #[test]
+    fn a_locked_sound_plays_the_scale_note_before_its_transpose() {
+        let mut z = Zones::new(1);
+        z.set(0, Zone { transpose: 12, snap: locked_to("C"), ..Zone::default() });
+        assert_eq!(z.apply(0, [0x90, 60, 100]), Some([0x90, 72, 100]), "C as it is, an octave up");
+        assert_eq!(z.apply(0, [0x90, 61, 100]), Some([0x90, 74, 100]), "C# after C goes on up to D");
+        assert_eq!(z.apply(0, [0x80, 61, 0]), Some([0x80, 74, 0]));
+        assert_eq!(z.apply(0, [0x90, 64, 100]), Some([0x90, 76, 100]));
+        assert_eq!(z.apply(0, [0x90, 61, 100]), Some([0x90, 72, 100]), "C# coming down from E goes to C");
+        // Two keys on one note: it ends with the last of them.
+        assert_eq!(z.apply(0, [0x80, 60, 0]), None, "C# still holds the C");
+        assert_eq!(z.apply(0, [0x80, 61, 0]), Some([0x80, 72, 0]));
+        assert_eq!(z.apply(0, [0x80, 64, 0]), Some([0x80, 76, 0]));
+        // The key changes under a held note: it is released as it was sent.
+        assert_eq!(z.apply(0, [0x90, 66, 100]), Some([0x90, 79, 100]), "F# after C (lower) goes up to G");
+        z.set(0, Zone { transpose: 12, snap: locked_to("E"), ..Zone::default() });
+        assert_eq!(z.apply(0, [0x80, 66, 0]), Some([0x80, 79, 0]));
+        assert_eq!(z.apply(0, [0x90, 66, 100]), Some([0x90, 78, 100]), "F# is in E major");
+    }
+
+    #[test]
+    fn a_locked_sound_takes_its_keys_by_the_key_played() {
+        // The split is on the keys pressed: a lock never moves a note into or out of a zone.
+        let z = Zone { lo: 60, hi: 72, snap: locked_to("C"), ..Zone::default() };
+        assert_eq!(z.apply([0x90, 59, 100]), None);
+        assert_eq!(z.apply([0x90, 73, 100]), None);
+        assert_eq!(z.apply([0x90, 61, 100]), Some([0x90, 62, 100]));
     }
 
     #[test]
@@ -418,5 +473,90 @@ mod keybed_tests {
         let any = Zone { channel: 3, port: None, ..Zone::default() };
         let (p, m) = keybed_from(on, Some((PORT_KEYBED_AUX, 3)));
         assert!(any.takes(p, m[0] & 0x0F) && !main.takes(p, m[0] & 0x0F));
+    }
+}
+
+/// The keys held down now, by the note they play (after the keybed's octave move), for the
+/// keyboards on screen to light (`rig::proto::View::keys_down`). Counted per note, so the same
+/// note held on two keyboards stays lit until both let go. Ours (2026-12-11).
+pub struct KeysDown {
+    count: [u8; 128],
+    bits: [u64; 2],
+}
+
+impl Default for KeysDown {
+    fn default() -> Self {
+        KeysDown { count: [0; 128], bits: [0; 2] }
+    }
+}
+
+impl KeysDown {
+    /// A message a keyboard played; true when the lit keys changed.
+    pub fn note(&mut self, m: [u8; 3]) -> bool {
+        let n = (m[1] & 0x7F) as usize;
+        match m[0] & 0xF0 {
+            0x90 if m[2] > 0 => self.count[n] = self.count[n].saturating_add(1),
+            0x80 | 0x90 => self.count[n] = self.count[n].saturating_sub(1),
+            // All notes off / all sound off: nothing is held any more.
+            0xB0 if m[1] == 123 || m[1] == 120 => self.count = [0; 128],
+            _ => return false,
+        }
+        let before = self.bits;
+        self.bits = [0; 2];
+        for (i, &c) in self.count.iter().enumerate() {
+            if c > 0 {
+                self.bits[i / 64] |= 1 << (i % 64);
+            }
+        }
+        self.bits != before
+    }
+
+    /// The held notes as two 64-bit words (notes 0-63, 64-127).
+    pub fn bits(&self) -> [u64; 2] {
+        self.bits
+    }
+}
+
+/// The notes set in `bits` (`KeysDown::bits`), lowest first.
+pub fn notes_of(bits: [u64; 2]) -> Vec<u8> {
+    (0..128u8).filter(|&n| bits[n as usize / 64] >> (n % 64) & 1 == 1).collect()
+}
+
+#[cfg(test)]
+mod keys_down_tests {
+    use super::{notes_of, KeysDown};
+
+    #[test]
+    fn a_key_lights_while_held_and_goes_out_on_note_off_or_zero_velocity() {
+        let mut k = KeysDown::default();
+        assert!(k.note([0x90, 60, 100]));
+        assert!(k.note([0x91, 64, 90]));
+        assert_eq!(notes_of(k.bits()), vec![60, 64]);
+        assert!(k.note([0x80, 60, 0]));
+        assert!(k.note([0x91, 64, 0]));
+        assert!(notes_of(k.bits()).is_empty());
+    }
+
+    #[test]
+    fn the_same_note_on_two_keyboards_stays_lit_until_both_let_go() {
+        let mut k = KeysDown::default();
+        k.note([0x90, 72, 100]);
+        assert!(!k.note([0x92, 72, 100]));
+        assert!(!k.note([0x80, 72, 0]));
+        assert_eq!(notes_of(k.bits()), vec![72]);
+        assert!(k.note([0x82, 72, 0]));
+        assert_eq!(k.bits(), [0, 0]);
+    }
+
+    #[test]
+    fn controllers_change_nothing_and_all_notes_off_clears() {
+        let mut k = KeysDown::default();
+        assert!(!k.note([0xB0, 1, 64]));
+        assert!(!k.note([0x80, 50, 0])); // a stray note-off
+        k.note([0x90, 0, 1]);
+        k.note([0x90, 127, 1]);
+        assert_eq!(notes_of(k.bits()), vec![0, 127]);
+        assert!(k.note([0xB0, 123, 0]));
+        assert!(notes_of(k.bits()).is_empty());
     }
 }

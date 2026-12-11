@@ -23,6 +23,6 @@ if [ "$all" = 1 ]; then
     rm -rf "$ROOT"
     echo "removed $ROOT"
 else
-    rm -rf "$ROOT/live"
+    rm -rf "$ROOT/live" "$ROOT/update"
     echo "removed $ROOT/live; your sounds, presets and samples stay in $ROOT (--all removes them too)"
 fi

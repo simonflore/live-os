@@ -42,8 +42,11 @@ could in principle quote a value; it is cut at 1000 characters.
 - Limits: the same fault waits only once; at most 10 crash reports a day (sent or not, kept in
   `outbox/sent.log`); at most 50 files waiting (100 with feedback).
 - Who sends: one thread in `mpc-ui` (`ui::reporting`), at nice 19, every 5 minutes or at once
-  after Send. Offline or rate-limited, it waits longer each time, up to 30 minutes. A 4xx other
-  than 401, 403 and 429 drops the report.
+  after Send. Offline or rate-limited, it stops the round and waits longer each time, up to 30
+  minutes. A 4xx other than 401, 403 and 429 drops the report. A report the server answers with
+  5xx, 401 or 403 is kept and the next one is tried, so one report the server keeps refusing does
+  not hold back the later ones; after three such answers in a row the round stops (the server is
+  down or the key is revoked). Such a report is tried again every round and is never dropped.
 - Nothing runs in `lived`'s audio path. The brain's caught panic writes one small file from the
   brain thread; an audio thread's panic writes it just before the process aborts.
 - The request is a Sentry envelope (an `event` item for crashes and panics, a `feedback` item for

@@ -22,6 +22,8 @@ fn config(d: &Path, normal: &str, safe: &str) -> PathBuf {
 
 fn superd(conf: &Path, stock_flag: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_superd"));
+    // The healthy mark and panic notes go beside the test's files, never to /run/mpc-live.
+    c.env("LIVEOS_RUN", stock_flag.with_file_name("run"));
     c.arg(conf).arg("--stock-cmd").arg(format!("touch '{}'", stock_flag.display()));
     // Never the real `systemctl poweroff` from a test.
     c.arg("--poweroff-cmd").arg(format!("touch '{}'", poweroff_flag(stock_flag).display()));
@@ -55,6 +57,57 @@ fn exit_12_powers_off_and_does_not_start_the_stock_app() {
     assert!(ui_mark.exists(), "the screen was not stopped first\n{err}");
     assert!(!stock.exists(), "powering off must not start the stock app");
     assert!(err.contains("powering off"), "{err}");
+}
+
+#[test]
+fn a_start_that_stays_up_is_marked_healthy_and_a_crash_loop_is_not() {
+    let d = dir("healthy");
+    let stock = d.join("stock");
+    let run = d.join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    // A mark left from an earlier start never counts.
+    std::fs::write(run.join("healthy"), "old").unwrap();
+    let conf = d.join("live.conf");
+    std::fs::write(&conf, "[ui]\n/bin/sh\n-c\nsleep 5\n[normal]\n/bin/sh\n-c\nsleep 1.2; exit 0\n[safe]\n/bin/sh\n-c\nexit 0\n").unwrap();
+    let out = superd(&conf, &stock).env("LIVEOS_HEALTHY_AFTER_MS", "400").output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("healthy"), "{err}");
+    let mark = std::fs::read_to_string(run.join("healthy")).unwrap();
+    assert_ne!(mark, "old");
+
+    let d = dir("unhealthy");
+    let run = d.join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::write(run.join("healthy"), "old").unwrap();
+    let conf = config(&d, "exit 1", "sleep 1; exit 0");
+    let out = superd(&conf, &d.join("stock")).env("LIVEOS_HEALTHY_AFTER_MS", "400").output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("safe mode"), "{err}");
+    assert!(!run.join("healthy").exists(), "a crash loop into safe mode is never healthy\n{err}");
+}
+
+/// A crash takes the healthy mark away, so an update that runs a while and then crashes (slower
+/// than the crash-loop window) is still seen as broken by live-update.sh.
+#[test]
+fn a_crash_after_the_healthy_mark_takes_it_away() {
+    let d = dir("healthy-crash");
+    let run = d.join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    let (once, stale) = (d.join("once"), d.join("stale"));
+    // First run: healthy after 300 ms, then a crash at 700 ms. Second run: notes whether the
+    // mark outlived the crash, then stops.
+    let normal = format!(
+        "if [ -f {o} ]; then [ -f {r}/healthy ] && touch {s}; exit 0; fi; touch {o}; sleep 0.7; exit 1",
+        o = once.display(),
+        r = run.display(),
+        s = stale.display()
+    );
+    let conf = config(&d, &normal, "exit 0");
+    let out = superd(&conf, &d.join("stock")).env("LIVEOS_HEALTHY_AFTER_MS", "300").output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("healthy"), "the first run was marked healthy\n{err}");
+    assert!(once.exists(), "{err}");
+    assert!(!stale.exists(), "the healthy mark outlived a crash\n{err}");
 }
 
 #[test]

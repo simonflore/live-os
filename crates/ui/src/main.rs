@@ -43,13 +43,13 @@ fn args_after(args: &[String], flag: &str) -> Vec<String> {
     args.windows(2).filter(|w| w[0] == flag).map(|w| w[1].clone()).collect()
 }
 
-/// The cached set at `path`, else the demo.
+/// The cached set at `path`, else no set yet: an empty one, as the engine plays (the demo is a tap away).
 fn load_stage(path: &str, pos: Position) -> Stage {
     match Cache::new(path).load() {
         Ok(set) => Stage::new(set, Source::Cached, pos),
         Err(e) => {
-            eprintln!("mpc-ui: no cached set at {path} ({e}); showing the demo set");
-            Stage::new(ui::demo::demo_set(), Source::Demo, pos)
+            eprintln!("mpc-ui: no cached set at {path} ({e}); no set yet");
+            Stage::new(setlist::Set::empty("No set yet"), Source::Demo, pos)
         }
     }
 }
@@ -156,32 +156,49 @@ fn setlist_file() -> Option<PathBuf> {
     })
 }
 
+/// The cached set's path, for the sources on worker threads (set once at the start).
+static CACHE_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// The sets kept on the MPC itself (`setlist::Local`), with the drives plugged in now.
+fn local() -> setlist::Local {
+    let cache = CACHE_PATH.get().cloned().unwrap_or_else(|| PathBuf::from(DEVICE_CACHE));
+    setlist::Local::new(cache, common::drives::drives().into_iter().map(|d| d.path).collect())
+}
+
+/// No setlist app: no setlist file and no setlist extension. The sets are then the MPC's own.
+fn standalone() -> bool {
+    setlist_file().is_none() && setlist::find_extension(&extensions_dir(), "setlist").is_none()
+}
+
 /// Where a sync reads the set: the setlist file when there is one, else the first extension that provides
-/// "setlist" (docs/EXTENSIONS.md). `wanted` goes to the source.
+/// "setlist" (docs/EXTENSIONS.md), else the sets on the MPC. `wanted` goes to the source.
 fn source() -> Result<Box<dyn setlist::Source>, String> {
     if let Some(p) = setlist_file() {
         return Ok(Box::new(setlist::FileSource::new(p)));
     }
     match setlist::find_extension(&extensions_dir(), "setlist") {
         Some(ext) => Ok(Box::new(setlist::CommandSource::new(ext))),
-        None => Err(format!("no setlist file ({SETLIST_FILE}) and no setlist extension")),
+        None => Ok(Box::new(local())),
     }
 }
 
-/// The library to pick a set from: the first extension that provides "library", unless a setlist file is in use.
+/// The library to pick a set from: the first extension that provides "library", else the sets on the MPC,
+/// unless a setlist file is in use.
 fn library_source() -> Result<Box<dyn setlist::Library>, String> {
     if setlist_file().is_some() {
         return Err("a setlist file is in use".into());
     }
     match setlist::find_extension(&extensions_dir(), "library") {
         Some(ext) => Ok(Box::new(setlist::CommandSource::new(ext))),
+        None if standalone() => Ok(Box::new(local())),
         None => Err("no library extension".into()),
     }
 }
 
-/// The library button shows when a library could be asked: no file in use and a library extension found.
+/// The library button shows when a library could be asked: no file in use, and a library extension or
+/// the MPC's own sets.
 fn library_available() -> bool {
-    setlist_file().is_none() && setlist::find_extension(&extensions_dir(), "library").is_some()
+    setlist_file().is_none() && (standalone() || setlist::find_extension(&extensions_dir(), "library").is_some())
 }
 
 /// Fetches the set into the cache. Returns the fresh set, or the error with the cached copy left alone.
@@ -199,6 +216,7 @@ fn fetch(cache_path: &str, wanted: Option<&str>) -> (Option<setlist::Set>, Optio
 fn sync_once(args: &[String]) -> i32 {
     let wanted = args.get(1).filter(|a| !a.starts_with("--")).cloned();
     let cache_path = arg_after(args, "--set").unwrap_or_else(|| DEVICE_CACHE.into());
+    let _ = CACHE_PATH.set(PathBuf::from(&cache_path));
     match fetch(&cache_path, wanted.as_deref()) {
         (Some(set), err) => {
             println!("synced '{}' ({} songs) into {cache_path}", set.name, set.songs().count());
@@ -261,6 +279,8 @@ thread_local! {
 
 struct Paths {
     position: PathBuf,
+    /// The cached set.
+    cache: PathBuf,
 }
 
 thread_local! {
@@ -317,6 +337,8 @@ fn engine_view(app: &ui::App, mut v: rig::proto::View) {
             "sound" => ui::set_page(app, Page::Sound),
             "perform" => ui::set_page(app, Page::Perform),
             "setlist" => ui::set_page(app, Page::Setlist),
+            // SHIFT + NEXT SEQ: a Jam right after the song playing.
+            "jam" => add_jam(app),
             // MIXER: the Mixer sheet, again to close it.
             "mixer" => {
                 let open = app.get_mixer_open();
@@ -688,6 +710,134 @@ fn start_sync_wanted(app: &ui::App, cache_path: String, wanted: Option<String>) 
     });
 }
 
+/// A stamp that makes an added song's ids its own: "20261211T194500Z".
+fn stamp() -> String {
+    setlist::now_utc().chars().filter(|c| c.is_ascii_alphanumeric()).collect()
+}
+
+/// Adds `song` to the set right after the song playing (`setlist::add_extra`: kept across syncs)
+/// and goes there. Without a real set (the demo) it starts a set of its own. Ours (2026-12-11).
+fn add_extra(app: &ui::App, song: setlist::Song) {
+    let Some(cache) = PATHS.with(|p| p.borrow().as_ref().map(|p| p.cache.clone())) else { return };
+    let mut to = None;
+    with_stage(app, |s| {
+        let real = s.source != Source::Demo;
+        let mut set = s.set.clone();
+        match setlist::add_extra(&setlist::Cache::new(&cache), &mut set, real, Some(s.pos.song), song, "On the fly") {
+            Ok(i) => {
+                s.replace_set(set, Source::Cached);
+                to = Some(i);
+            }
+            Err(e) => {
+                eprintln!("mpc-ui: cannot add the song: {e}");
+                s.sync_error = Some(format!("Song not added: {e}"));
+            }
+        }
+        false
+    });
+    let Some(i) = to else { return };
+    // The engine reads the set again first (the new song is then the next one, loaded ahead with
+    // the sounds playing), then goes there.
+    to_engine(&rig::proto::Cmd::ReloadSet);
+    if !to_engine(&rig::proto::Cmd::Goto { song: i, step: 0 }) {
+        with_stage(app, |s| s.pick(i));
+    }
+    ui::set_page(app, Page::Perform);
+}
+
+/// A new song called `name` after the song playing; a Jam when the name is empty.
+fn new_song(app: &ui::App, name: &str) {
+    if name.trim().is_empty() {
+        add_jam(app);
+    } else {
+        add_extra(app, setlist::Song::named(name, &stamp()));
+    }
+}
+
+/// Keeps the set playing on the MPC as `name` (`setlist::Local::save_set`) and makes it the pick, so SYNC
+/// reads it again; `export`: a copy as text on the first USB stick or card too.
+fn save_set(app: &ui::App, name: &str, export: bool) {
+    let Some(cache) = PATHS.with(|p| p.borrow().as_ref().map(|p| p.cache.clone())) else { return };
+    with_stage(app, |s| {
+        match local().save_set(&s.set, name) {
+            Ok(saved) => {
+                if let Err(e) = ui::library::write_choice(&ui::library::choice_path(&cache), &saved.setlist_id) {
+                    eprintln!("mpc-ui: cannot keep the pick: {e}");
+                }
+                if export {
+                    match common::drives::drives().first() {
+                        Some(d) => match setlist::Local::export(&saved, &d.path) {
+                            Ok(p) => eprintln!("mpc-ui: set copied to {}", p.display()),
+                            Err(e) => s.sync_error = Some(format!("Not copied to the stick or card: {e}")),
+                        },
+                        None => s.sync_error = Some("No USB stick or card to copy the set to".into()),
+                    }
+                }
+                s.replace_set(saved, Source::Cached);
+            }
+            Err(e) => s.sync_error = Some(format!("Set not saved: {e}")),
+        }
+        false
+    });
+    to_engine(&rig::proto::Cmd::ReloadSet);
+}
+
+/// The demo set, into the cache: something to play and shape sounds on before making a set.
+fn try_demo(app: &ui::App) {
+    let Some(cache) = PATHS.with(|p| p.borrow().as_ref().map(|p| p.cache.clone())) else { return };
+    let set = ui::demo::demo_set();
+    let _ = ui::library::clear_choice(&ui::library::choice_path(&cache));
+    with_stage(app, |s| {
+        match Cache::new(&cache).save(&set) {
+            Ok(()) => s.replace_set(set, Source::Cached),
+            Err(e) => s.sync_error = Some(format!("Demo not loaded: {e}")),
+        }
+        true
+    });
+    to_engine(&rig::proto::Cmd::ReloadSet);
+    if !to_engine(&rig::proto::Cmd::Goto { song: 0, step: 0 }) {
+        with_stage(app, |s| s.pick(0));
+    }
+}
+
+/// A Jam: a blank song after the song playing, with the sounds playing.
+fn add_jam(app: &ui::App) {
+    let title = STAGE.with(|c| c.borrow().as_ref().map(|s| if s.source == Source::Demo { "Jam".to_string() } else { s.set.next_jam_title() }));
+    add_extra(app, setlist::Song::jam(&title.unwrap_or_else(|| "Jam".into()), &stamp()));
+}
+
+/// A song from the library, played next: fetched on a worker thread (it needs the network), then
+/// put after the song playing.
+fn play_next(app: &ui::App, id: String) {
+    let already = STAGE.with(|c| c.borrow().as_ref().is_some_and(|s| s.syncing));
+    if already {
+        return;
+    }
+    with_stage(app, |s| {
+        s.syncing = true;
+        false
+    });
+    let weak = app.as_weak();
+    std::thread::spawn(move || {
+        let got = library_source().and_then(|lib| lib.fetch(Some(&id), None, &setlist::today_local()).map_err(|e| e.to_string()));
+        let song = got.and_then(|set| set.songs().next().cloned().ok_or_else(|| "the library sent no song".to_string()));
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(app) = weak.upgrade() else { return };
+            with_stage(&app, |s| {
+                s.syncing = false;
+                if let Err(e) = &song {
+                    eprintln!("mpc-ui: play next: {e}");
+                    s.sync_error = Some(format!("Song not added: {e}"));
+                }
+                false
+            });
+            if let Ok(song) = song {
+                add_extra(&app, song.into_extra(&stamp()));
+            }
+        });
+    });
+}
+
 thread_local! {
     // The library sheet's shelves. UI thread.
     static LIBRARY: RefCell<ui::library::Shelves> = RefCell::new(Default::default());
@@ -731,6 +881,7 @@ fn library_shelf(app: &ui::App, cache_path: &str, shelf: setlist::Shelf) {
 /// The library sheet (ui/library.slint): look, pick, and AUTO.
 fn library_hooks(app: &ui::App, cache_path: &str) {
     app.set_library_on(library_available());
+    app.set_standalone(standalone());
     app.set_set_source(source().map(|s| s.name().to_uppercase()).unwrap_or_else(|_| "FILE".into()).into());
     let weak = app.as_weak();
     let cp = cache_path.to_string();
@@ -761,6 +912,12 @@ fn library_hooks(app: &ui::App, cache_path: &str) {
     app.on_library_choose(move |i| {
         let Some(a) = weak.upgrade() else { return };
         let Some(id) = LIBRARY.with(|l| l.borrow().item(i.max(0) as usize).map(|it| it.id.clone())) else { return };
+        // A song is played next, inside the set; a setlist or a group becomes the set.
+        if ui::library::shelf_of(&id) == setlist::Shelf::Songs {
+            a.set_library_open(false);
+            play_next(&a, id);
+            return;
+        }
         if let Err(e) = ui::library::write_choice(&ui::library::choice_path(Path::new(&cp)), &id) {
             eprintln!("mpc-ui: library: cannot keep the pick: {e}");
         }
@@ -816,6 +973,7 @@ fn run(args: &[String]) -> i32 {
         }
     }
     let cache_path = arg_after(args, "--set").unwrap_or_else(|| DEVICE_CACHE.into());
+    let _ = CACHE_PATH.set(PathBuf::from(&cache_path));
     let sock = PathBuf::from(arg_after(args, "--sock").unwrap_or_else(|| control::CONTROL_SOCK.into()));
     let position = PathBuf::from(arg_after(args, "--position").unwrap_or_else(|| control::POSITION_FILE.into()));
     let seconds: Option<u64> = arg_after(args, "--seconds").and_then(|s| s.parse().ok());
@@ -837,7 +995,7 @@ fn run(args: &[String]) -> i32 {
     }
     ui::apply(&app, &stage);
     STAGE.with(|c| *c.borrow_mut() = Some(stage));
-    PATHS.with(|p| *p.borrow_mut() = Some(Paths { position }));
+    PATHS.with(|p| *p.borrow_mut() = Some(Paths { position, cache: PathBuf::from(&cache_path) }));
 
     let weak = app.as_weak();
     app.on_next(move || {
@@ -868,6 +1026,12 @@ fn run(args: &[String]) -> i32 {
         }
     });
     let weak = app.as_weak();
+    app.on_jam(move || {
+        if let Some(a) = weak.upgrade() {
+            add_jam(&a);
+        }
+    });
+    let weak = app.as_weak();
     app.on_pick(move |i| {
         if let Some(a) = weak.upgrade() {
             if i >= 0 {
@@ -891,6 +1055,8 @@ fn run(args: &[String]) -> i32 {
     wifi_hooks(&app);
     // Crash reports and feedback (src/reporting.rs): a low-priority thread sends what waits.
     reporting_hooks(&app);
+    // Over-the-air updates (src/updates.rs): a low-priority thread checks and downloads.
+    updates_hooks(&app);
     // Setups (src/setups.rs): the Live OS folder is the one that holds the cached set.
     setups_hooks(&app, Path::new(&cache_path).parent().unwrap_or(Path::new("/storage/mpc-live-os")).to_path_buf());
 
@@ -1199,6 +1365,75 @@ fn reporting_hooks(app: &ui::App) {
     });
 }
 
+/// Settings > UPDATES: the update thread's news, Check now, the auto switch and Update.
+fn updates_hooks(app: &ui::App) {
+    use ui::updates;
+    fn show(a: &ui::App, v: &updates::View) {
+        // Once Update was pressed the screen keeps saying so until Live OS stops.
+        if a.get_upd_state() == "installing" {
+            return;
+        }
+        a.set_upd_state(v.state.into());
+        a.set_upd_current(v.current.as_str().into());
+        a.set_upd_line(v.line.as_str().into());
+        a.set_upd_version(v.version.as_str().into());
+        a.set_upd_notes(v.notes.as_str().into());
+        a.set_upd_pct(v.pct);
+        a.set_upd_auto(v.auto);
+        a.set_upd_last(v.last.as_str().into());
+    }
+    let root = common::reports::root();
+    let weak = app.as_weak();
+    let ask = updates::start(root.clone(), move |v| {
+        let weak = weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(a) = weak.upgrade() {
+                show(&a, &v);
+            }
+        });
+    });
+    let a2 = ask.clone();
+    app.on_upd_check(move || {
+        let _ = a2.send(updates::Ask::Check);
+    });
+    let a2 = ask.clone();
+    let weak = app.as_weak();
+    app.on_upd_auto_set(move |on| {
+        if let Some(a) = weak.upgrade() {
+            a.set_upd_auto(on);
+        }
+        let _ = a2.send(updates::Ask::Auto(on));
+    });
+    let weak = app.as_weak();
+    app.on_upd_install(move || {
+        let Some(a) = weak.upgrade() else { return };
+        match updates::install(&root, &common::reports::run_dir()) {
+            Ok(version) => {
+                let v = updates::view(&updates::Phase::Installing(version), a.get_upd_current().as_str(), a.get_upd_auto(), None);
+                show(&a, &v);
+                a.set_upd_state("installing".into());
+                // Live OS normally stops within seconds. Still here after GIVE_UP: the update
+                // stopped before that, so the sheet closes and says why.
+                let (weak, root, ask) = (weak.clone(), root.clone(), ask.clone());
+                slint::Timer::single_shot(updates::GIVE_UP, move || {
+                    let Some(a) = weak.upgrade() else { return };
+                    if a.get_upd_state() != "installing" {
+                        return;
+                    }
+                    a.set_upd_state("idle".into());
+                    a.set_upd_confirm(false);
+                    a.set_upd_line(updates::stalled_line(&root).into());
+                    let _ = ask.send(updates::Ask::Check);
+                });
+            }
+            Err(e) => {
+                a.set_upd_confirm(false);
+                a.set_upd_line(format!("Could not update: {e}").into());
+            }
+        }
+    });
+}
+
 /// Wi-Fi: the list on open and on Scan (a scan takes a few seconds), joining and forgetting,
 /// the password's backspace, and the joined network's name every 30 s for Settings.
 fn wifi_hooks(app: &ui::App) {
@@ -1271,8 +1506,38 @@ fn wifi_hooks(app: &ui::App) {
             a.set_rename_name(n.into());
         }
     });
-    app.on_rename(|layer, name| {
-        to_engine(&rig::proto::Cmd::RenameLayer { layer: layer.max(0) as usize, name: name.trim().to_string() });
+    let weak = app.as_weak();
+    app.on_rename(move |layer, name| {
+        let Some(a) = weak.upgrade() else { return };
+        match layer {
+            -1 => new_song(&a, &name),
+            -2 => save_set(&a, &name, false),
+            _ => {
+                to_engine(&rig::proto::Cmd::RenameLayer { layer: layer.max(0) as usize, name: name.trim().to_string() });
+            }
+        }
+    });
+    let weak = app.as_weak();
+    app.on_save_export(move |name| {
+        if let Some(a) = weak.upgrade() {
+            save_set(&a, &name, true);
+        }
+    });
+    let weak = app.as_weak();
+    app.on_name_open(move |layer, name| {
+        if let Some(a) = weak.upgrade() {
+            a.set_drive_on(!common::drives::drives().is_empty());
+            a.set_rename_layer(layer);
+            a.set_rename_name(name.clone());
+            a.set_rename_from(name);
+            a.set_rename_open(true);
+        }
+    });
+    let weak = app.as_weak();
+    app.on_try_demo(move || {
+        if let Some(a) = weak.upgrade() {
+            try_demo(&a);
+        }
     });
     let weak = app.as_weak();
     app.on_wifi_erase(move || {

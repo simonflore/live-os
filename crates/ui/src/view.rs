@@ -119,6 +119,12 @@ fn program_text(set: &Set, song: &Song, step: usize) -> String {
 
 fn song_detail(song: &Song) -> String {
     let mut parts: Vec<String> = Vec::new();
+    // Added on the MPC during the gig: the set shows it is not the planned order.
+    if song.is_jam() {
+        parts.push("jam".into());
+    } else if song.is_extra() {
+        parts.push("added".into());
+    }
     if let Some(k) = &song.key {
         parts.push(k.clone());
     }
@@ -273,6 +279,20 @@ pub fn perform(set: &Set, pos: Position) -> PerformView {
 mod tests {
     use super::*;
     use crate::demo::demo_set;
+
+    #[test]
+    fn songs_added_during_the_gig_say_so_in_the_setlist() {
+        let mut set = demo_set();
+        set.insert_song_after(Some(0), Song::jam("Jam", "t1"));
+        let mut extra = set.song(2).unwrap().clone().into_extra("t2");
+        extra.title = "Encore".into();
+        set.insert_song_after(Some(0), extra);
+        let rows = setlist_rows(&set, Position::start());
+        let songs: Vec<&Row> = rows.iter().filter(|r| r.song.is_some()).collect();
+        assert_eq!((songs[1].title.as_str(), songs[1].detail.as_str()), ("Encore", "added · Bm · 96"));
+        assert_eq!((songs[2].title.as_str(), songs[2].detail.as_str()), ("Jam", "jam"));
+        assert_eq!(songs[3].detail, "Bm · 96", "a planned song as before");
+    }
 
     #[test]
     fn first_song_first_step() {

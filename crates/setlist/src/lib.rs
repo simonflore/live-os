@@ -10,12 +10,16 @@
 //! - `extension`: extensions on the drive and the command contract they speak.
 //! - `library`: setlists, song groups and songs to choose from, for a source that has them.
 //! - `cache`: atomic writes and offline loads.
+//! - `local`: sets kept on the MPC itself, for a player without a setlist app; export and import on a drive.
+//! - `extras`: songs added on the MPC during the gig (a Jam, a song played next), kept across syncs.
 
 mod cache;
 mod date;
 mod extension;
+mod extras;
 mod file;
 mod library;
+mod local;
 mod model;
 mod position;
 mod source;
@@ -23,7 +27,9 @@ mod source;
 pub use cache::{write_atomic, Cache, CacheError, DEVICE_CACHE};
 pub use date::{date_of, day_before, now_utc, today_local, today_utc};
 pub use extension::{discover, find_extension, CommandError, CommandSource, Extension, Manifest, API, EXTENSIONS_DIR, TIMEOUT};
-pub use file::{parse_text, FileError, FileSource};
+pub use extras::{add_extra, apply_beside, Extra, Extras, EXTRAS_FILE, EXTRA_PREFIX, JAM_PREFIX, ON_THE_FLY_ID};
+pub use file::{parse_text, write_text, FileError, FileSource};
+pub use local::{Local, ALL_SONGS, DRIVE_DIR, SETS_DIR};
 pub use library::{filing_letter, filing_name, Item, Library, Shelf, WANT_UPCOMING};
 pub use model::{
     EndRule, Entry, GroupKind, GroupRef, Meter, Note, NoteKind, Program, Set, Song, Step, Wire, FORMAT,

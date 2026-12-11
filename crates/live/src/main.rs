@@ -14,7 +14,7 @@
 //!
 //! usage: lived [--rt] [--block 64] [--periods 3] [--alsa-out hw:0,0] [--alsa-in hw:0,0]
 //!              [--midi-in DEV]... [--surface-out DEV] [--din-out DEV] [--set PATH]
-//!              [--pedal-client WORD] [--sounds DIR] [--plugins DIR] [--sock PATH] [--control PATH] [--position PATH] [--vsthost PATH] [--footswitch-cc 69] [--footswitch-reversed] [--plugin-env KEY=VALUE]...
+//!              [--pedal-client WORD] [--sounds DIR] [--plugins DIR] [--sock PATH] [--control PATH] [--position PATH] [--vsthost PATH] [--footswitch-cc 69] [--plugin-env KEY=VALUE]...
 //! Exit codes: 10 = back to the stock app (SHIFT + MENU held 2 s), 11 = safe mode (SHIFT + STOP).
 
 use std::io::{BufRead, BufReader, Write};
@@ -279,6 +279,7 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
         let block = args.block;
         std::thread::spawn(move || {
             let mut bufs = stats::StatsBufs::new(slots.len());
+            let mut balancer = stats::Balancer::new(slots.len());
             let mut stats_at = Instant::now();
             while !stop.load(Ordering::Relaxed) {
                 {
@@ -288,6 +289,8 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
                     publish(&m, &slots, sh);
                     if now >= stats_at {
                         stats::publish(&m, &slots, block, sh, &mut bufs);
+                        // Hosts without a core (no real-time) are left alone.
+                        balancer.tick(&mut m, &slots, sh, &HOST_CPUS, now);
                         stats_at = now + stats::STATS_EVERY;
                     }
                 }
@@ -326,7 +329,7 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
     let mut inputs = Inputs::new(Event::Wheel(0));
     let mut gate = NextGate::new();
     let hold = (FOOTSWITCH_HOLD_S * SAMPLE_RATE as f64) as u64;
-    let mut footswitch = live::footswitch::Footswitch::new(args.footswitch_cc, hold).reversed(args.footswitch_reversed);
+    let mut footswitch = live::footswitch::Footswitch::new(args.footswitch_cc, hold);
     let mut din_switch = args.next_din.map(|(st, d1)| live::footswitch::Footswitch::message(st, d1, hold));
     let mut router = engine::keys::Router::live();
     // MIDI IN's notes (an external keyboard) keep their own held notes and pedal: they play
@@ -339,6 +342,8 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
     // MIDI out layers: where each sends, and the devices' rings (`live::midiout`).
     let mut mo = OutPorts { outs: Outs::default(), keys: port_keys.clone(), meters, arps: live::arp::Arps::new(SLOTS + MAX_OUT) };
     let mut keybed = live::zone::KeybedShift::default();
+    // The keys held now, for the screen's keyboards (`Meters::keys`).
+    let mut keys_down = live::zone::KeysDown::default();
     // The keybed standing in for the aux keyboard (`ToRender::KeybedAs`).
     let mut keybed_as: Option<(u8, u8)> = None;
     let mut zones = live::zone::Zones::new(SLOTS + MAX_OUT);
@@ -346,6 +351,7 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
     let mut clock = live::clock::MidiClock::new(SAMPLE_RATE);
     // The song transport the arps lock to in a Grid song (`live::transport`).
     let mut transport = live::transport::Transport::new(SAMPLE_RATE);
+    let (mut dec_sum, mut dec_n, mut dec_count) = ((0.0f32, 0.0f32), 0usize, 0u64);
     let mut transport_grid = false;
     // The sequencer's parts (`live::parts`), on the transport; the MIDI clock waits for bar 1
     // after a count-in.
@@ -532,6 +538,7 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
                     }
                 }
                 ToRender::TransportStop => transport.stop(),
+                ToRender::TransportNudge { beats } => transport.nudge(beats),
                 ToRender::Parts { addr, transpose } => {
                     // SAFETY: the brain sent this address from `parts::to_addr`, once.
                     let data = (addr != 0).then(|| unsafe { live::parts::from_addr(addr) });
@@ -594,6 +601,8 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
                 ToRender::Panic => panic_now!(),
             }
         }
+        // The setting may have changed since the last block (the brain writes it).
+        footswitch.set_reversed(sh.footswitch_reversed.load(Ordering::Relaxed));
         while let Some(e) = inputs.pop() {
             match e {
                 Event::Keys(m) if footswitch.is_mine(m) => match footswitch.on_msg(m, frame) {
@@ -606,6 +615,9 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
                     // The keybed's octave move first: zones, learning and MIDI OUT see the note
                     // it plays now.
                     let Some(m) = keybed.apply(m) else { continue };
+                    if keys_down.note(m) {
+                        store_keys(&meters.keys, keys_down.bits());
+                    }
                     // Standing in for the aux keyboard, they come as it (`ToRender::KeybedAs`).
                     let (from, d) = keybed_from(m, keybed_as);
                     router.route(d, &mut |i, d| send_from(&mut engine, &slots, &mut zones, &mut mo, i, d, from));
@@ -703,6 +715,9 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
                 if let Some(s) = role.shape.apply(m) {
                     let from = role.port(PORT_DIN as usize);
                     ext_routers[PORT_DIN as usize].route(s, &mut |i, d| send_from(&mut engine, &slots, &mut zones, &mut mo, i, d, from));
+                    if keys_down.note(s) {
+                        store_keys(&meters.keys, keys_down.bits());
+                    }
                     if role.keys && s[0] & 0xF0 == 0x90 && s[2] > 0 {
                         from_render.push_leaving(FromRender::Key(s[1]), FLOOD_RESERVE); // learning a split
                     }
@@ -741,6 +756,9 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
                     if let Some(s) = role.shape.apply(m) {
                         let from = role.port(p);
                         ext_routers[p].route(s, &mut |i, d| send_from(&mut engine, &slots, &mut zones, &mut mo, i, d, from));
+                        if keys_down.note(s) {
+                            store_keys(&meters.keys, keys_down.bits());
+                        }
                         if role.keys && s[0] & 0xF0 == 0x90 && s[2] > 0 {
                             from_render.push_leaving(FromRender::Key(s[1]), FLOOD_RESERVE); // learning a split
                         }
@@ -804,6 +822,28 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
             }
             engine.set_line_in(&line_l, &line_r);
             line_peak = Some(peak);
+            // Tempo following: one frame in DECIMATE (their mean) to the brain, with where the
+            // transport stands at the newest.
+            if meters.listen.load(Ordering::Relaxed) {
+                for f in 0..block {
+                    dec_sum.0 += line_l[f];
+                    dec_sum.1 += line_r[f];
+                    dec_n += 1;
+                    if dec_n == live::beat::DECIMATE {
+                        let k = 1.0 / live::beat::DECIMATE as f32;
+                        // Left only with room for its right, so the pairs never come apart.
+                        if meters.line_dec.push_leaving(dec_sum.0 * k, 1) {
+                            meters.line_dec.push(dec_sum.1 * k);
+                            dec_count += 1;
+                        }
+                        dec_sum = (0.0, 0.0);
+                        dec_n = 0;
+                    }
+                }
+                let at = if transport.running() { transport.beat() + block as f64 / transport.samples_per_beat() } else { f64::NAN };
+                meters.dec_beat.store(at.to_bits(), Ordering::Relaxed);
+                meters.dec_count.store(dec_count, Ordering::Relaxed);
+            }
         }
         // The USB input, pulled every period so its ring never piles up (silence without one).
         if usb_rs.pull(&usb_in, &mut usb_l, &mut usb_r) {
@@ -1039,6 +1079,12 @@ impl PortRole {
 /// A program change or a bank select (CC 0, 32): Follow PC's (`FromRender::PortProgram`).
 fn is_program(m: [u8; 3]) -> bool {
     m[0] & 0xF0 == 0xC0 || (m[0] & 0xF0 == 0xB0 && matches!(m[1], 0 | 32))
+}
+
+/// The held keys for `Meters::keys`.
+fn store_keys(to: &[std::sync::atomic::AtomicU64; 2], bits: [u64; 2]) {
+    to[0].store(bits[0], Ordering::Relaxed);
+    to[1].store(bits[1], Ordering::Relaxed);
 }
 
 /// A message for `Meters::port_rx`: its bytes packed, plus 1 (0 is "none").

@@ -168,9 +168,14 @@ struct Rec {
     log: Option<Rc<RefCell<Vec<String>>>>,
     /// Messages to USB MIDI devices (`Out::midi` past DIN): port and bytes.
     usb: Vec<(u8, Vec<u8>)>,
+    /// What lived was last told about the footswitch's polarity (`Out::footswitch_reversed`).
+    footswitch_reversed: Option<bool>,
 }
 
 impl Out for Rec {
+    fn footswitch_reversed(&mut self, on: bool) {
+        self.footswitch_reversed = Some(on);
+    }
     fn render(&mut self, c: ToRender) {
         if let (Some(log), ToRender::Current(m)) = (&self.log, &c) {
             log.borrow_mut().push(format!("current {m:b}"));
@@ -368,6 +373,25 @@ fn a_restarted_host_comes_back_with_the_last_saved_sound() {
     b.tick(&mut h, Instant::now() + Duration::from_secs(3));
     let s = *h.slots.keys().next().unwrap();
     assert!((h.slots[&s].1.params[0].1 - 0.6).abs() < 1e-4, "the host's restart state follows the autosave");
+}
+
+#[test]
+fn held_keys_reach_the_screen_and_only_a_change_sends_a_view() {
+    let d = tmp("keysdown");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    let _ = b.take_view(&h, &[], 0.0, 0.0, true);
+    let mut k = live::zone::KeysDown::default();
+    k.note([0x90, 60, 100]);
+    k.note([0x90, 100, 100]);
+    b.set_keys_down(k.bits());
+    let v = b.take_view(&h, &[], 0.0, 0.0, false).expect("a key went down: a new view");
+    assert_eq!(v.keys_down, vec![60, 100]);
+    b.set_keys_down(k.bits());
+    assert!(b.take_view(&h, &[], 0.0, 0.0, false).is_none(), "the same keys: no view");
+    b.set_keys_down([0, 0]);
+    assert!(b.take_view(&h, &[], 0.0, 0.0, false).unwrap().keys_down.is_empty());
 }
 
 #[test]
@@ -2429,6 +2453,26 @@ fn an_own_chains_bypassed_unit_is_kept_with_the_sound() {
     assert_eq!(h.params[&rack][0], type_value(comp));
 }
 
+/// A normally-closed footswitch reads the wrong way round: a setting on the Settings page (it
+/// was a launch flag), shown, kept, and told to lived, which reads the footswitch, at start and
+/// on every change.
+#[test]
+fn a_reversed_footswitch_is_a_setting_shown_kept_and_told_to_lived() {
+    let d = tmp("footswitch-reversed");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    assert_eq!(o.footswitch_reversed, Some(false), "told at start");
+    assert!(!b.take_view(&h, &[], 0.0, 0.0, true).unwrap().footswitch_reversed);
+    b.command(Cmd::FootswitchReversed { on: true }, &mut h, &mut o);
+    assert_eq!(o.footswitch_reversed, Some(true));
+    assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().footswitch_reversed);
+    let (mut h2, mut o2) = (FakeHosts::default(), Rec::default());
+    let mut b2 = brain(&d);
+    b2.start(&mut h2, &mut o2);
+    assert_eq!(o2.footswitch_reversed, Some(true), "kept, and told again after a restart");
+}
+
 #[test]
 fn the_clock_to_midi_out_is_a_setting_shown_and_kept() {
     let d = tmp("clockout");
@@ -3134,6 +3178,46 @@ fn an_aux_sound_can_be_played_by_the_mpc_keys_on_its_own() {
     assert_eq!(rig::sounds::Global::load(&d.join("sounds")).aux_channel, 2);
 }
 
+#[test]
+fn a_sound_carries_the_range_of_the_keyboard_that_plays_it() {
+    let d = tmp("kb-range");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.set_ports(usb_ports(), &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Organ".into() }, &mut h, &mut o);
+    b.command(Cmd::MidiLayer { field: "aux".into(), delta: 1 }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!((v.layers[0].keyboard, v.layers[1].keyboard), (None, None), "no sizes set");
+    // The aux keyboard (MIDI IN by default) is a 73: the aux sound shows E1 to E7.
+    let aux = v.aux_device.clone();
+    b.command(Cmd::DeviceShape { device: aux.clone(), field: "keys_set".into(), delta: 5 }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.layers[1].keyboard, Some((28, 100)));
+    assert_eq!(v.midi_devices.iter().find(|m| m.name == aux).unwrap().shape.keys, 73);
+    // A big USB keyboard plays the main sounds: the main sound shows its 88 keys.
+    b.command(Cmd::MidiRole { device: "KB".into(), role: "keys".into() }, &mut h, &mut o);
+    b.command(Cmd::DeviceShape { device: "KB".into(), field: "keys_set".into(), delta: 7 }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.layers[0].keyboard, Some((21, 108)));
+    // Its transpose moves the range; saved with the device.
+    b.command(Cmd::DeviceShape { device: "KB".into(), field: "transpose".into(), delta: 12 }, &mut h, &mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().layers[0].keyboard, Some((33, 120)));
+    assert_eq!(rig::sounds::Global::load(&d.join("sounds")).midi_roles.iter().find(|r| r.name == "KB").unwrap().shape.keys, 88);
+    // With the KEYS keyboard plugged in the MPC's keys play the aux sound too: still the aux
+    // keyboard's range (the MPC's keys a bracket on it).
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.keybed_aux);
+    assert_eq!(v.layers[1].keyboard, Some((28, 100)));
+    // Keys → Aux with the keys on main: the MPC's keys play it instead, no range.
+    b.command(Cmd::KeybedAux, &mut h, &mut o);
+    b.command(Cmd::MidiLayer { field: "aux_keys".into(), delta: 1 }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(!v.keybed_aux && v.layers[1].aux_keys);
+    assert_eq!(v.layers[1].keyboard, None);
+}
+
 fn keybed_as(o: &Rec) -> Option<Option<(u8, u8)>> {
     o.render.iter().rev().find_map(|c| if let ToRender::KeybedAs(k) = c { Some(*k) } else { None })
 }
@@ -3250,7 +3334,7 @@ fn a_device_profile_shapes_its_keys_pedal_and_clock_and_is_saved_with_its_roles(
     b.command(Cmd::DeviceShape { device: "KB".into(), field: "sustain_invert".into(), delta: 0 }, &mut h, &mut o);
     b.command(Cmd::DeviceShape { device: "KB".into(), field: "half_damper".into(), delta: 0 }, &mut h, &mut o);
     let (sh, mapped) = shape_of(&o, kb).unwrap();
-    assert_eq!(sh, rig::midi::Shape { transpose: -12, touch: rig::midi::Touch::Fixed, sustain_invert: true, half_damper: false, transport: true });
+    assert_eq!(sh, rig::midi::Shape { transpose: -12, touch: rig::midi::Touch::Fixed, sustain_invert: true, half_damper: false, transport: true, keys: 0 });
     assert!(!mapped);
     assert_eq!(roles_of(&o, kb), Some((true, false, true, false)), "the roles stay");
     // A drum machine on DIN gets the clock without start and stop.
@@ -4161,4 +4245,261 @@ fn the_engine_stats_sheet_names_a_device_by_its_plugin() {
     for host in &st.hosts {
         assert!(!host.name.starts_with("Slot"), "{:?}", st.hosts.iter().map(|x| &x.name).collect::<Vec<_>>());
     }
+}
+
+/// A brain on a set whose first song is in E minor.
+fn brain_in_key(dir: &Path, key: Option<&str>) -> Brain {
+    let plugins = dir.join("plugins");
+    std::fs::create_dir_all(&plugins).unwrap();
+    let mut s = set();
+    if let Entry::Song(song) = &mut s.entries[0] {
+        song.key = key.map(Into::into);
+    }
+    Brain::new(Paths { sounds: dir.join("sounds"), plugins, set: dir.join("setlist.json") }, s, Position::start())
+}
+
+fn any_last_zone(o: &Rec) -> Option<Zone> {
+    o.render.iter().rev().find_map(|c| if let ToRender::Zone { zone, .. } = c { Some(*zone) } else { None })
+}
+
+#[test]
+fn a_scale_lock_follows_the_songs_key_and_comes_off_again() {
+    let d = tmp("scalelock");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_in_key(&d, Some("Em"));
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    assert!(!any_last_zone(&o).unwrap().snap.is_on(), "a new sound plays every key");
+    b.command(Cmd::ScaleEdit { field: "add".into(), delta: 1 }, &mut h, &mut o);
+    let z = any_last_zone(&o).unwrap();
+    assert_eq!(z.snap.allowed, rig::harmony::Scale::Minor.mask(4), "E natural minor");
+    assert_eq!(z.apply([0x90, 63, 100]).map(|m| m[1]), Some(64), "D# plays E");
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.layers[0].lock, "E minor");
+    b.command(Cmd::ScaleEdit { field: "white_keys".into(), delta: 1 }, &mut h, &mut o);
+    assert_eq!(any_last_zone(&o).unwrap().apply([0x90, 60, 100]).map(|m| m[1]), Some(64), "C plays the tonic E");
+    b.command(Cmd::ScaleEdit { field: "remove".into(), delta: 1 }, &mut h, &mut o);
+    assert!(!any_last_zone(&o).unwrap().snap.is_on());
+    assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().layers[0].scale.is_none());
+}
+
+#[test]
+fn a_song_without_a_key_locks_to_a_key_of_its_own() {
+    let d = tmp("scalelock-nokey");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_in_key(&d, None);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::ScaleEdit { field: "add".into(), delta: 1 }, &mut h, &mut o);
+    assert_eq!(any_last_zone(&o).unwrap().snap.allowed, rig::harmony::Scale::Major.mask(0), "C major");
+    b.command(Cmd::ScaleEdit { field: "tonic".into(), delta: 2 }, &mut h, &mut o);
+    b.command(Cmd::ScaleEdit { field: "minor".into(), delta: 1 }, &mut h, &mut o);
+    assert_eq!(any_last_zone(&o).unwrap().snap.allowed, rig::harmony::Scale::Minor.mask(2), "D minor");
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.layers[0].lock, "D minor");
+}
+
+#[test]
+fn detection_names_the_chord_held_and_the_key_heard() {
+    let d = tmp("chords");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_in_key(&d, None);
+    b.start(&mut h, &mut o);
+    let mut k = live::zone::KeysDown::default();
+    for n in [57, 60, 64] {
+        k.note([0x90, n, 100]);
+    }
+    b.set_keys_down(k.bits());
+    b.harmony_tick(&mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().chord, "", "detection is off by default");
+    b.command(Cmd::ChordDetect { on: true }, &mut h, &mut o);
+    b.harmony_tick(&mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().chord, "Am");
+    // The keys go up: the chord stays on the screen.
+    b.set_keys_down([0, 0]);
+    b.harmony_tick(&mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().chord, "Am");
+    // Notes played in G: I IV V I, a few times.
+    for _ in 0..4 {
+        for chord in [[43, 59, 62, 67], [48, 60, 64, 67], [50, 57, 62, 66], [43, 59, 62, 67]] {
+            for n in chord {
+                b.surface(FromRender::Key(n), &mut h, &mut o);
+            }
+        }
+    }
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().heard_key, "G");
+}
+
+#[test]
+fn a_chord_locked_lead_plays_the_chord_the_left_hand_holds() {
+    let d = tmp("chordlock");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_in_key(&d, Some("C"));
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Lead".into() }, &mut h, &mut o);
+    b.command(Cmd::ScaleEdit { field: "add".into(), delta: 1 }, &mut h, &mut o);
+    b.command(Cmd::ScaleEdit { field: "mode".into(), delta: 1 }, &mut h, &mut o);
+    // The lead takes keys 60 and up (set as a file would have it).
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.layers[0].scale.unwrap().mode, rig::harmony::LockMode::Chord);
+    assert_eq!(any_last_zone(&o).unwrap().snap.allowed, rig::harmony::Scale::Major.mask(0), "no chord held yet: the scale");
+    // A minor held: the whole keyboard is the lead, so its own keys make no chord.
+    let mut k = live::zone::KeysDown::default();
+    for n in [57, 60, 64] {
+        k.note([0x90, n, 100]);
+    }
+    b.set_keys_down(k.bits());
+    b.harmony_tick(&mut o);
+    assert_eq!(any_last_zone(&o).unwrap().snap.allowed, rig::harmony::Scale::Major.mask(0), "the lead's own keys");
+    // The lead from C4 up: the left hand's A minor below it is the chord.
+    b.command(Cmd::Zone { lo: 60, hi: 127 }, &mut h, &mut o);
+    let mut k = live::zone::KeysDown::default();
+    for n in [45, 48, 52] {
+        k.note([0x90, n, 100]);
+    }
+    k.note([0x90, 72, 100]);
+    b.set_keys_down(k.bits());
+    b.harmony_tick(&mut o);
+    let z = any_last_zone(&o).unwrap();
+    assert_eq!(z.snap.allowed, 1 << 9 | 1 | 1 << 4, "A C E");
+    assert_eq!(z.apply([0x90, 74, 100]).map(|m| m[1]), Some(76), "D is between C and E: up, with no note played before");
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.layers[0].lock, "Am chord");
+}
+
+fn last_transport_bpm(o: &Rec) -> Option<f64> {
+    o.render.iter().rev().find_map(|c| if let ToRender::Transport { bpm, .. } = c { Some(*bpm) } else { None })
+}
+
+#[test]
+fn a_step_follows_midi_clock_in_and_holds_when_it_stops() {
+    // Ours (2026-12-11): tempo per step; MIDI clock in is one of the sources.
+    use live::brain::FollowInput;
+    let d = tmp("follow-clock");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    let s = h.tempos.last().unwrap().0;
+    let t0 = Instant::now();
+    let tick = |b: &mut Brain, h: &mut FakeHosts, o: &mut Rec, clock: Option<f64>, ms: u64| b.follow_tick(FollowInput { clock, ..Default::default() }, h, o, t0 + Duration::from_millis(ms));
+    tick(&mut b, &mut h, &mut o, Some(128.0), 0);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!((v.step_tempo.as_str(), v.follow.as_str()), ("song", ""), "a step plays the song's tempo until set");
+    assert!(!b.listening());
+
+    b.command(Cmd::TempoSource { source: "midi_clock".into() }, &mut h, &mut o);
+    b.command(Cmd::StepTempo { mode: "follow".into() }, &mut h, &mut o);
+    assert!(!b.listening(), "MIDI clock needs no line in");
+    tick(&mut b, &mut h, &mut o, Some(128.0), 8);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!((v.step_tempo.as_str(), v.follow.as_str(), v.tempo_followed), ("follow", "lock", 128.0));
+    assert_eq!(last_transport_bpm(&o), Some(128.0), "the transport (arps, parts) plays it");
+    assert_eq!(h.tempos.last(), Some(&(s, 128.0)), "and the plugins' delays");
+
+    // The clock stops: the tempo goes on.
+    tick(&mut b, &mut h, &mut o, None, 16);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!((v.follow.as_str(), v.tempo_followed), ("hold", 128.0));
+
+    // The next step inherits it; set back to Song, the song's tempo (120) again.
+    b.command(Cmd::Next, &mut h, &mut o);
+    tick(&mut b, &mut h, &mut o, Some(130.0), 24);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().tempo_followed, 130.0);
+    b.command(Cmd::StepTempo { mode: "song".into() }, &mut h, &mut o);
+    tick(&mut b, &mut h, &mut o, Some(130.0), 32);
+    b.command(Cmd::Prev, &mut h, &mut o);
+    tick(&mut b, &mut h, &mut o, Some(130.0), 40);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().step_tempo, "follow", "the verse still follows");
+
+    // Saved with the song; the source with the settings.
+    b.tick(&mut h, Instant::now() + Duration::from_secs(3));
+    let file = std::fs::read_dir(d.join("sounds")).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).find(|p| std::fs::read_to_string(p).is_ok_and(|t| t.contains("\"follow\""))).expect("the song's file keeps the step tempo");
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("\"c\": \"song\"") || text.contains("\"c\":\"song\""), "{text}");
+    let mut b2 = brain(&d);
+    b2.start(&mut h, &mut o);
+    assert_eq!(b2.take_view(&h, &[], 0.0, 0.0, true).map(|v| v.tempo_source), Some("midi_clock".into()));
+}
+
+#[test]
+fn a_step_follows_the_drummer_on_the_line_in_and_moves_onto_the_beat() {
+    // Ours (2026-12-11): the drummer on the line in, the song's tempo (120) as the prior.
+    use live::brain::FollowInput;
+    let d = tmp("follow-line");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::StepTempo { mode: "follow".into() }, &mut h, &mut o);
+    assert!(b.listening());
+    // A click track at 126 BPM, decimated (11 025 Hz), on the left only.
+    let fs = 44_100.0 / live::beat::DECIMATE as f64;
+    let spb = fs * 60.0 / 126.0;
+    let mut seed = 1u32;
+    let audio: Vec<f32> = (0..(fs * 12.0) as usize)
+        .map(|i| {
+            let into = (i as f64 % spb) / fs;
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let n = (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5;
+            if into < 0.03 { n * (1.0 - into as f32 / 0.03) } else { 0.0 }
+        })
+        .collect();
+    b.command(Cmd::TempoSource { source: "line_right".into() }, &mut h, &mut o);
+    let t0 = Instant::now();
+    let (mut count, mut sent) = (0u64, 0usize);
+    let mut feed = |b: &mut Brain, h: &mut FakeHosts, o: &mut Rec, from: usize, to: usize, beat: Option<f64>| {
+        for chunk in audio[from..to].chunks(88) {
+            let line: Vec<f32> = chunk.iter().flat_map(|&x| [x, 0.0]).collect();
+            count += chunk.len() as u64;
+            sent += 1;
+            b.follow_tick(FollowInput { line: &line, count, beat, clock: None }, h, o, t0 + Duration::from_millis(sent as u64 * 8));
+        }
+    };
+    let half = audio.len() / 2;
+    feed(&mut b, &mut h, &mut o, 0, half, None);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().follow, "search", "the right channel is silent");
+    b.command(Cmd::TempoSource { source: "line_left".into() }, &mut h, &mut o);
+    feed(&mut b, &mut h, &mut o, 0, audio.len(), None);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.follow, "lock");
+    assert!((v.tempo_followed - 126.0).abs() < 0.6, "{}", v.tempo_followed);
+    assert!(last_transport_bpm(&o).is_some_and(|t| (t - 126.0).abs() < 0.6));
+    // The transport a quarter beat off the drummer: nudged towards the beat, a little at a time.
+    o.render.clear();
+    feed(&mut b, &mut h, &mut o, audio.len() - (fs * 1.0) as usize, audio.len(), Some(1000.25));
+    let nudges: Vec<f64> = o.render.iter().filter_map(|c| if let ToRender::TransportNudge { beats } = c { Some(*beats) } else { None }).collect();
+    assert!(!nudges.is_empty() && nudges.iter().all(|n| n.abs() <= 0.02 + 1e-9), "{nudges:?}");
+
+    // TAP TEMPO while following: the taps are the tempo now.
+    for i in 0..4u64 {
+        b.tap_tempo(t0 + Duration::from_millis(600 * i));
+    }
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().tempo_followed, 100.0);
+}
+
+#[test]
+fn a_song_added_during_the_gig_starts_with_the_sounds_playing() {
+    let d = tmp("extra-seed");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    let playing = o.last_current().unwrap();
+    // A Jam goes in after s1, as the screen puts it there.
+    let cache = setlist::Cache::new(d.join("setlist.json"));
+    let mut s = set();
+    let i = setlist::add_extra(&cache, &mut s, true, Some(0), Song::jam("Jam", "t1"), "x").unwrap();
+    assert_eq!(i, 1);
+    b.command(Cmd::ReloadSet, &mut h, &mut o);
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    assert_eq!(b.position().song, 1);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.layers.len(), 1, "the Jam plays the piano that was playing");
+    assert_eq!(o.last_current(), Some(playing), "on the same instance: nothing loads, no gap");
+
+    // A planned song with no sounds stays empty, as before.
+    b.command(Cmd::Goto { song: 2, step: 0 }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.layers.is_empty(), "s2 has no sounds of its own");
 }

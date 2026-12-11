@@ -22,6 +22,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked --no-fail-fast
+      # The installer for Mac and Windows (installer/, its own workspace).
+      - run: cargo test --manifest-path installer/Cargo.toml --locked
 
   package:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -42,9 +44,83 @@ jobs:
           # Where crash reports and feedback go (docs/reporting.md): a repository secret, never in
           # the source. Without it the package sends nothing and says so.
           LIVEOS_REPORT_DSN: ${{ secrets.LIVEOS_REPORT_DSN }}
+          # Where the units look for updates (docs/updates.md): this repository's latest release.
+          LIVEOS_UPDATE_FEED: ${{ github.server_url }}/${{ github.repository }}/releases/latest/download/
+          # Where each update check is counted (tools/ping-server, docs/updates.md): a repository
+          # variable; empty means nothing is counted.
+          LIVEOS_PING_URL: ${{ vars.LIVEOS_PING_URL }}
         run: tools/release/package.sh "${GITHUB_REF_NAME#v}"
+      # Over-the-air updates (docs/updates.md): update.json names this package with its sha256 and
+      # the tag's message as release notes, signed with the repository secret LIVEOS_UPDATE_KEY.
+      # Units only trust the public key built into them (crates/update/src/key.rs), so this step
+      # stops the release when the secret is not that key's. Without the secret the release has no
+      # feed and units keep their version. Units only look at the latest *published* release: the
+      # draft below reaches nobody until it is published.
+      - name: Update feed
+        env:
+          LIVEOS_UPDATE_KEY: ${{ secrets.LIVEOS_UPDATE_KEY }}
+        run: |
+          if [ -z "$LIVEOS_UPDATE_KEY" ]; then echo "::warning::no LIVEOS_UPDATE_KEY secret: this release has no update feed"; exit 0; fi
+          V="${GITHUB_REF_NAME#v}"
+          F="live-os-$V-aarch64.tar.gz"
+          git fetch -q --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME" || true
+          git for-each-ref "refs/tags/$GITHUB_REF_NAME" --format='%(contents)' > dist/notes.txt
+          cargo build --locked --release -q -p update --bin livesign
+          S=target/release/livesign
+          "$S" feed "dist/$F" "$V" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$F" dist/notes.txt > dist/update.json
+          "$S" sign dist/update.json
+          "$S" check dist/update.json
       - name: Draft release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz --draft --title "Live OS ${GITHUB_REF_NAME#v}" --notes "Draft: check before publishing."
+          feed=""
+          [ ! -f dist/update.json.sig ] || feed="dist/update.json dist/update.json.sig"
+          [ -s dist/notes.txt ] || echo "Draft: check before publishing." > dist/notes.txt
+          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz $feed --draft --title "Live OS ${GITHUB_REF_NAME#v}" --notes-file dist/notes.txt
+
+  # The Live OS Installer (installer/, docs/INSTALL.md): a window for Mac and Windows that installs
+  # the latest signed release, added to the same draft release. Unsigned: macOS asks to confirm on
+  # the first open (right-click, Open), Windows SmartScreen under "More info".
+  installer:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    strategy:
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      LIVEOS_UPDATE_FEED: ${{ github.server_url }}/${{ github.repository }}/releases/latest/download/
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.os == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: installer
+      - name: Mac app (Apple silicon and Intel)
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --manifest-path installer/Cargo.toml --locked --release --target "$t"
+          done
+          A="dist/Live OS Installer.app/Contents"
+          mkdir -p "$A/MacOS"
+          lipo -create -output "$A/MacOS/liveos-installer" installer/target/aarch64-apple-darwin/release/liveos-installer installer/target/x86_64-apple-darwin/release/liveos-installer
+          sed "s/@VERSION@/$V/" installer/Info.plist > "$A/Info.plist"
+          (cd dist && ditto -c -k --keepParent "Live OS Installer.app" "Live-OS-Installer-$V-mac.zip")
+          gh release upload "$GITHUB_REF_NAME" "dist/Live-OS-Installer-$V-mac.zip" --clobber
+      - name: Windows app
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          cargo build --manifest-path installer/Cargo.toml --locked --release
+          mkdir -p dist
+          cp installer/target/release/liveos-installer.exe "dist/Live-OS-Installer-$V-windows.exe"
+          gh release upload "$GITHUB_REF_NAME" "dist/Live-OS-Installer-$V-windows.exe" --clobber

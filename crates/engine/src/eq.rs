@@ -65,7 +65,8 @@ impl Eq {
     /// Low, mid and high gain in dB (clamped to ±`RANGE_DB`). Keeps each band's state, so a
     /// change while playing does not click more than the new curve itself.
     pub fn set(&mut self, db: [f32; 3]) {
-        let db = db.map(|d| d.clamp(-RANGE_DB, RANGE_DB));
+        // A NaN counts as flat: as a gain it would go into the band's state and stay for good.
+        let db = db.map(|d| if d.is_nan() { 0.0 } else { d.clamp(-RANGE_DB, RANGE_DB) });
         let fresh = [Biquad::shelf(self.rate, LOW_HZ, db[0], false), Biquad::bell(self.rate, MID_HZ, db[1], 0.9), Biquad::shelf(self.rate, HIGH_HZ, db[2], true)];
         for (old, new) in self.bands.iter_mut().zip(fresh) {
             let z = old.z;
@@ -80,11 +81,12 @@ impl Eq {
             if self.db[i] == 0.0 {
                 continue;
             }
+            // `sane`: a NaN or an infinity in the mix would stay in the band's state for good.
             for x in l.iter_mut() {
-                *x = band.run(0, *x);
+                *x = band.run(0, crate::mix::sane(*x));
             }
             for x in r.iter_mut() {
-                *x = band.run(1, *x);
+                *x = band.run(1, crate::mix::sane(*x));
             }
         }
     }
@@ -127,5 +129,25 @@ mod tests {
         eq.set([0.0, 0.0, 6.0]);
         assert!((gain_db(&mut eq, 16000.0) - 6.0).abs() < 0.8);
         assert!(gain_db(&mut eq, 200.0).abs() < 0.3);
+    }
+
+    #[test]
+    fn garbage_in_leaves_no_nan_and_the_eq_works_on() {
+        let mut eq = Eq::new(44100.0);
+        eq.set([6.0, -6.0, 6.0]);
+        let mut l = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e30, f32::MAX, -f32::MAX];
+        let mut r = l.clone();
+        eq.process(&mut l, &mut r);
+        let (mut zl, mut zr) = (vec![0.0; 44100], vec![0.0; 44100]);
+        eq.process(&mut zl, &mut zr);
+        assert!(l.iter().chain(&r).chain(&zl).chain(&zr).all(|v| v.is_finite()), "no NaN or infinity leaves the EQ");
+        assert!(zl[22050..].iter().chain(&zr[22050..]).all(|v| v.abs() < 1e-6), "silent again");
+        // A setting that is no number counts as flat, and the next real one works.
+        eq.set([f32::NAN; 3]);
+        let (mut xl, mut xr) = (vec![0.1; 64], vec![0.1; 64]);
+        eq.process(&mut xl, &mut xr);
+        assert_eq!(xl, vec![0.1; 64]);
+        eq.set([6.0, 0.0, 0.0]);
+        assert!((gain_db(&mut eq, 40.0) - 6.0).abs() < 0.5);
     }
 }

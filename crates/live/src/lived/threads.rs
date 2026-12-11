@@ -4,6 +4,33 @@
 
 use super::*;
 
+/// MIDI clock in (`sounds::TempoSource::MidiClock`): the tempo of the last beat of ticks on any
+/// input (f64 bits, 0 none) and when the last tick came (ms since `clock_epoch`).
+static CLOCK_IN_BPM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CLOCK_IN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn clock_epoch() -> Instant {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+/// A clock tick (0xF8) came in; the parser drops these, so the input threads look first.
+fn clock_in_tick(m: &mut live::beat::ClockMeter) {
+    let t = clock_epoch().elapsed();
+    if let Some(bpm) = m.tick(t.as_secs_f64()) {
+        CLOCK_IN_BPM.store(bpm.to_bits(), Ordering::Relaxed);
+    }
+    CLOCK_IN_MS.store(t.as_millis() as u64, Ordering::Relaxed);
+}
+
+/// The tempo of the MIDI clock coming in, while ticks keep coming (within half a second).
+pub(super) fn clock_in_bpm() -> Option<f64> {
+    let bpm = f64::from_bits(CLOCK_IN_BPM.load(Ordering::Relaxed));
+    let last = CLOCK_IN_MS.load(Ordering::Relaxed);
+    let now = clock_epoch().elapsed().as_millis() as u64;
+    (bpm > 0.0 && last > 0 && now.saturating_sub(last) < 500).then_some(bpm)
+}
+
 /// Beats for the supervisor's watchdog: a new number in the file whenever the render loop has
 /// moved since the last look, and while lived is leaving (the brain may take seconds to save).
 /// A render loop that stands still stops the beats, and the supervisor restarts lived. Its own
@@ -112,6 +139,7 @@ pub(super) fn midi_thread(dev: String, mut port: MidiIn, ring: Arc<Ring<Event, 1
 /// period, and the render thread takes it through the Next lockout.
 pub(super) fn din_in_thread(dev: String, mut port: MidiIn, ring: Arc<Ring<[u8; 3], 256>>) {
     let mut parser = Parser::default();
+    let mut clock = live::beat::ClockMeter::default();
     let mut buf = [0u8; 256];
     let mut logged = 0u32;
     loop {
@@ -126,6 +154,9 @@ pub(super) fn din_in_thread(dev: String, mut port: MidiIn, ring: Arc<Ring<[u8; 3
             }
         };
         for &b in &buf[..n] {
+            if b == 0xF8 {
+                clock_in_tick(&mut clock);
+            }
             if let Some(engine::midi::Parsed::Channel(m)) = parser.push(b) {
                 let m = m.0;
                 if logged < 300 {
@@ -433,11 +464,15 @@ pub(super) fn port_in_thread(id: u8, name: String, mut port: MidiIn, ring: Arc<R
         rt::setup("lived-usbmidi", Some(MIDI_CPU), MIDI_PRIO);
     }
     let mut parser = Parser::default();
+    let mut clock = live::beat::ClockMeter::default();
     let mut buf = [0u8; 256];
     loop {
         match port.read(&mut buf) {
             Ok(n) => {
                 for &b in &buf[..n] {
+                    if b == 0xF8 {
+                        clock_in_tick(&mut clock);
+                    }
                     if let Some(engine::midi::Parsed::Channel(m)) = parser.push(b) {
                         ring.push(m.0);
                     }

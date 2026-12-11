@@ -1,6 +1,7 @@
 [workspace]
+exclude = ["installer"]
 resolver = "2"
-members = ["crates/common", "crates/vst2", "crates/plughost", "crates/testplug", "crates/hostlink", "crates/vsthost", "crates/engine", "crates/setlist", "crates/ui", "crates/supervisor", "crates/livetile", "crates/rig", "crates/live", "crates/livemcp", "crates/samples", "crates/setup", "plugins/basic-keys"]
+members = ["crates/common", "crates/vst2", "crates/plughost", "crates/testplug", "crates/hostlink", "crates/vsthost", "crates/engine", "crates/setlist", "crates/ui", "crates/supervisor", "crates/livetile", "crates/rig", "crates/live", "crates/livemcp", "crates/samples", "crates/setup", "crates/update", "plugins/basic-keys"]
 
 # Unwind, so lived can catch a panic in its brain thread and keep playing; every binary that
 # matters installs common::panic::abort_unless_caught, so other panics still abort.

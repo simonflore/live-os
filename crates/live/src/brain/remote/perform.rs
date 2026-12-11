@@ -53,6 +53,7 @@ impl Brain {
         Ok(match ask {
             Ask::ArpPatterns => (json!({ "patterns": rig::arp_lib::PATTERNS.iter().map(|p| json!({ "name": p.name, "style": p.style })).collect::<Vec<_>>() }), None),
             Ask::SetArp { layer, remove, pattern, settings, replace } => self.remote_set_arp(layer, remove, pattern, settings, replace, o)?,
+            Ask::SetScaleLock { layer, remove, settings, replace } => self.remote_set_scale_lock(layer, remove, settings, replace, o)?,
             Ask::SetMorph { target, source, param, from, to } => self.remote_set_morph(target, &source, &param, from, Some(to), h)?,
             Ask::RemoveMorph { target, source, param } => self.remote_set_morph(target, &source, &param, None, None, h)?,
             Ask::RestoreMorphs { target, morphs } => {
@@ -139,6 +140,31 @@ impl Brain {
         };
         let inverse = Ask::SetArp { layer, remove: old.is_none(), pattern: None, settings: old.as_ref().map(|a| serde_json::to_value(a).unwrap_or_default()), replace: true };
         Ok((json!({ "layer": layer, "arp": new }), Some(inverse)))
+    }
+
+    fn remote_set_scale_lock(&mut self, layer: usize, remove: bool, settings: Option<Value>, replace: bool, o: &mut dyn Out) -> Result<(Value, Option<Ask>), String> {
+        self.check_layer(layer)?;
+        let old = self.cur_layers().unwrap().0[layer].scale;
+        let new = if remove {
+            None
+        } else {
+            let mut k = if replace { rig::harmony::ScaleLock::default() } else { old.unwrap_or_default() };
+            if let Some(s) = settings {
+                k = patched(&k, &s)?;
+            }
+            k.tonic %= 12;
+            Some(k)
+        };
+        self.edit_layer_at(layer, o, move |l| l.scale = new);
+        self.harmony.sent.clear();
+        let l = &self.cur_layers().unwrap().0[layer];
+        let (name, lock) = (l.name.clone(), self.lock_label(l));
+        self.message = match &new {
+            Some(_) => format!("Claude locked {name} to {lock}"),
+            None => format!("Claude took the scale lock off {name}"),
+        };
+        let inverse = Ask::SetScaleLock { layer, remove: old.is_none(), settings: old.as_ref().map(|k| serde_json::to_value(k).unwrap_or_default()), replace: true };
+        Ok((json!({ "layer": layer, "scale": new, "plays": lock }), Some(inverse)))
     }
 
     /// The parameter `p` names on the plugin in slot `s`: its index and name.
@@ -283,6 +309,13 @@ impl Brain {
         }
         if let Some(n) = e.play_scene.filter(|n| !matches!(n, 1 | 2)) {
             return Err(format!("A step has scene 1 and 2, not {n}"));
+        }
+        let tempo = match e.tempo.as_deref() {
+            Some(t) => Some(sounds::StepTempo::parse(t).ok_or_else(|| format!("tempo is one of {}", sounds::StepTempo::ALL.map(|t| t.as_str()).join(", ")))?),
+            None => None,
+        };
+        if let Some(t) = tempo {
+            self.set_step_tempo(t);
         }
         match e.own {
             Some(true) if !self.step_is_own() => self.own_sounds(h, o),
@@ -570,6 +603,12 @@ impl Brain {
             line_db: e.line_db.map(|_| self.line_db),
             clock_out: e.clock_out.map(|_| self.clock_out),
             scenes: e.scenes.map(|_| self.scenes),
+            chord_detect: e.chord_detect.map(|_| self.chord_detect),
+            tempo_source: e.tempo_source.as_ref().map(|_| self.tempo_source.as_str().to_string()),
+        };
+        let source = match e.tempo_source.as_deref() {
+            Some(s) => Some(sounds::TempoSource::parse(s).ok_or_else(|| format!("tempo_source is one of {}", sounds::TempoSource::ALL.map(|t| t.as_str()).join(", ")))?),
+            None => None,
         };
         let mut eq = false;
         for (i, v) in [e.eq_low_db, e.eq_mid_db, e.eq_high_db].into_iter().enumerate() {
@@ -598,6 +637,12 @@ impl Brain {
         if let Some(on) = e.clock_out {
             self.set_clock_out(on, o);
         }
+        if let Some(on) = e.chord_detect {
+            self.set_chord_detect(on, o);
+        }
+        if let Some(t) = source {
+            self.set_tempo_source(t);
+        }
         self.save_global();
         self.button_lights(o);
         self.changed = true;
@@ -608,6 +653,8 @@ impl Brain {
         json!({
             "eq_low_db": r2(self.eq[0]), "eq_mid_db": r2(self.eq[1]), "eq_high_db": r2(self.eq[2]),
             "limiter": self.limiter, "line_db": r2(self.line_db), "clock_out": self.clock_out, "scenes": self.scenes,
+            "chord_detect": self.chord_detect, "heard_key": self.harmony_view().1, "chord": self.harmony_view().2,
+            "tempo_source": self.tempo_source.as_str(), "tempo_followed": self.followed_bpm().map(|b| (b * 10.0).round() / 10.0), "follow": self.follow_label(),
             "playing_scene": if self.on_ii() { 2 } else { 1 },
         })
     }

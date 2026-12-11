@@ -23,6 +23,11 @@ if systemctl is-active -q mpc-live; then
     echo "mpc-live is already running"
     exit 0
 fi
+# An update cut short (the power went while it installed): the version before it goes back first
+# (live-update.sh, docs/updates.md). Not while an update itself starts the new version.
+if [ -z "${LIVEOS_UPDATING:-}" ] && [ -f /storage/mpc-live-os/update/installing ] && [ -f "$LIVE/live-update.sh" ]; then
+    sh "$LIVE/live-update.sh" recover || true
+fi
 mkdir -p "$RUN/bin"
 for b in engined lived vsthost superd mpc-ui livectl; do
     cp "$LIVE/bin/$b" "$RUN/bin/.$b.new"

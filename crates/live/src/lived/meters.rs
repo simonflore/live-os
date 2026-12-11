@@ -33,11 +33,20 @@ pub(super) struct Meters {
     pub(super) parts: [AtomicU32; rig::parts::MAX_PARTS],
     pub(super) beat: std::sync::atomic::AtomicU64,
     pub(super) seq: AtomicU32,
+    /// The keys held now (`live::zone::KeysDown::bits`), for the keyboards on screen.
+    pub(super) keys: [std::sync::atomic::AtomicU64; 2],
+    /// Tempo following (`live::beat`): the brain asks for the line in (`listen`), the render
+    /// loop leaves it decimated (`live::beat::DECIMATE`), left and right in turn, with how many
+    /// frames it has left so far and the transport's beat at the newest (f64 bits, NaN stopped).
+    pub(super) listen: AtomicBool,
+    pub(super) line_dec: Ring<f32, 8192>,
+    pub(super) dec_count: std::sync::atomic::AtomicU64,
+    pub(super) dec_beat: std::sync::atomic::AtomicU64,
 }
 
 impl Meters {
     pub(super) fn new() -> Meters {
-        Meters { slots: std::array::from_fn(|_| AtomicU32::new(0)), line: AtomicU32::new(0), usb: AtomicU32::new(0), out: AtomicU32::new(0), limit: AtomicU32::new(0), xruns: std::sync::atomic::AtomicU64::new(0), load: AtomicU32::new(0), missed: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)), mix: AtomicU32::new(0), fx: [AtomicU32::new(0), AtomicU32::new(0)], scope: Ring::new(0.0), port_rx: std::array::from_fn(|_| AtomicU32::new(0)), port_tx: std::array::from_fn(|_| AtomicBool::new(false)), parts: std::array::from_fn(|_| AtomicU32::new(0)), beat: std::sync::atomic::AtomicU64::new(0), seq: AtomicU32::new(0) }
+        Meters { slots: std::array::from_fn(|_| AtomicU32::new(0)), line: AtomicU32::new(0), usb: AtomicU32::new(0), out: AtomicU32::new(0), limit: AtomicU32::new(0), xruns: std::sync::atomic::AtomicU64::new(0), load: AtomicU32::new(0), missed: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)), mix: AtomicU32::new(0), fx: [AtomicU32::new(0), AtomicU32::new(0)], scope: Ring::new(0.0), port_rx: std::array::from_fn(|_| AtomicU32::new(0)), port_tx: std::array::from_fn(|_| AtomicBool::new(false)), parts: std::array::from_fn(|_| AtomicU32::new(0)), beat: std::sync::atomic::AtomicU64::new(0), seq: AtomicU32::new(0), keys: [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)], listen: AtomicBool::new(false), line_dec: Ring::new(0.0), dec_count: std::sync::atomic::AtomicU64::new(0), dec_beat: std::sync::atomic::AtomicU64::new(f64::NAN.to_bits()) }
     }
     /// Keeps the highest value until the reader takes it.
     pub(super) fn hold(a: &AtomicU32, v: f32) {

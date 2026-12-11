@@ -19,7 +19,7 @@ OUT="dist/$NAME"
 rm -rf "$OUT" "dist/$NAME.tar.gz"
 mkdir -p "$OUT/bin" "$OUT/live" "$OUT/plugins/Basic Keys/VST"
 for b in engined lived livectl mpc-ui vsthost superd; do cp "$REL/$b" "$OUT/bin/"; done
-cp tools/boot/live-start.sh tools/boot/live-stop.sh tools/boot/live.conf.example "$OUT/live/"
+cp tools/boot/live-start.sh tools/boot/live-stop.sh tools/boot/live-update.sh tools/boot/live.conf.example "$OUT/live/"
 cp plugins/basic-keys/plugin.json "$OUT/plugins/Basic Keys/"
 cp "$REL/libbasic_keys.so" "$OUT/plugins/Basic Keys/VST/basic-keys-arm64.so"
 cp tools/release/install.sh tools/release/uninstall.sh docs/INSTALL.md LICENSE THIRD-PARTY.md "$OUT/"

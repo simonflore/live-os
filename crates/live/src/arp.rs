@@ -488,11 +488,18 @@ impl Arp {
         sorted[..self.nheld].copy_from_slice(&self.held[..self.nheld]);
         sorted[..self.nheld].sort_unstable_by_key(|h| h.note);
         let nheld = self.nheld;
+        // Ours (2026-12-10): a note the octave range pushes over 127 is left out (a rest), as
+        // `fire` leaves out a note the lane's own octave shift pushes out of 0..=127.
+        let up = |note: u8, oct: u8| note.checked_add(12u8.saturating_mul(oct)).filter(|n| *n <= 127);
         let all = |oct: u8, out: &mut [(u8, u8, u8); MAX_HELD]| {
-            for (o, h) in out.iter_mut().zip(&sorted[..nheld]) {
-                *o = (h.note.saturating_add(12 * oct).min(127), h.vel, h.ch);
+            let mut n = 0;
+            for h in &sorted[..nheld] {
+                if let Some(note) = up(h.note, oct) {
+                    out[n] = (note, h.vel, h.ch);
+                    n += 1;
+                }
             }
-            nheld
+            n
         };
         match pick {
             Pick::Chord => all(0, out),
@@ -520,14 +527,16 @@ impl Arp {
                         self.last_pick = idx as u8;
                         let oct = octs.0[(self.next_rand() as usize) % octs.1];
                         let h = sorted[idx];
-                        out[0] = (h.note.saturating_add(12 * oct).min(127), h.vel, h.ch);
+                        let Some(note) = up(h.note, oct) else { return 0 };
+                        out[0] = (note, h.vel, h.ch);
                         1
                     }
                     _ => {
                         let (idx, oct) = self.seq[self.cursor % self.seq_len];
                         self.cursor = (self.cursor + 1) % self.seq_len;
                         let h = if self.s.mode == Mode::AsPlayed { self.held[idx as usize] } else { sorted[idx as usize] };
-                        out[0] = (h.note.saturating_add(12 * oct).min(127), h.vel, h.ch);
+                        let Some(note) = up(h.note, oct) else { return 0 };
+                        out[0] = (note, h.vel, h.ch);
                         1
                     }
                 }

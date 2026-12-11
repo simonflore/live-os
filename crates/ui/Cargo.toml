@@ -28,6 +28,8 @@ common = { path = "../common" }
 setlist = { path = "../setlist" }
 rig = { path = "../rig" }
 setup = { path = "../setup" }
+# Over-the-air updates (src/updates.rs, docs/updates.md).
+update = { path = "../update" }
 serde_json = "1"
 # Crash reports and feedback to Sentry (src/reporting.rs), from a low-priority thread.
 ureq = { version = "2.12", default-features = false, features = ["tls"] }

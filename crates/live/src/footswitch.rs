@@ -13,8 +13,8 @@
 //! A controller switch reads 64 and up as down. A normally-closed pedal (the other polarity) on a
 //! keyboard that passes its contact on as it is would send 127 at rest, which reads as a press
 //! held for good: every rest would be Prev. MIDI says nothing about the state at start, so lived
-//! cannot tell the polarity by itself; `--footswitch-reversed` (Ours, 2026-12-10) reads such a
-//! pedal the other way round. Whether the keybed's FS jack already does this is not seen yet.
+//! cannot tell the polarity by itself; a setting (Settings, Pedals; Ours, 2026-12-11, before
+//! that the flag `--footswitch-reversed`) reads such a pedal the other way round. Whether the keybed's FS jack already does this is not seen yet.
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -47,6 +47,11 @@ impl Footswitch {
     pub fn reversed(mut self, on: bool) -> Footswitch {
         self.reversed = on;
         self
+    }
+
+    /// The same, for a running footswitch: the setting changed.
+    pub fn set_reversed(&mut self, on: bool) {
+        self.reversed = on;
     }
 
     /// Whether this message is the footswitch (so it goes nowhere else). For a note, its note-off.

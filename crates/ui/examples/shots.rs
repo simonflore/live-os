@@ -47,6 +47,111 @@ fn main() {
         write_png(&snap, &p);
         println!("{}", p.display());
     }
+    // The keyboards (SHOTS_KEYS=1: only these): the KEYS tab with keys held, in both looks; a
+    // whole-keybed sound while another reaches over 88 keys (2026-12-11, the photo that asked
+    // for keys that look like keys); and simple mode's Play page with keys held.
+    {
+        let tap_keys = |name: &str, v: rig::proto::View| {
+            let mut st = Stage::new(set.clone(), source.clone(), Position { song: 0, step: 1 });
+            st.sound = Some(v);
+            let snap = ui::render_tapped(&st, Page::Sound, 890.0, 118.0).expect("render");
+            let p = out.join(format!("{name}.png"));
+            write_png(&snap, &p);
+            println!("{}", p.display());
+        };
+        let mut v = ui::sound::demo_view();
+        v.keys_down = vec![60, 64, 67, 79];
+        tap_keys("keys-held", v.clone());
+        v.light = true;
+        tap_keys("keys-held-light", v.clone());
+        let mut w = ui::sound::demo_view();
+        w.layers[0].lo = 21;
+        w.layers[0].hi = 108;
+        w.layers[w.selected].lo = 0;
+        w.layers[w.selected].hi = 127;
+        w.light = true;
+        tap_keys("keys-wide-light", w);
+        // A whole-keybed sound played by a 73-key aux keyboard (E1 to E7), its keys held.
+        let mut a = ui::sound::demo_view();
+        let sel = a.selected;
+        a.layers[sel].lo = 0;
+        a.layers[sel].hi = 127;
+        a.layers[sel].aux = true;
+        a.layers[sel].played_by = "Aux".into();
+        a.layers[sel].keyboard = Some((28, 100));
+        a.keys_down = vec![31, 40, 43, 64, 95];
+        tap_keys("keys-aux-73", a.clone());
+        a.light = true;
+        tap_keys("keys-aux-73-light", a);
+        let mut o = ui::sound::demo_view();
+        o.keybed_octave = 1;
+        o.layers[o.selected].lo = 72;
+        o.layers[o.selected].hi = 103;
+        o.keys_down = vec![74, 98];
+        tap_keys("keys-past-keybed", o);
+        let mut pv = ui::sound::demo_view();
+        pv.simple = true;
+        pv.touched = 0;
+        pv.keys_down = vec![48, 52, 55, 72];
+        for l in &mut pv.layers {
+            l.insert = None;
+        }
+        let mut st = Stage::new(set.clone(), source.clone(), Position { song: 4, step: 0 });
+        st.sound = Some(pv);
+        let p = out.join("keys-play.png");
+        write_png(&render(&st, Page::Perform).expect("render"), &p);
+        println!("{}", p.display());
+        if std::env::var("SHOTS_KEYS").is_ok() {
+            return;
+        }
+    }
+    // Scale lock and chord detection (2026-12-11; SHOTS_LOCK=1: only these): the Touch page's
+    // SCALE LOCK row on and off, Perform's readout with the chord held and a key heard, Settings.
+    {
+        let lock = rig::harmony::ScaleLock { key_from: rig::harmony::KeyFrom::Song, ..Default::default() };
+        let mut v = ui::sound::demo_view();
+        let sel = v.selected;
+        v.layers[sel].scale = Some(lock);
+        v.layers[sel].lock = "E minor".into();
+        v.layers[sel].lock_key = "E minor".into();
+        v.layers[sel].lock_notes = rig::harmony::Scale::Minor.mask(4);
+        v.chord_detect = true;
+        v.chord = "Am7".into();
+        v.heard_key = "Em".into();
+        let shot = |name: &str, v: rig::proto::View, page: Page, extra: fn(&ui::App)| {
+            let mut st = Stage::new(set.clone(), source.clone(), Position { song: 0, step: 1 });
+            st.sound = Some(v);
+            let p = out.join(format!("{name}.png"));
+            write_png(&ui::render_extra(&st, page, extra).expect("render"), &p);
+            println!("{}", p.display());
+        };
+        shot("lock-touch", v.clone(), Page::Sound, |app| app.set_touch_open(true));
+        let mut off = ui::sound::demo_view();
+        off.chord_detect = false;
+        shot("lock-touch-off", off, Page::Sound, |app| app.set_touch_open(true));
+        let mut chord = v.clone();
+        let s = chord.selected;
+        chord.layers[s].scale = Some(rig::harmony::ScaleLock { mode: rig::harmony::LockMode::Chord, white_keys: true, ..lock });
+        chord.layers[s].lock = "Am7 chord, white keys".into();
+        shot("lock-touch-chord", chord, Page::Sound, |app| app.set_touch_open(true));
+        shot("lock-perform", v.clone(), Page::Perform, |_| {});
+        shot("lock-settings", v.clone(), Page::Perform, |app| app.set_pedals_open(true));
+        // Tempo following (2026-12-11): the readout locked, holding and searching; Settings' source.
+        for (name, follow) in [("follow-lock", "lock"), ("follow-hold", "hold"), ("follow-search", "search")] {
+            let mut f = v.clone();
+            f.step_tempo = "follow".into();
+            f.follow = follow.into();
+            f.tempo_followed = if follow == "search" { 0.0 } else { 126.3 };
+            f.tempo_source = "line_left".into();
+            shot(name, f, Page::Perform, |_| {});
+        }
+        let mut f = v.clone();
+        f.tempo_source = "midi_clock".into();
+        shot("follow-settings", f, Page::Perform, |app| app.set_pedals_open(true));
+        if std::env::var("SHOTS_LOCK").is_ok() {
+            return;
+        }
+    }
     // Help (src/help.rs): the overview, a topic lit, an MPC button explained. SHOTS_HELP=1: only these.
     {
         let mut st = Stage::new(set.clone(), source.clone(), Position { song: 0, step: 1 });
@@ -327,7 +432,7 @@ fn main() {
     v.layers[v.selected].hi = 103;
     let mut st3 = Stage::new(set.clone(), source.clone(), Position { song: 0, step: 1 });
     st3.sound = Some(v);
-    let snap = ui::render_tapped(&st3, Page::Sound, 944.0, 118.0).expect("render");
+    let snap = ui::render_tapped(&st3, Page::Sound, 890.0, 118.0).expect("render");
     let p = out.join("sound-keys-octave.png");
     write_png(&snap, &p);
     println!("{}", p.display());
@@ -623,6 +728,28 @@ fn main() {
         write_png(&snap, &p);
         println!("{}", p.display());
     }
+    // Settings > UPDATES: a downloaded update with its notes, and the sheet that asks first
+    // (docs/updates.md).
+    for (name, confirm) in [("updates", false), ("updates-confirm", true)] {
+        let snap = ui::render_extra(&st, Page::Perform, move |app| {
+            let m = update::Manifest { format: 1, version: "0.2.0".into(), file: String::new(), url: String::new(), sha256: String::new(), size: 0, notes: "Updates over Wi-Fi: new versions download in the background and install from Settings.\nFaster song changes with many plugins.\nThe arpeggiator follows the song's tempo.".into() };
+            let last = update::state::Last { result: "ok".into(), from: "0.1.0".into(), to: "0.1.1".into(), at: 1_796_893_399, why: String::new() };
+            let v = ui::updates::view(&ui::updates::Phase::Ready(m), "0.1.1", true, Some(&last));
+            app.set_upd_state(v.state.into());
+            app.set_upd_current(v.current.as_str().into());
+            app.set_upd_line(v.line.as_str().into());
+            app.set_upd_version(v.version.as_str().into());
+            app.set_upd_notes(v.notes.as_str().into());
+            app.set_upd_last(v.last.as_str().into());
+            app.set_upd_auto(true);
+            app.set_updates_open(true);
+            app.set_upd_confirm(confirm);
+        })
+        .expect("render");
+        let p = out.join(format!("{name}.png"));
+        write_png(&snap, &p);
+        println!("{}", p.display());
+    }
     // Setups: save to the card and the saved ones, then Restore asking first (a row tapped).
     let rows = vec![
         ui::setups::Row { name: "Wintermarkt band".into(), detail: "10 Dec 2026 15:31 · 24 songs · 412 presets · 6 samples · 186 MB".into(), place: "sd".into(), warn: String::new(), folder: "/a".into() },
@@ -792,7 +919,7 @@ fn main() {
         println!("{}", p.display());
         // A big keyboard's sheet: an octave down, hard touch, a reversed switch pedal, two
         // controls learned and a third learning.
-        v.midi_devices[1].shape = rig::midi::Shape { transpose: -12, touch: rig::midi::Touch::Hard, sustain_invert: true, half_damper: false, transport: true };
+        v.midi_devices[1].shape = rig::midi::Shape { transpose: -12, touch: rig::midi::Touch::Hard, sustain_invert: true, half_damper: false, transport: true, keys: 88 };
         v.midi_devices[1].learning = "perform2".into();
         st5.sound = Some(v.clone());
         let snap = ui::render_extra(&st5, Page::Sound, |app| {

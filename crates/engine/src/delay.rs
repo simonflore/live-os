@@ -28,8 +28,13 @@ impl Delay {
     /// Time in ms (clamped to the buffer) and feedback 0..=0.9.
     pub fn set(&mut self, ms: f32, feedback: f32) {
         let max = (self.buf[0].len() - 2) as f32;
-        self.target = (ms / 1000.0 * self.rate).clamp(1.0, max);
-        self.feedback = feedback.clamp(0.0, 0.9);
+        // A NaN would stay in the time's glide and in the feedback for good: it changes nothing.
+        if !ms.is_nan() {
+            self.target = (ms / 1000.0 * self.rate).clamp(1.0, max);
+        }
+        if !feedback.is_nan() {
+            self.feedback = feedback.clamp(0.0, 0.9);
+        }
     }
 
     /// Adds the echoes of `in_*` to `out_*`, scaled by `level`.
@@ -44,7 +49,8 @@ impl Delay {
             for (ch, (x, out)) in [(in_l[i], &mut out_l[i]), (in_r[i], &mut out_r[i])].into_iter().enumerate() {
                 let y = self.buf[ch][a] * (1.0 - frac) + self.buf[ch][b] * frac;
                 self.lp[ch] += 0.45 * (y - self.lp[ch]);
-                self.buf[ch][self.w] = x + self.lp[ch] * self.feedback;
+                // `sane`: a NaN or an infinity on the sends would stay in the feedback for good.
+                self.buf[ch][self.w] = crate::mix::sane(x) + self.lp[ch] * self.feedback;
                 *out += y * level;
             }
             self.w = (self.w + 1) % len;
@@ -85,5 +91,22 @@ mod tests {
         let (mut l, mut r) = (vec![0.0; 64], vec![0.0; 64]);
         d.process(&z, &z, 1.0, &mut l, &mut r);
         assert!(d.time < before && d.time > d.target);
+    }
+
+    #[test]
+    fn garbage_in_leaves_no_nan_and_the_echoes_die_away() {
+        let mut d = Delay::new(44_100.0);
+        d.set(50.0, 0.5);
+        d.set(f32::NAN, f32::NAN); // settings that are no numbers leave the time and the feedback as they were
+        let bad = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e30, f32::MAX, -f32::MAX];
+        let (mut l, mut r) = (vec![0.0; bad.len()], vec![0.0; bad.len()]);
+        d.process(&bad, &bad, 0.0, &mut l, &mut r);
+        d.process(&bad, &bad, 1.0, &mut l, &mut r);
+        let n = 44_100 * 4;
+        let z = vec![0.0; n];
+        let (mut tl, mut tr) = (vec![0.0; n], vec![0.0; n]);
+        d.process(&z, &z, 1.0, &mut tl, &mut tr);
+        assert!(l.iter().chain(&r).chain(&tl).chain(&tr).all(|v| v.is_finite()), "no NaN or infinity leaves the delay");
+        assert!(tl[n - 4410..].iter().chain(&tr[n - 4410..]).all(|v| v.abs() < 1e-4), "silent again after 4 s");
     }
 }

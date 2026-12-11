@@ -195,6 +195,28 @@ fn step_opt(v: Option<u8>, delta: i32, max: i32) -> Option<u8> {
 impl Brain {
     /// The zone the render thread gives `l` now: its keys, with the input it takes resolved
     /// against the devices plugged in, the aux keyboard and Keys → Aux.
+    /// The notes of the keyboard that plays layer `l` (`rig::proto::LayerView::keyboard`): the
+    /// aux keyboard for an aux sound, the KEYS keyboards plugged in (the widest) for a sound
+    /// on the keys, its own device for one on a channel. None where only the MPC's keys play
+    /// it or the keyboard's size is not set.
+    pub(super) fn keyboard_of(&self, l: &Layer) -> Option<(u8, u8)> {
+        let m = &self.midi;
+        let range = |name: &str| m.profile(name).and_then(|p| p.shape.key_range());
+        if l.aux {
+            // With the MPC's keys on aux both play it: the aux keyboard's range, the MPC's
+            // keys a bracket on it. Keys → Aux: the MPC's keys instead.
+            if l.aux_keys && !m.keybed_aux() {
+                None
+            } else {
+                range(&m.aux_device)
+            }
+        } else if l.channel == 0 {
+            m.ports.iter().filter(|p| p.present && p.input && m.has(p, Role::Keys)).filter_map(|p| range(&p.name)).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+        } else {
+            range(&l.input)
+        }
+    }
+
     pub(super) fn zone_of(&self, l: &Layer) -> Zone {
         let m = &self.midi;
         let mut z = Zone::of_in(l, self.song_transpose());
@@ -214,6 +236,7 @@ impl Brain {
         } else {
             z.port = named(&l.input);
         }
+        z.snap = self.snap_of(l);
         z
     }
 
@@ -353,6 +376,14 @@ impl Brain {
 
     /// The render thread's MIDI activity since the last call: per port the last message in
     /// (packed `status << 16 | d1 << 8 | d2`, plus 1; 0 for none) and whether any went out.
+    /// The keys held now (`crate::zone::KeysDown::bits`): a change goes to the screen.
+    pub fn set_keys_down(&mut self, bits: [u64; 2]) {
+        if bits != self.keys_down {
+            self.keys_down = bits;
+            self.changed = true;
+        }
+    }
+
     pub fn set_port_activity(&mut self, rx: &[u32], tx: &[bool]) {
         for (i, &r) in rx.iter().enumerate().take(crate::midiout::MAX_PORTS) {
             if r != 0 {
@@ -778,6 +809,7 @@ impl Brain {
             "sustain_invert" => sh.sustain_invert = !sh.sustain_invert,
             "half_damper" => sh.half_damper = !sh.half_damper,
             "transport" => sh.transport = !sh.transport,
+            "keys_set" => sh.keys = rig::midi::KEY_SIZES[delta.clamp(0, rig::midi::KEY_SIZES.len() as i32 - 1) as usize],
             _ => return,
         }
         let sh = *sh;
@@ -788,6 +820,8 @@ impl Brain {
             "sustain_invert" => format!("{device}: sustain pedal as it comes"),
             "half_damper" if sh.half_damper => format!("{device}: sustain pedal half-damper"),
             "half_damper" => format!("{device}: sustain pedal down or up"),
+            "keys_set" if sh.keys == 0 => format!("{device}: size not set"),
+            "keys_set" => format!("{device}: {} keys", sh.keys),
             _ if sh.transport => format!("{device}: clock with start and stop"),
             _ => format!("{device}: clock only, never started or stopped"),
         };

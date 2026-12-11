@@ -23,8 +23,6 @@ pub(super) struct Args {
     pub(super) volume: PathBuf,
     pub(super) vsthost: Option<PathBuf>,
     pub(super) footswitch_cc: u8,
-    /// The keybed's footswitch is normally closed: its controller below 64 is down.
-    pub(super) footswitch_reversed: bool,
     pub(super) din_in: Option<String>,
     /// Sequencer clients to take pedals from, by a word of their name.
     pub(super) pedal_clients: Vec<String>,
@@ -52,7 +50,6 @@ pub(super) fn parse(argv: &[String]) -> Result<Args, String> {
         volume: PathBuf::from("/storage/mpc-live-os/live/volume"),
         vsthost: None,
         footswitch_cc: 69,
-        footswitch_reversed: false,
         din_in: None,
         pedal_clients: vec!["FootCtrl".into(), "Chocolate".into(), "M-VAVE".into(), "CuVave".into()],
         plugin_env: Vec::new(),
@@ -93,7 +90,6 @@ pub(super) fn parse(argv: &[String]) -> Result<Args, String> {
                     _ => return Err(format!("--next-din: want \"<status hex> <d1 hex>\", got '{v}'")),
                 }
             }
-            "--footswitch-reversed" => a.footswitch_reversed = true,
             "--footswitch-cc" => a.footswitch_cc = val()?.parse().map_err(|_| "--footswitch-cc: 0..127")?,
             _ => return Err(format!("unknown argument {f}")),
         }

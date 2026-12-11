@@ -511,30 +511,47 @@ pub fn answer(status: Option<u16>) -> Answer {
     }
 }
 
-/// Sends what waits, oldest first, until done or the first `Later`. `post` does the HTTP and
-/// gives the status (`None` = no connection). Returns how many went out and whether to retry.
+/// A server that is down, or a key that is revoked, answers every report alike; a report the
+/// server chokes on is one alone. After this many "later" answers in a row the round stops.
+const LATER_IN_A_ROW: usize = 3;
+
+/// Sends what waits, oldest first. `post` does the HTTP and gives the status (`None` = no
+/// connection). Without a connection, or rate limited (429), the round stops at once. A report
+/// the server answers with an error (5xx, 401, 403) is kept and the next one is tried, so one
+/// report the server keeps refusing does not hold back every later one, feedback too; the round
+/// stops after `LATER_IN_A_ROW` such answers in a row. Returns how many went out and whether to
+/// retry.
 pub fn send_pending(root: &Path, unit: &Unit, post: &mut dyn FnMut(&str, &str, &str) -> Option<u16>) -> (usize, bool) {
     let Some(dsn) = dsn(root) else { return (0, false) };
     let consent = consent(root);
-    let mut sent = 0;
+    let (mut sent, mut retry, mut later) = (0, false, 0);
     for (path, r) in pending(root) {
         if r.kind != Kind::Feedback && consent.crashes != Some(true) {
             let _ = std::fs::remove_file(&path);
             continue;
         }
         let body = envelope(&r, &unit_id(root), unit);
-        match answer(post(&dsn.url(), &dsn.auth(), &body)) {
+        let status = post(&dsn.url(), &dsn.auth(), &body);
+        match answer(status) {
             Answer::Sent => {
                 mark_sent(root, &path, &r);
                 sent += 1;
+                later = 0;
             }
             Answer::Refused => {
                 let _ = std::fs::remove_file(&path);
+                later = 0;
             }
-            Answer::Later => return (sent, true),
+            Answer::Later => {
+                retry = true;
+                later += 1;
+                if matches!(status, None | Some(429)) || later >= LATER_IN_A_ROW {
+                    break;
+                }
+            }
         }
     }
-    (sent, false)
+    (sent, retry)
 }
 
 // ------------------------------------------------------------------ small things
@@ -705,6 +722,46 @@ mod tests {
         });
         assert_eq!((sent, retry), (1, false));
         assert!(pending(&root).is_empty());
+    }
+
+    #[test]
+    fn one_report_the_server_keeps_refusing_does_not_hold_back_the_later_ones() {
+        let root = tmp("stuck");
+        std::fs::write(root.join("live/report.dsn"), "https://k@example.invalid/1\n").unwrap();
+        set_crashes(&root, true).unwrap();
+        queue(&root, &crash("SIGSEGV")).unwrap().unwrap();
+        queue(&root, &crash("SIGBUS")).unwrap().unwrap();
+        queue(&root, &Report::new(Kind::Feedback, "mpc-ui", "hi")).unwrap().unwrap();
+        // The server answers 500 to the oldest report every time, and takes the others.
+        for code in [500, 401, 403] {
+            let (sent, retry) = send_pending(&root, &Unit::default(), &mut |_, _, body| Some(if body.contains("SIGSEGV") { code } else { 200 }));
+            let left = pending(&root);
+            assert_eq!((left.len(), left[0].1.what.as_str()), (1, "SIGSEGV"), "after a {code}");
+            assert!(retry, "the report that was not taken is tried again later");
+            if code == 500 {
+                assert_eq!(sent, 2, "the crash and the feedback behind it went out");
+                queue(&root, &Report::new(Kind::Feedback, "mpc-ui", "more")).unwrap().unwrap();
+            }
+        }
+        assert_eq!(pending(&root).len(), 1);
+        // A server that is down answers every report alike: the round stops after three in a
+        // row, and everything is kept.
+        for what in ["a", "b", "c", "d"] {
+            queue(&root, &crash(what)).unwrap().unwrap();
+        }
+        let mut posts = 0;
+        let (sent, retry) = send_pending(&root, &Unit::default(), &mut |_, _, _| {
+            posts += 1;
+            Some(503)
+        });
+        assert_eq!((sent, retry, posts, pending(&root).len()), (0, true, LATER_IN_A_ROW, 5));
+        // Rate limited: nothing more is asked in this round.
+        let mut posts = 0;
+        let (sent, retry) = send_pending(&root, &Unit::default(), &mut |_, _, _| {
+            posts += 1;
+            Some(429)
+        });
+        assert_eq!((sent, retry, posts, pending(&root).len()), (0, true, 1, 5));
     }
 
     #[test]

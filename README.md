@@ -22,6 +22,10 @@ You need Rust (stable), and for the MPC build `cargo-zigbuild` and zig (`pip ins
 `docs/EXTENSIONS.md` describes how Live OS talks to setlist sources, importers, device tables and plugin
 panels through files and commands.
 
+## Support
+
+Live OS is free. If it is useful to you, you can buy the maker a coffee: https://buymeacoffee.com/simonflore
+
 ## Licence
 
 Copyright (C) 2026 Gigmeister. GNU General Public License, version 3 or later (`LICENSE`). Third-party notices: `THIRD-PARTY.md`.

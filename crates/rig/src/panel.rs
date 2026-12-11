@@ -22,6 +22,28 @@
 //!   "knobs": ["Volume", "Timbre", "KB Touch", "Dyn Comp"]
 //! }
 //! ```
+//!
+//! - `prefixes`: what the panel asks `params` for; `{layer}` is the layer the device plays.
+//!   Parameters under such a prefix go by their `field`, others by their whole name.
+//! - `list`: a `catalog` kind to pick sounds from on the first tab; `when` limits it to a
+//!   parameter value (`{"field": "Osc Type", "is": 4}`).
+//! - `first` and `tabs`: items in order. Types: `one` (by the parameter's type), `choice`
+//!   (`cols`), `switches` (`fields` as `[field, label]`, `cols`), `steps`, `off_or_choice` (`on`,
+//!   `choice`), `slider`, `knob` (on the Q-Links row only), and on the first tab only `drawbars`
+//!   (`bars` as `[field, label, tone]`) and `oscillator` (`type_field`, `category`, `wave`,
+//!   `ctrl`, from the `osc` answer).
+//! - `knobs` per tab: the Q-Links' four fields, page by page; a tab without them gets the
+//!   top-level four.
+//! - What the plugin has and no item names lands on a MORE tab.
+//!
+//! Signal-flow layout (2026-12-10): when any tab has `at` (`[lane, column]`), the panel draws no
+//! tab row and its tabs become tiles on a map. Lane 0 is the audio path, left to right; lane 1
+//! holds what modulates or joins it. `routes` (`[choice, tab]` pairs) wires a tile to where a
+//! choice sends it (an LFO set to "Filter" into FILTER). `graphic` names what the tab's display
+//! draws live from its parameters (`osc`, `env`, `filter`, `lfo`, `pitch`, `arp`, `out`,
+//! `drawbars`, `keys`, `perc`, `vibrato`, `rotary`, `list`, `touch`, `release`, `eq`, `comp`;
+//! their fields are on [`Graphic`], the drawing in `ui::s4draw`). A map has no tab row, so every
+//! parameter must sit on a tab with a tile. The stand-in panels are in `crates/rig/panels/`.
 
 use std::path::Path;
 

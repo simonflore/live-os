@@ -28,7 +28,9 @@ impl Brain {
             self.morph_moved(sounds::MorphSource::Expression, self.expression);
             if let Some((layers, slots)) = self.cur_layers() {
                 for (l, &s) in layers.iter().zip(slots) {
-                    if l.expression.is_some() {
+                    // A layer with no slot of its own (no plugin, or one that did not start)
+                    // has no trim to set: `NO_SLOT` is a real slot's number in the engine.
+                    if l.expression.is_some() && s != NO_SLOT {
                         o.render(ToRender::Trim { slot: s as u8, gain: l.expression_gain(self.expression) });
                     }
                 }

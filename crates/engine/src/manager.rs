@@ -116,6 +116,9 @@ struct Managed {
     /// Times of the automatic restarts within the last `LOOP_WINDOW`.
     recent: VecDeque<Instant>,
     restarts: u32,
+    /// The core the balancer moved the host to (`move_to`), in place of its spec's. Kept apart
+    /// from the spec, so a brain that starts again still finds the slot running its spec.
+    cpu: Option<usize>,
     /// Why `check` last found the host dead ("killed by signal 11", "stalled"), for the log.
     died: Option<String>,
 }
@@ -239,6 +242,7 @@ impl HostManager {
             busy_since: None,
             load_timeouts: 0,
             stopped: false,
+            cpu: None,
             recent: VecDeque::new(),
             restarts: 0,
             died: None,
@@ -273,6 +277,7 @@ impl HostManager {
             busy_since: None,
             load_timeouts: 0,
             stopped: true,
+            cpu: None,
             recent: VecDeque::new(),
             restarts: 0,
             died: None,
@@ -558,7 +563,24 @@ impl HostManager {
 
     /// The CPU the slot's host is pinned to (None: unpinned, or not real-time).
     pub fn cpu(&self, slot: SlotId) -> Option<usize> {
-        self.spec(slot).and_then(|s| s.rt).and_then(|r| r.cpu)
+        let i = self.index(slot)?;
+        let rt = self.slots[i].spec.rt?;
+        self.slots[i].cpu.or(rt.cpu)
+    }
+
+    /// Moves the slot's real-time host to `cpu`: its audio thread now (the threads pinned to the
+    /// core it had), and the hosts it starts later. False when the slot has no real-time host
+    /// on a core, or the move failed.
+    pub fn move_to(&mut self, slot: SlotId, cpu: usize) -> bool {
+        let Some(old) = self.cpu(slot) else { return false };
+        let Some(i) = self.index(slot) else { return false };
+        self.slots[i].cpu = Some(cpu);
+        if old == cpu {
+            return true;
+        }
+        let moved = self.pid(slot).is_some_and(|pid| common::rt::repin(pid, old, cpu));
+        self.note(i, &format!("moved from CPU {old} to CPU {cpu}{}", if moved { "" } else { " (for its next start)" }));
+        moved
     }
 
     fn index(&self, slot: SlotId) -> Option<usize> {
@@ -649,7 +671,11 @@ fn slot_path(base: &Path, id: SlotId, ext: &str) -> PathBuf {
 /// `slot-<n>.log` (rotated first if it is over `LOG_CAP`).
 fn spawn(base: &Path, vsthost: &Path, m: &mut Managed) -> io::Result<()> {
     let (shm, json, log) = (slot_path(base, m.id, "shm"), slot_path(base, m.id, "json"), slot_path(base, m.id, "log"));
-    let text = serde_json::to_vec(&m.spec).map_err(io::Error::other)?;
+    let mut spec = m.spec.clone();
+    if let (Some(rt), Some(c)) = (spec.rt.as_mut(), m.cpu) {
+        rt.cpu = Some(c);
+    }
+    let text = serde_json::to_vec(&spec).map_err(io::Error::other)?;
     std::fs::write(&json, text)?;
     rotate_log(&log);
     let log = OpenOptions::new().create(true).append(true).open(log)?;
@@ -706,6 +732,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         (HostManager::new(&dir, Path::new("/nonexistent/vsthost"), 64), dir)
+    }
+
+    /// A host the balancer moved starts again on its new core, and the slot still counts as
+    /// running its spec (a brain starting again does not restart it).
+    #[test]
+    fn a_moved_host_keeps_its_core_across_a_restart() {
+        let (mut m, dir) = manager("moved");
+        let (slot, _side) = m.add_idle(64).unwrap();
+        let spec = HostSpec { plugin: PathBuf::from("/p/organ.so"), state: PluginState::default(), block: 64, rt: Some(hostlink::spec::RtSpec { cpu: Some(4), prio: 75 }) };
+        m.assign(slot, spec.clone());
+        assert_eq!(m.cpu(slot), Some(4));
+        m.move_to(slot, 6);
+        assert_eq!(m.cpu(slot), Some(6));
+        m.restart(slot);
+        let written: HostSpec = serde_json::from_slice(&std::fs::read(HostManager::slot_file(&dir, slot, "json")).unwrap()).unwrap();
+        assert_eq!(written.rt.unwrap().cpu, Some(6));
+        assert_eq!(m.spec(slot), Some(&spec), "the slot's spec is the brain's, unchanged");
     }
 
     fn push_ns(m: &HostManager, slot: SlotId, ns: u64) {

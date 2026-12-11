@@ -30,7 +30,7 @@ play_notes to hear the result, undo to take an edit back. Edits apply to the ste
 save_mode: auto writes them two seconds later like a screen edit; manual waits for save; locked (playing live) never saves, \
 refuses save and preset writes, and drops a song's edits once the set moves to another song. goto moves the whole MPC to another step (what the \
 keybed plays changes), so ask before using it while the player may be playing. set_plugin cannot be undone.\n\
-Beyond the sounds: set_arp (arpeggiator, list_arp_patterns), set_morph (wheel, aftertouch, pedal or Q-Link sweeps), set_perform_knob (what the Perform \
+Beyond the sounds: set_arp (arpeggiator, list_arp_patterns), set_scale_lock (wrong keys play scale or chord notes), set_morph (wheel, aftertouch, pedal or Q-Link sweeps), set_perform_knob (what the Perform \
 Q-Links turn), set_step (scenes I/II, which step's sounds play), set_song (transpose, timing, swing), MIDI out layers (add_midi_out, set_midi_out), \
 midi_status/set_midi/set_patch (device roles, Follow PC and its program-change table), list_device_sounds/pick_device_sound (a device's pianos and samples) \
 and set_settings (master EQ, limiter, line in, clock, scenes). play_scene, set_settings and the MIDI table act on the whole MPC: say what you change.";
@@ -293,6 +293,23 @@ remove takes the arp away. One undo takes back the whole call.",
             true,
         ),
         t(
+            "set_scale_lock",
+            "A sound's scale lock on the current step (heard at once, saved with the step; get_step shows scale_lock and lock_plays): keys outside the scale play the nearest scale note \
+before the sound hears them, so nothing wrong sounds; the split goes by the key pressed. Gives the sound a lock when it has none. settings: only the fields to change: \
+mode (scale; chord: only the notes of the chord held on other sounds; chord_scale: chord notes plus scale notes between), key_from (song: the setlist key, else the key heard; \
+detected: the key heard (set_settings chord_detect); fixed: tonic 0..11 (0 = C) and minor), scale (key: the key's own major or natural minor; major, minor, dorian, mixolydian, \
+harmonic_minor, penta_major, penta_minor, blues), wrong (nearest, up, mute), white_keys (the white keys play the scale from C = tonic, black keys nothing). remove takes it off.",
+            schema(
+                props(vec![
+                    ("layer", int("The sound's place in the current step.")),
+                    ("settings", json!({ "type": "object", "description": "Scale lock fields to change." })),
+                    ("remove", json!({ "type": "boolean" })),
+                ]),
+                &["layer"],
+            ),
+            true,
+        ),
+        t(
             "set_morph",
             "A morph: a source sweeps a parameter between two values (0..1), as on a stage keyboard. source: wheel, aftertouch, pedal (expression), q1..q4 (a Perform Q-Link with no parameter of its own), \
 or cc<port>.<controller> for a USB controller's knob (port from midi_status). from: the value with the source at rest (left out: the parameter's value now, or the morph's start when it exists); \
@@ -318,13 +335,15 @@ to: with the source at full. Several sources on one parameter add up. Aim with l
             "set_step",
             "The current step's structure. scene_ii true gives the step a scene II (a copy of scene I; then set_sound scene says which sounds play on which), false takes it away. \
 play_scene 1 or 2 switches scenes as the scene pedal does (what is heard changes; not saved). own true gives the step its own copy of the sounds it borrows; \
-own false makes it play the nearest earlier step's sounds again and drops its own; same_as plays another step's sounds (index in the song's steps). Scenes need set_settings scenes on. Not undoable: set it back with this tool.",
+own false makes it play the nearest earlier step's sounds again and drops its own; same_as plays another step's sounds (index in the song's steps). tempo: song (the song's tempo), follow (the drummer's, all the step long) \
+or catch (listens until it locks, then holds it); later steps inherit it; get_step shows it, status shows follow and tempo_followed. Scenes need set_settings scenes on. Not undoable: set it back with this tool.",
             schema(
                 props(vec![
                     ("scene_ii", json!({ "type": "boolean" })),
                     ("play_scene", int("1 or 2.")),
                     ("own", json!({ "type": "boolean" })),
                     ("same_as", int("A step index of the current song.")),
+                    ("tempo", json!({ "type": "string", "enum": ["song", "follow", "catch"] })),
                 ]),
                 &[],
             ),
@@ -405,7 +424,8 @@ A step that has a row gets it changed. Any controller or setlist app can then ca
         t("pick_device_sound", "A device sound plays piano or sample `item` (an id from list_device_sounds); one not installed is fetched first (it may take a while; status shows it).", schema(props(vec![("layer", int("The sound's place.")), ("item", json!({ "type": "string", "description": "The id list_device_sounds gives." }))]), &["layer", "item"]), true),
         t(
             "set_settings",
-            "Global settings (status shows them): master EQ (eq_low_db, eq_mid_db, eq_high_db), limiter, line_db (the line in, -40..12), clock_out (MIDI clock to MIDI OUT), scenes (scene I and II per step in use).",
+            "Global settings (status shows them): master EQ (eq_low_db, eq_mid_db, eq_high_db), limiter, line_db (the line in, -40..12), clock_out (MIDI clock to MIDI OUT), scenes (scene I and II per step in use), chord_detect (the chord held and the key heard, from the notes played: status shows heard_key and chord), \
+tempo_source (where a step that follows the tempo listens: line, line_left, line_right or midi_clock).",
             schema(
                 props(vec![
                     ("eq_low_db", num("dB.")),
@@ -415,6 +435,8 @@ A step that has a row gets it changed. Any controller or setlist app can then ca
                     ("line_db", num("dB, -40..12.")),
                     ("clock_out", json!({ "type": "boolean" })),
                     ("scenes", json!({ "type": "boolean" })),
+                    ("chord_detect", json!({ "type": "boolean", "description": "Chord and key detection from the notes played." })),
+                    ("tempo_source", json!({ "type": "string", "enum": ["line", "line_left", "line_right", "midi_clock"] })),
                 ]),
                 &[],
             ),
@@ -524,6 +546,7 @@ pub fn question(name: &str, args: &Value, read_only: bool) -> Result<Value, Stri
         "delete_preset" => pass("delete_preset", &["kind", "name"]),
         "list_arp_patterns" => json!({ "ask": "arp_patterns" }),
         "set_arp" => pass("set_arp", &["layer", "pattern", "settings", "remove"]),
+        "set_scale_lock" => pass("set_scale_lock", &["layer", "settings", "remove"]),
         "set_morph" => {
             let mut q = pass("set_morph", &["source", "param", "from", "to"]);
             q["target"] = target_of(a)?;
@@ -534,7 +557,7 @@ pub fn question(name: &str, args: &Value, read_only: bool) -> Result<Value, Stri
             q["target"] = target_of(a)?;
             q
         }
-        "set_step" => pass("set_step", &["scene_ii", "play_scene", "own", "same_as"]),
+        "set_step" => pass("set_step", &["scene_ii", "play_scene", "own", "same_as", "tempo"]),
         "set_song" => pass("set_song", &["transpose", "timing", "swing"]),
         "set_perform_knob" => pass("set_perform_knob", &["knob", "layer", "param", "name", "keep"]),
         "add_midi_out" => json!({ "ask": "add_midi_out" }),
@@ -545,7 +568,7 @@ pub fn question(name: &str, args: &Value, read_only: bool) -> Result<Value, Stri
         "remove_patch" => pass("remove_patch", &["row"]),
         "list_device_sounds" => pass("device_sounds", &["layer", "category"]),
         "pick_device_sound" => pass("pick_device_sound", &["layer", "item"]),
-        "set_settings" => pass("set_settings", &["eq_low_db", "eq_mid_db", "eq_high_db", "limiter", "line_db", "clock_out", "scenes"]),
+        "set_settings" => pass("set_settings", &["eq_low_db", "eq_mid_db", "eq_high_db", "limiter", "line_db", "clock_out", "scenes", "chord_detect", "tempo_source"]),
         "save" => json!({ "ask": "save" }),
         "undo" => json!({ "ask": "undo" }),
         _ => return Err(format!("No tool {name}")),

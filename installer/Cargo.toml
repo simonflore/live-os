@@ -1,0 +1,20 @@
+[package]
+name = "liveos-installer"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+description = "Live OS Installer: installs Live OS on an MPC from a Mac or a Windows PC, with a window instead of a terminal"
+
+# Its own workspace: the window library is for Mac and Windows only, and stays out of the MPC build.
+[workspace]
+
+[[bin]]
+name = "liveos-installer"
+path = "src/main.rs"
+
+[dependencies]
+update = { path = "../crates/update" }
+eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+russh = { version = "0.54", default-features = false, features = ["ring", "rsa", "flate2"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync"] }

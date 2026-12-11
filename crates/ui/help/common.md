@@ -3,7 +3,13 @@ lead: The top bar and the footer, the same on every screen.
 
 ## The top bar
 area: 24 8 1110 56
-The song, then its key, tempo and meter in one readout (TAP in amber when you tapped a tempo). An orange capsule shows up only when something needs a look: the set (not synced), the engine (dropouts, or OFF) or MIDI (MISSING when a sound needs a device that isn't plugged in, K→AUX when the keys play the aux part). OUT shows the main output; LIM in red while the limiter works hard. The ? key opens this help; Settings can hide it.
+The song, then its key, tempo and meter in one readout (TAP in amber when you tapped a tempo). CHORDS on: the chord held, and a key heard in amber. An orange capsule shows up only when something needs a look: the set (not synced), the engine (dropouts, or OFF) or MIDI (MISSING when a sound needs a device that isn't plugged in, K→AUX when the keys play the aux part). OUT shows the main output; LIM in red while the limiter works hard. The ? key opens this help.
+
+## Tempo
+area: 810 12 120 48
+hands: TAP TEMPO
+Tap the tempo to set this step: [BPM] the song's tempo, [FOL] follows the drummer all the step long, [HLD] listens until it locks, then holds that tempo. Following, the tempo shows in green with a lamp: blinking while it listens, lit once locked, dim while a fill or break holds the tempo. Arps, parts, MIDI clock and delays follow it. TAP TEMPO corrects it. Settings says where it listens.
+try: Tap the tempo until it says FOL, and play along.
 
 ## Keys main or aux
 area: 566 12 112 48

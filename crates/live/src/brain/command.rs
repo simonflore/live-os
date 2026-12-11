@@ -145,6 +145,7 @@ impl Brain {
             Cmd::AddMidiOut => self.add_midi_out(h, o),
             Cmd::MidiLayer { field, delta } => self.midi_layer(&field, delta, o),
             Cmd::ArpEdit { field, delta } => self.arp_edit(&field, delta, o),
+            Cmd::ScaleEdit { field, delta } => self.scale_edit(&field, delta, o),
             Cmd::MidiRole { device, role } => self.midi_role(&device, &role, o),
             Cmd::MidiPanic { device } => self.midi_device_panic(&device, o),
             Cmd::DeviceShape { device, field, delta } => self.device_shape(&device, &field, delta, o),
@@ -304,6 +305,22 @@ impl Brain {
                 self.changed = true;
             }
             Cmd::ClockOut { on } => self.set_clock_out(on, o),
+            Cmd::FootswitchReversed { on } => self.set_footswitch_reversed(on, o),
+            Cmd::ChordDetect { on } => self.set_chord_detect(on, o),
+            Cmd::StepTempo { mode } => {
+                let all = sounds::StepTempo::ALL;
+                let next = all[(all.iter().position(|&t| t == self.step_tempo()).unwrap_or(0) + 1) % all.len()];
+                if let Some(t) = if mode == "next" { Some(next) } else { sounds::StepTempo::parse(&mode) } {
+                    self.set_step_tempo(t);
+                }
+            }
+            Cmd::TempoSource { source } => {
+                let all = sounds::TempoSource::ALL;
+                let next = all[(all.iter().position(|&t| t == self.tempo_source).unwrap_or(0) + 1) % all.len()];
+                if let Some(t) = if source == "next" { Some(next) } else { sounds::TempoSource::parse(&source) } {
+                    self.set_tempo_source(t);
+                }
+            }
             Cmd::KeybedAux => self.keybed_swap(o),
             Cmd::KeybedOctave { delta } => {
                 // C3..C6 moved stays on 0..127: four down reaches C-1, three up C9.

@@ -72,6 +72,14 @@ impl Transport {
         self.beat = (bar as f64 - 1.0) * self.bar_beats + frac;
     }
 
+    /// Moves the position this many beats, ahead or back (tempo following: onto the drummer's
+    /// beat, a little at a time).
+    pub fn nudge(&mut self, beats: f64) {
+        if beats.is_finite() {
+            self.beat += beats.clamp(-0.25, 0.25);
+        }
+    }
+
     pub fn running(&self) -> bool {
         self.running
     }
@@ -205,5 +213,17 @@ mod tests {
         t.advance(6000); // a quarter of a beat
         t.jump_to_bar(9);
         assert!((t.beat() - 32.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_nudge_moves_the_position_a_little() {
+        let mut t = Transport::new(SR);
+        t.start(0);
+        t.nudge(0.02);
+        assert!((t.beat() - 0.02).abs() < 1e-9);
+        t.nudge(-5.0);
+        assert!((t.beat() + 0.23).abs() < 1e-9, "at most a quarter beat at a time");
+        t.nudge(f64::NAN);
+        assert!((t.beat() + 0.23).abs() < 1e-9);
     }
 }

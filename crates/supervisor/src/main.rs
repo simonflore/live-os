@@ -135,6 +135,8 @@ impl Ui {
 }
 
 fn run(cfg: &Config, stock_cmd: &str, poweroff_cmd: &str) -> ExitCode {
+    // A healthy mark from an earlier run must not vouch for this one.
+    let _ = std::fs::remove_file(healthy_file());
     let mut ui = Ui::new(cfg.ui.clone());
     // Akai's kernel panics (and reboots 3 s later) when memory runs out. Seen 9 Dec: the MPC
     // rebooted on a song change. While Live OS runs the kernel stops a process instead, a plugin
@@ -155,6 +157,28 @@ fn run(cfg: &Config, stock_cmd: &str, poweroff_cmd: &str) -> ExitCode {
 }
 
 const PANIC_ON_OOM: &str = "/proc/sys/vm/panic_on_oom";
+
+fn healthy_file() -> std::path::PathBuf {
+    common::reports::run_dir().join(policy::HEALTHY_FILE)
+}
+
+/// `policy::healthy`; `LIVEOS_HEALTHY_AFTER_MS` shortens both times (tests only).
+fn healthy_now(mode: Mode, engine_up: Duration, has_ui: bool, ui_up: Option<Duration>) -> bool {
+    match std::env::var("LIVEOS_HEALTHY_AFTER_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        Some(ms) => policy::healthy_after(mode, engine_up, has_ui, ui_up, Duration::from_millis(ms), Duration::from_millis(ms)),
+        None => policy::healthy(mode, engine_up, has_ui, ui_up),
+    }
+}
+
+/// Says the start is healthy, once (`policy::healthy`): an update waits for this file.
+fn mark_healthy() {
+    let f = healthy_file();
+    let _ = std::fs::create_dir_all(f.parent().unwrap_or(Path::new("/")));
+    match std::fs::write(&f, format!("{}\n", std::process::id())) {
+        Ok(()) => log("healthy: normal mode and the screen are up"),
+        Err(e) => log(&format!("cannot mark the start healthy: {e}")),
+    }
+}
 
 /// Sets `path` (vm.panic_on_oom) to 0; the value it had, when it was another.
 fn no_panic_on_oom(path: &Path) -> Option<String> {
@@ -194,7 +218,7 @@ fn run_engine(cfg: &Config, stock_cmd: &str, poweroff_cmd: &str, ui: &mut Option
         let (exit, pid, hung) = match spawn(cfg.argv(mode), mode, cfg.watchdog.as_ref().map(|(_, f)| f.as_path())) {
             Ok(child) => {
                 let pid = child.id();
-                match wait(child, ui, cfg.watchdog.as_ref()) {
+                match wait(child, mode, ui, cfg.watchdog.as_ref()) {
                     Some((exit, hung)) => (exit, Some(pid), hung),
                     None => {
                         log("stopped");
@@ -217,6 +241,10 @@ fn run_engine(cfg: &Config, stock_cmd: &str, poweroff_cmd: &str, ui: &mut Option
             Action::ToStock => return Err(Then::Stock(stock_cmd.to_string())),
             Action::PowerOff => return Err(Then::PowerOff(poweroff_cmd.to_string())),
             Action::Restart { mode: next, after } => {
+                // Any restart takes the healthy mark away (it comes back once the new run has been
+                // up long enough): an update that crashes now and then, slower than the crash-loop
+                // window, must still be seen as broken by live-update.sh. Safe mode never marks.
+                let _ = std::fs::remove_file(healthy_file());
                 if next != mode {
                     log(&format!("entering {}", name(next)));
                 }
@@ -277,12 +305,21 @@ fn spawn(argv: &[String], mode: Mode, heartbeat: Option<&Path>) -> std::io::Resu
 
 /// Waits for the child. `None` when a SIGTERM arrived: the child has been stopped then. The bool
 /// says the watchdog killed it for hanging.
-fn wait(mut child: Child, ui: &mut Option<Ui>, watchdog: Option<&(Duration, std::path::PathBuf)>) -> Option<(Exit, bool)> {
+fn wait(mut child: Child, mode: Mode, ui: &mut Option<Ui>, watchdog: Option<&(Duration, std::path::PathBuf)>) -> Option<(Exit, bool)> {
     let mut hung = false;
+    let spawned = Instant::now();
+    let mut said_healthy = healthy_file().exists();
     let mut dog = watchdog.map(|(limit, file)| (supervisor::watchdog::Watchdog::new(*limit), file));
     loop {
         if let Some(u) = ui.as_mut() {
             u.poll();
+        }
+        if !said_healthy {
+            let ui_up = ui.as_ref().and_then(|u| u.child.as_ref().map(|_| u.started.elapsed()));
+            if healthy_now(mode, spawned.elapsed(), ui.is_some(), ui_up) {
+                mark_healthy();
+                said_healthy = true;
+            }
         }
         if let Some((dog, file)) = dog.as_mut() {
             if dog.hung(std::fs::read_to_string(&**file).ok(), Instant::now()) {

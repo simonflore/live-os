@@ -11,7 +11,7 @@
 use super::*;
 
 /// Says the file is ours and which layout it has; raise it with any change to `Shared`.
-const MAGIC: u64 = 0x4c49_5645_4c4e_4b03; // "LIVELNK", layout 3: brain beat and engine stats
+const MAGIC: u64 = 0x4c49_5645_4c4e_4b04; // "LIVELNK", layout 4: the footswitch's polarity
 
 /// What a plugin slot is doing, for `Hosts::status`, kept up by the engine's ticker.
 pub(super) const ST_EMPTY: u8 = 0;
@@ -47,6 +47,9 @@ pub(super) struct Shared {
     pub(super) brain_beat: std::sync::atomic::AtomicU64,
     /// The brain has done its start and runs its loop; the keeper clears it before each start.
     pub(super) brain_ready: AtomicBool,
+    /// The footswitch reads the wrong way round: the brain's setting
+    /// (`sounds::Global::footswitch_reversed`), read by the engine for each footswitch message.
+    pub(super) footswitch_reversed: AtomicBool,
     /// The engine stats (`stats::publish`), kept up by the ticker.
     pub(super) stats: HostStats,
 }
@@ -102,6 +105,7 @@ impl Shared {
             at!((*p).brains).write(AtomicU32::new(0));
             at!((*p).brain_beat).write(std::sync::atomic::AtomicU64::new(0));
             at!((*p).brain_ready).write(AtomicBool::new(false));
+            at!((*p).footswitch_reversed).write(AtomicBool::new(false));
             at!((*p).stats).write(HostStats {
                 cpu: std::array::from_fn(|_| AtomicU8::new(CPU_NONE)),
                 peak_us: std::array::from_fn(|_| AtomicU32::new(0)),

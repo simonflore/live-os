@@ -141,6 +141,7 @@ fn brain_run(args: Args, base: PathBuf, parent: libc::pid_t) -> Result<u8, Strin
     let (mut line, mut outp, mut limit, mut load) = (0f32, 0f32, 0f32, 0f32);
     let (mut mix, mut fx) = (0f32, [0f32; 2]);
     let mut analyzer = engine::spectrum::Analyzer::new(SAMPLE_RATE as f32);
+    let (mut line_buf, mut line_odd): (Vec<f32>, Option<f32>) = (Vec::with_capacity(8192), None);
     // Its start is done: a death from here on is no longer a death in the start.
     sh.brain_ready.store(true, Ordering::Relaxed);
     while !stop.load(Ordering::Relaxed) {
@@ -222,6 +223,23 @@ fn brain_run(args: Args, base: PathBuf, parent: libc::pid_t) -> Result<u8, Strin
             let rx: [u32; MAX_PORTS] = std::array::from_fn(|i| meters.port_rx[i].swap(0, Ordering::Relaxed));
             let tx: [bool; MAX_PORTS] = std::array::from_fn(|i| meters.port_tx[i].swap(false, Ordering::Relaxed));
             brain.set_port_activity(&rx, &tx);
+            brain.set_keys_down([meters.keys[0].load(Ordering::Relaxed), meters.keys[1].load(Ordering::Relaxed)]);
+            brain.harmony_tick(&mut out);
+            // Tempo following: the line in the render loop left (always drained), MIDI clock in.
+            // (Left and right in turn: a left whose right is not in yet waits for the next tick.)
+            line_buf.clear();
+            line_buf.extend(line_odd.take());
+            while let Some(x) = meters.line_dec.pop() {
+                line_buf.push(x);
+            }
+            if line_buf.len() % 2 == 1 {
+                line_odd = line_buf.pop();
+            }
+            let count = meters.dec_count.load(Ordering::Relaxed);
+            let at = f64::from_bits(meters.dec_beat.load(Ordering::Relaxed));
+            let fin = live::brain::FollowInput { line: &line_buf, count, beat: at.is_finite().then_some(at), clock: clock_in_bpm() };
+            brain.follow_tick(fin, &mut hosts, &mut out, now);
+            meters.listen.store(brain.listening(), Ordering::Relaxed);
             let seq = meters.seq.load(Ordering::Relaxed);
             let reports: [u32; rig::parts::MAX_PARTS] = std::array::from_fn(|i| meters.parts[i].load(Ordering::Relaxed));
             brain.set_parts_meters(&reports, f64::from_bits(meters.beat.load(Ordering::Relaxed)), seq & 1 != 0, seq & 2 != 0);

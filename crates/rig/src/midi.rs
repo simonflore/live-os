@@ -68,7 +68,7 @@ pub struct DeviceRoles {
     pub roles: Vec<Role>,
     #[serde(default, skip_serializing_if = "Shape::is_default")]
     pub shape: Shape,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "known")]
     pub maps: Vec<ControlMap>,
 }
 
@@ -90,7 +90,7 @@ fn known_roles<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Role>, D::E
 
 /// A keyboard's touch, for every sound it plays (the layers keep their own curve on top).
 /// Ours, 2026-12-10: Fixed plays every note at `FIXED_VELOCITY`, for organ-style playing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Touch {
     Soft,
@@ -127,6 +127,33 @@ impl Touch {
     }
 }
 
+/// A touch a later version added reads as Normal (logged), so the rest of global.json loads.
+impl<'de> Deserialize<'de> for Touch {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Touch, D::Error> {
+        let n = String::deserialize(d)?;
+        Ok(Touch::from_name(&n).unwrap_or_else(|| {
+            eprintln!("touch {n:?} is not known to this version, Normal instead");
+            Touch::Normal
+        }))
+    }
+}
+
+/// The entries of a list in global.json that this version can read: an entry naming something
+/// a later version added (a control target, a pedal action) is left out and logged, so the rest
+/// loads. Saving again drops it. Ours, 2026-12-11.
+pub(crate) fn known<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> Result<Vec<T>, D::Error> {
+    Ok(Vec::<serde_json::Value>::deserialize(d)?
+        .into_iter()
+        .filter_map(|v| match serde_json::from_value::<T>(v.clone()) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                eprintln!("left out of global.json, not known to this version ({e}): {v}");
+                None
+            }
+        })
+        .collect())
+}
+
 /// How a device's MIDI comes in and what it is sent (the device sheet on the Rig page).
 /// Ours, 2026-12-10: a big keyboard's octave and touch, a sustain pedal's polarity and whether
 /// it is a switch or half-damper, and whether a clock device follows start/stop.
@@ -143,15 +170,39 @@ pub struct Shape {
     /// Gets start, stop and continue with the clock; off: the clock alone, so a drum machine
     /// or delay follows the tempo without being started.
     pub transport: bool,
+    /// How many keys it has (`KEY_SIZES`), 0 not set: the screen's keyboards draw its range
+    /// for the sounds it plays (`Shape::key_range`). Ours, 2026-12-11.
+    pub keys: u8,
 }
+
+/// The key counts the device sheet offers (0: not set).
+pub const KEY_SIZES: [u8; 8] = [0, 25, 37, 49, 61, 73, 76, 88];
 
 impl Default for Shape {
     fn default() -> Shape {
-        Shape { transpose: 0, touch: Touch::Normal, sustain_invert: false, half_damper: true, transport: true }
+        Shape { transpose: 0, touch: Touch::Normal, sustain_invert: false, half_damper: true, transport: true, keys: 0 }
     }
 }
 
 impl Shape {
+    /// The notes its keys play, lowest and highest, after its transpose; None when its size is
+    /// not set. Reported: the usual layouts at their default octave (73 and 76 keys from E, as
+    /// on a typical 73-key stage piano; 88 from A0); a keyboard's own octave buttons are not seen.
+    pub fn key_range(&self) -> Option<(u8, u8)> {
+        let (lo, hi): (i16, i16) = match self.keys {
+            25 => (48, 72),
+            37 => (48, 84),
+            49 => (36, 84),
+            61 => (36, 96),
+            73 => (28, 100),
+            76 => (28, 103),
+            88 => (21, 108),
+            _ => return None,
+        };
+        let t = self.transpose as i16;
+        Some(((lo + t).clamp(0, 127) as u8, (hi + t).clamp(0, 127) as u8))
+    }
+
     pub fn is_default(&self) -> bool {
         *self == Shape::default()
     }
@@ -582,6 +633,19 @@ pub fn msg_len(status: u8) -> u8 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_keyboards_size_gives_its_range_moved_by_its_transpose() {
+        assert_eq!(Shape::default().key_range(), None, "not set");
+        let stage73 = Shape { keys: 73, ..Shape::default() };
+        assert_eq!(stage73.key_range(), Some((28, 100)), "E1 to E7");
+        assert_eq!(Shape { keys: 88, ..Shape::default() }.key_range(), Some((21, 108)));
+        assert_eq!(Shape { transpose: 12, ..stage73 }.key_range(), Some((40, 112)));
+        assert_eq!(Shape { transpose: -36, keys: 88, ..Shape::default() }.key_range(), Some((0, 72)), "clamped to MIDI");
+        let old: Shape = serde_json::from_str(r#"{"transpose":-12}"#).unwrap();
+        assert_eq!(old.keys, 0, "a profile saved before sizes reads as not set");
+    }
+
     use super::*;
 
     #[test]

@@ -22,8 +22,8 @@ import { SamplesSheet, SampleSource, SampleEntry, SliceItem, SampleEdit } from "
 import { S4Panel, S4Opt, S4Group, S4Bar, S4Slider, S4Row, S4Cell, S4Tile, S4Sect, S4Mark, S4Op, Lq, LqBack, LqCaption, LqPedal, LqAdd, LqKey, LqKnob } from "s4panel.slint";
 export { S4Opt, S4Group, S4Bar, S4Slider, S4Row, S4Cell }
 export { Pointer, Palette }
-import { SoundStep, MidiDevItem, MapItem, PatchItem, WifiNet, StepCell, Row, ChordItem, LayerItem, MorphItem, KnobItem, SectionChip, FxPedal, FxType, FxFamily, SendItem, PluginItem, PresetItem, PanelDraw, PanelZone, StoreItem } from "types.slint";
-export { SoundStep, MidiDevItem, MapItem, PatchItem, WifiNet, StepCell, Row, ChordItem, LayerItem, MorphItem, KnobItem, SectionChip, FxPedal, FxType, FxFamily, SendItem, PluginItem, PresetItem, PanelDraw, PanelZone, StoreItem }
+import { SoundStep, MidiDevItem, MapItem, PatchItem, WifiNet, StepCell, Row, ChordItem, LayerItem, MorphItem, KnobItem, SectionChip, FxPedal, FxType, FxFamily, SendItem, PluginItem, PresetItem, PanelDraw, PanelZone, StoreItem, SelKeys } from "types.slint";
+export { SoundStep, MidiDevItem, MapItem, PatchItem, WifiNet, StepCell, Row, ChordItem, LayerItem, MorphItem, KnobItem, SectionChip, FxPedal, FxType, FxFamily, SendItem, PluginItem, PresetItem, PanelDraw, PanelZone, StoreItem, SelKeys }
 import { Badge, KeyCap, Button, MidiField, IconButton, Keyboard, Swipe, Light, Meter, Knob, PerformTile, Keys, RowView, LayerRow, SendFader, FxRow } from "widgets.slint";
 
 export component App inherits Window {
@@ -55,10 +55,11 @@ export component App inherits Window {
         : root.wifi-open ? "wifi"
         : root.engine-open ? "engine"
         : root.setups-open ? "setups"
+        : root.updates-open ? "updates"
         : root.feedback-open ? "feedback"
         : root.midi-open ? (root.rig-tab == 1 ? "rig-pc" : root.rig-dev >= 0 && root.rig-dev < root.midi-devs.length ? "rig-device" : "rig")
         : root.same-open ? "same-as"
-        : root.rename-open ? "rename"
+        : root.rename-open ? (root.rename-layer < 0 ? "name" : "rename")
         : root.samples-open ? (root.samples-tab == 1 ? "samples-chop" : root.samples-tab == 2 ? "samples-clean" : root.samples-tab == 3 ? "samples-send" : "samples-import")
         : root.mixer-open ? "mixer"
         : root.fx-open ? (root.editing-rack >= 0 ? "chain" : "fx")
@@ -121,8 +122,18 @@ export component App inherits Window {
     in property <string> song;
     in property <string> medley;
     in property <string> key;
+    // Chord detection (Settings): on, the key heard, the chord held now or last.
+    in property <bool> chord-detect;
+    in property <string> heard-key;
+    in property <string> chord;
     in property <string> tempo;
     in property <string> tempo-tapped;
+    // Tempo following (2026-12-11): the step's setting ("song", "follow", "catch"), where the
+    // follower stands ("" off, "search", "lock", "hold"), the tempo followed, the source.
+    in property <string> step-tempo;
+    in property <string> follow;
+    in property <string> tempo-followed;
+    in property <string> tempo-source;
     in property <string> meter;
     in property <string> prev-name;
     in property <bool> prev-is-song;
@@ -225,6 +236,22 @@ export component App inherits Window {
     callback reports-new-unit();
     callback fb-send();
     callback fb-erase();
+    // Over-the-air updates (src/updates.rs, docs/updates.md). upd-state: "off" (this unit doesn't
+    // update itself; upd-line says why), "idle", "busy" (checking or downloading, upd-pct),
+    // "ready" (upd-version is downloaded and checked) or "installing" (Live OS is about to stop).
+    in-out property <bool> updates-open;
+    in-out property <bool> upd-confirm;
+    in property <string> upd-state: "off";
+    in property <string> upd-current;
+    in property <string> upd-line;
+    in property <string> upd-version;
+    in property <string> upd-notes;
+    in property <int> upd-pct;
+    in property <bool> upd-auto: true;
+    in property <string> upd-last;
+    callback upd-check();
+    callback upd-auto-set(bool);
+    callback upd-install();
     // Setups (src/setups.rs, docs/setups.md): the whole setup to the SD card and back.
     in-out property <bool> setups-open;
     in property <[SetupRow]> setups-rows;
@@ -250,6 +277,7 @@ export component App inherits Window {
     callback setups-erase();
     // MIDI clock out (Settings).
     in property <bool> clock-out;
+    in property <bool> footswitch-reversed;
     // How song edits are kept (rig::sounds::SaveMode): "auto", "manual" or "locked".
     in property <string> save-mode: "auto";
     property <bool> autosave: root.save-mode == "auto";
@@ -287,6 +315,17 @@ export component App inherits Window {
     in property <int> expr-heel: -30;
     in property <bool> sustain-on: true;
     in property <int> fade;
+    // The selected sound's scale lock (Touch page): on, how it reads now ("E minor"), and its
+    // settings as the row shows them. `lock-notes`: the pitch classes it lets through (bit 0 = C).
+    in property <bool> lock-has;
+    in property <string> lock-label;
+    in property <string> lock-key;
+    in property <string> lock-mode: "Off";
+    in property <string> lock-key-from: "Song";
+    in property <string> lock-scale;
+    in property <string> lock-wrong;
+    in property <bool> lock-white;
+    in property <int> lock-notes;
     // The selected sound's MIDI channel, 1-16; 0 the MPC's own keys (any channel).
     in property <int> midi-channel;
     // Who plays it ("MPC keys", "Aux", "MIDI ch 2"), the device its channel comes from, and
@@ -387,6 +426,11 @@ export component App inherits Window {
     in property <float> keybed-from: 0;
     in property <float> keybed-to: 1;
     in property <string> keybed-text;
+    // The first key's note (a C) on the keyboards that show every sound, the KEYS tab's own
+    // span, and per note 0..127 the keys held now.
+    in property <int> key-lo: 48;
+    in property <SelKeys> sel-keys: { lo: 48, count: 37, from: 0, to: 1, win-from: 0, win-to: 1 };
+    in property <[bool]> keys-down;
     property <int> stab: root.editing-insert ? 2 : root.sound-tab;
     in-out property <bool> pedals-open;
     // The FX sheet (reverb, delay, racks), apart from Settings.
@@ -592,6 +636,18 @@ export component App inherits Window {
     callback pick(int);
     callback sync();
     callback library-show();
+    // A Jam: a blank song right after the song playing (SHIFT + NEXT SEQ does the same).
+    callback jam();
+    // No setlist app: the sets are the MPC's own (SAVE on the Setlist page).
+    in property <bool> standalone;
+    // A USB stick or card is plugged in (the save sheet offers a copy there).
+    in property <bool> drive-on;
+    // The demo set, into the cache.
+    callback try-demo();
+    // The name sheet for something else than a sound: -1 a new song, -2 the set to save.
+    callback name-open(int, string);
+    // The save sheet's second key: save, and a copy as text on the stick or card.
+    callback save-export(string);
     callback library-pick-shelf(int);
     callback library-pick-letter(string);
     callback library-choose(int);
@@ -706,7 +762,9 @@ export component App inherits Window {
         property <bool> warn-engine: !root.engine-ok || root.engine-warn;
         property <bool> warn-midi: root.midi-missing != "" || root.keys-as-aux;
         property <int> warns: (warn-set ? 1 : 0) + (warn-engine ? 1 : 0) + (warn-midi ? 1 : 0);
-        property <length> readout-x: root.help-key ? 690px : 746px;
+        // Chord detection on: the readout grows left by the chord's cell.
+        property <length> chord-w: root.chord-detect ? 104px : 0px;
+        property <length> readout-x: (root.help-key ? 690px : 746px) - chord-w;
         property <length> status-w: warns * 96px + 8px;
         // KEYS MAIN / AUX: shown while there is something to swap (an aux sound in the step, the
         // keys on aux, a KEYS keyboard plugged in). A tap swaps, as 16 LEVELS does.
@@ -800,7 +858,7 @@ export component App inherits Window {
         Rectangle {
             x: readout-x;
             y: 12px;
-            width: 300px;
+            width: 300px + chord-w;
             height: 48px;
             border-radius: Shape.key;
             background: Palette.well;
@@ -817,7 +875,9 @@ export component App inherits Window {
                 width: 66px;
                 height: parent.height;
                 vertical-alignment: center;
-                text: root.key == "" ? "–" : root.key;
+                // The song's key; without one, the key heard (chord detection), in amber.
+                text: root.key != "" ? root.key : root.heard-key != "" ? root.heard-key : "–";
+                color: root.key == "" && root.heard-key != "" ? Palette.amber-ink : Palette.ink;
                 font-size: 28px;
                 overflow: elide;
             }
@@ -828,23 +888,42 @@ export component App inherits Window {
                 height: 24px;
                 background: Palette.border;
             }
-            // LED digits, the unlit segments faintly behind.
+            // LED digits, the unlit segments faintly behind. A step that follows the drummer
+            // shows the tempo followed, green while locked; its lamp blinks while it listens,
+            // is lit once locked and dim while a fill or break holds the tempo. A tap on the
+            // tempo steps the step's setting: song, follow, catch and hold.
+            property <bool> followed: root.follow != "" && root.tempo-followed != "";
             Readout {
                 x: 120px;
                 width: 76px;
                 height: parent.height;
                 horizontal-alignment: right;
-                text: root.tempo-tapped != "" ? root.tempo-tapped : root.tempo;
+                text: followed ? root.tempo-followed : root.tempo-tapped != "" ? root.tempo-tapped : root.tempo;
                 ghost: "888";
-                tone: root.tempo-tapped != "" ? Palette.amber-ink : Palette.ink;
+                tone: followed ? (root.follow == "lock" ? Palette.green : Palette.ink) : root.tempo-tapped != "" ? Palette.amber-ink : Palette.ink;
                 font-size: 24px;
             }
             Label {
                 x: 202px;
                 height: parent.height;
                 vertical-alignment: center;
-                text: root.tempo-tapped != "" ? "TAP" : "BPM";
-                color: root.tempo-tapped != "" ? Palette.amber-ink : Palette.muted;
+                text: root.step-tempo == "follow" ? "FOL" : root.step-tempo == "catch" ? "HLD" : root.tempo-tapped != "" ? "TAP" : "BPM";
+                color: root.follow != "" ? Palette.text2 : root.tempo-tapped != "" ? Palette.amber-ink : Palette.muted;
+            }
+            if root.follow != "": Rectangle {
+                x: 228px;
+                y: 9px;
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: root.follow == "hold" ? Palette.green.transparentize(65%) : Palette.green;
+                // Searching: blinks (the only time this readout animates).
+                opacity: root.follow == "search" ? (mod(animation-tick() / 1ms, 800) < 400 ? 1 : 0.15) : 1;
+            }
+            TouchArea {
+                x: 120px;
+                width: 120px;
+                clicked => { root.send("{\"cmd\":\"step_tempo\",\"mode\":\"next\"}"); }
             }
             Mono {
                 x: 242px;
@@ -855,6 +934,24 @@ export component App inherits Window {
                 font-size: 19px;
                 font-weight: 400;
                 color: Palette.text2;
+            }
+            // The chord held now or last (Settings > Chord detection).
+            if root.chord-detect: Rectangle {
+                x: 298px;
+                y: 12px;
+                width: 1px;
+                height: 24px;
+                background: Palette.border;
+            }
+            if root.chord-detect: Mono {
+                x: 306px;
+                width: chord-w - 12px;
+                height: parent.height;
+                vertical-alignment: center;
+                text: root.chord == "" ? "–" : root.chord;
+                font-size: root.chord.character-count > 5 ? 19px : 24px;
+                color: Palette.amber-ink;
+                overflow: elide;
             }
         }
         // Help: what the screen up now is, which key does what (Ours, 2026-12-10, for testers).
@@ -936,6 +1033,8 @@ export component App inherits Window {
         browse: root.browse-name;
         extras: root.play-extras;
         key-count: root.key-count;
+        key-lo: root.key-lo;
+        keys-down: root.keys-down;
         pick(i) => { root.send("{\"cmd\":\"select_layer\",\"layer\":" + i + "}"); }
         mute(i) => { root.send("{\"cmd\":\"layer_mute\",\"layer\":" + i + "}"); }
         // On Play the engine knows Q4 is the level (or the delay's time on the FX row).
@@ -1505,10 +1604,15 @@ export component App inherits Window {
         y: 72px;
         width: parent.width;
         height: 664px;
+        // The keys from the right: SYNC, LIBRARY, SAVE (sets on the MPC), NEW, JAM.
+        property <length> lib-x: 1172px - 92px;
+        property <length> save-x: 1172px - 92px * (root.library-on ? 2 : 1);
+        property <length> new-x: self.save-x - (root.standalone ? 92px : 0px);
+        property <length> jam-x: self.new-x - 92px;
         Text {
             x: 24px;
             y: 18px;
-            width: root.library-on ? 720px : 820px;
+            width: parent.jam-x - 40px;
             text: root.set-name;
             font-size: 26px;
             font-weight: 800;
@@ -1518,13 +1622,53 @@ export component App inherits Window {
         Label {
             x: 24px;
             y: 54px;
-            width: root.library-on ? 720px : 820px;
+            width: 300px;
             text: root.set-detail.to-uppercase();
             overflow: elide;
         }
-        // Another setlist, a song group or one song, from the library.
+        Light {
+            x: 340px;
+            y: 52px;
+            width: parent.jam-x - 356px;
+            ok: root.set-ok;
+            label: root.set-status;
+        }
+        // A Jam: a blank song after this one, with the sounds playing (ours, 2026-12-11).
+        IconButton {
+            x: parent.jam-x;
+            y: 14px;
+            width: 84px;
+            height: 56px;
+            icon: "plus";
+            label: "JAM";
+            accent: Palette.edit;
+            clicked => { root.jam(); }
+        }
+        // A song with a name, after this one: as a Jam, named.
+        IconButton {
+            x: parent.new-x;
+            y: 14px;
+            width: 84px;
+            height: 56px;
+            icon: "note";
+            label: "NEW";
+            accent: Palette.edit;
+            clicked => { root.name-open(-1, ""); }
+        }
+        // Without a setlist app: keep this set on the MPC under a name (and on a stick or card).
+        if root.standalone: IconButton {
+            x: parent.save-x;
+            y: 14px;
+            width: 84px;
+            height: 56px;
+            icon: "save";
+            label: "SAVE";
+            accent: Palette.edit;
+            clicked => { root.name-open(-2, root.set-name == "No set yet" || root.set-name == "On the fly" ? "" : root.set-name); }
+        }
+        // Another setlist, a song group, or one song played next, from the library.
         if root.library-on: IconButton {
-            x: 1080px;
+            x: parent.lib-x;
             y: 14px;
             width: 84px;
             height: 56px;
@@ -1549,12 +1693,29 @@ export component App inherits Window {
                 }
             }
         }
-        Light {
-            x: root.library-on ? 760px : 860px;
-            y: 33px;
-            width: 300px;
-            ok: root.set-ok;
-            label: root.set-status;
+        // No songs yet (a first start, no setlist app): what to do, in three keys.
+        if root.rows.length == 0: Rectangle {
+            x: 290px;
+            y: 150px;
+            width: 700px;
+            height: 330px;
+            border-radius: Shape.key;
+            background: Palette.card;
+            Text { x: 40px; y: 34px; text: "No songs yet"; font-size: 30px; font-weight: 800; color: Palette.text; }
+            Text {
+                x: 40px;
+                y: 84px;
+                width: 620px;
+                wrap: word-wrap;
+                text: root.library-on && !root.standalone
+                    ? "Pick a set in the LIBRARY, or just play: JAM starts a song with no name, NEW one with a name. SHIFT + NEXT SEQ is a Jam from anywhere."
+                    : "Just play: JAM starts a song with no name, NEW one with a name. SAVE keeps the set on the MPC. SHIFT + NEXT SEQ is a Jam from anywhere.";
+                font-size: 18px;
+                color: Palette.text2;
+            }
+            Button { x: 40px; y: 220px; width: 190px; height: 64px; label: "JAM"; accent: Palette.amber; active: true; clicked => { root.jam(); } }
+            Button { x: 250px; y: 220px; width: 190px; height: 64px; label: "NEW SONG"; clicked => { root.name-open(-1, ""); } }
+            Button { x: 460px; y: 220px; width: 200px; height: 64px; label: "TRY THE DEMO"; clicked => { root.try-demo(); } }
         }
         Flickable {
             x: 24px;
@@ -1649,6 +1810,8 @@ export component App inherits Window {
                 item: l;
                 number: i + 1;
                 key-count: root.key-count;
+                key-lo: root.key-lo;
+                down: root.keys-down;
                 clicked => { root.send("{\"cmd\":\"select_layer\",\"layer\":" + i + "}"); }
                 double-clicked => { root.open-plugin(i); }
                 lifted: root.slot-drag == i;
@@ -2407,11 +2570,14 @@ export component App inherits Window {
                         y: 36px;
                         width: 620px;
                         height: 146px;
-                        from: root.layers[root.selected].zone-from;
-                        to: root.layers[root.selected].zone-to;
-                        count: root.key-count;
-                        win-from: root.keybed-from;
-                        win-to: root.keybed-to;
+                        from: root.sel-keys.from;
+                        to: root.sel-keys.to;
+                        count: root.sel-keys.count;
+                        lo-note: root.sel-keys.lo;
+                        win-from: root.sel-keys.win-from;
+                        win-to: root.sel-keys.win-to;
+                        down: root.keys-down;
+                        big: true;
                         tint: sel-panel.lc;
                     }
                     IconButton {
@@ -3052,8 +3218,34 @@ export component App inherits Window {
         height: 664px;
         background: Palette.bg;
         TouchArea { mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none; }
-        Label { x: 24px; y: 18px; text: "SOUND " + (root.rename-layer + 1) + "  ·  ITS NAME ON EVERY PAGE"; color: Palette.amber-ink; }
-        Text { x: 24px; y: 36px; text: "Name this sound"; font-size: 30px; font-weight: 800; color: Palette.text; }
+        // -1: a new song, -2: the set to save on the MPC (ours, 2026-12-11); else a sound.
+        Label {
+            x: 24px;
+            y: 18px;
+            text: root.rename-layer == -1 ? "A NEW SONG  ·  RIGHT AFTER THE ONE PLAYING"
+                : root.rename-layer == -2 ? "THIS SET  ·  KEPT ON THE MPC"
+                : "SOUND " + (root.rename-layer + 1) + "  ·  ITS NAME ON EVERY PAGE";
+            color: Palette.amber-ink;
+        }
+        Text {
+            x: 24px;
+            y: 36px;
+            text: root.rename-layer == -1 ? "Name the song" : root.rename-layer == -2 ? "Name the set" : "Name this sound";
+            font-size: 30px;
+            font-weight: 800;
+            color: Palette.text;
+        }
+        if root.rename-layer == -2 && root.drive-on: Button {
+            x: 700px;
+            y: 14px;
+            width: 260px;
+            height: 56px;
+            label: "Save + copy to USB/SD";
+            clicked => {
+                root.save-export(root.rename-name);
+                root.rename-open = false;
+            }
+        }
         Button {
             x: 968px;
             y: 14px;
@@ -3067,11 +3259,11 @@ export component App inherits Window {
             y: 14px;
             width: 140px;
             height: 56px;
-            label: "Done";
+            label: root.rename-layer == -2 ? "Save" : "Done";
             accent: Palette.amber;
             active: true;
             clicked => {
-                if (root.rename-name != root.rename-from) {
+                if (root.rename-layer < 0 || root.rename-name != root.rename-from) {
                     root.rename(root.rename-layer, root.rename-name);
                 }
                 root.rename-open = false;
@@ -3101,7 +3293,9 @@ export component App inherits Window {
             x: 232px;
             y: 174px;
             width: 816px;
-            text: "Left empty, the sound is called after its plugin again.";
+            text: root.rename-layer == -1 ? "Left empty, it is a Jam. It starts with the sounds you are playing; its own are saved with it."
+                : root.rename-layer == -2 ? "The songs added tonight become part of it. The LIBRARY lists it under Setlists."
+                : "Left empty, the sound is called after its plugin again.";
             font-size: 15px;
             color: Palette.muted;
         }
@@ -3256,6 +3450,17 @@ export component App inherits Window {
             active: root.simple;
             clicked => { root.send(root.simple ? "{\"cmd\":\"simple\",\"on\":false}" : "{\"cmd\":\"simple\",\"on\":true}"); }
         }
+        // Over-the-air updates (2026-12-11, docs/updates.md): lit when one is downloaded.
+        IconButton {
+            x: 492px;
+            y: 18px;
+            width: 80px;
+            height: 56px;
+            icon: "down";
+            label: "UPDATES";
+            active: root.upd-state == "ready";
+            clicked => { root.updates-open = true; }
+        }
         // Feedback and crash reports (2026-12-10, docs/reporting.md).
         IconButton {
             x: 756px;
@@ -3325,7 +3530,7 @@ export component App inherits Window {
         if root.pedals.length == 0: Text {
             x: 24px;
             y: 316px;
-            width: 440px;
+            width: 280px;
             text: "None";
             font-size: 17px;
             color: Palette.muted;
@@ -3334,11 +3539,34 @@ export component App inherits Window {
         for line[i] in root.pedals: Mono {
             x: 24px;
             y: 316px + i * 24px;
-            width: 440px;
+            width: 280px;
             visible: i < 3;
             text: line;
             font-size: 16px;
             overflow: elide;
+        }
+        // The MPC's footswitch jack, for a normally-closed switch that reads the wrong way round
+        // (2026-12-11: a setting, it was a launch flag).
+        Button {
+            x: 316px;
+            y: 300px;
+            width: 152px;
+            height: 44px;
+            label: root.footswitch-reversed ? "Footswitch: reversed" : "Footswitch: normal";
+            size: 15;
+            active: root.footswitch-reversed;
+            clicked => { root.send("{\"cmd\":\"footswitch_reversed\",\"on\":" + (root.footswitch-reversed ? "false" : "true") + "}"); }
+        }
+        // Where a step that follows the tempo listens (2026-12-11): the drummer on the line
+        // in (both sides, left or right) or MIDI clock in. A tap steps through them.
+        Button {
+            x: 316px;
+            y: 352px;
+            width: 152px;
+            height: 44px;
+            label: "Tempo: " + root.tempo-source;
+            size: 15;
+            clicked => { root.send("{\"cmd\":\"tempo_source\",\"source\":\"next\"}"); }
         }
         Button {
             x: 476px;
@@ -3380,33 +3608,27 @@ export component App inherits Window {
         // Scenes: scene I and II per step, or not at all (2026-12-08: a setting). On, each
         // sound's strip in the mixer gets a II button, and TC ON/OFF or a pedal flips the scene.
         Label { x: 24px; y: 420px; text: "SCENES"; }
-        Pressable {
-            x: 24px;
-            y: 440px;
-            width: 144px;
-            height: 78px;
-            border-radius: Shape.key;
-            background: root.scenes ? Palette.amber-soft : Palette.card;
-            border-width: root.scenes ? 2px : 1px;
-            border-color: root.scenes ? Palette.amber : Palette.border;
-            clicked => { root.send("{\"cmd\":\"scenes\",\"on\":" + (root.scenes ? "false" : "true") + "}"); }
-            Icon { x: 14px; y: (parent.height - 26px) / 2; width: 26px; height: 26px; name: "scene"; tint: root.scenes ? Palette.amber : Palette.text2; }
-            Text { x: 50px; height: parent.height; vertical-alignment: center; text: root.scenes ? "I / II on" : "Off"; font-size: 19px; font-weight: 700; color: root.scenes ? Palette.amber-ink : Palette.text; }
-        }
         // The sequencer (2026-12-10): off by default; on, Perform gets its PARTS tab.
-        Label { x: 176px; y: 420px; text: "SEQUENCER"; }
-        Pressable {
-            x: 176px;
+        Label { x: 124px; y: 420px; text: "SEQUENCER"; }
+        // Chord detection (2026-12-11): off by default; on, Perform shows the chord held and,
+        // for a song without a key, the key heard; a scale lock can follow them.
+        Label { x: 224px; y: 420px; text: "CHORDS"; }
+        for t[i] in [
+            { on: root.scenes, cmd: "scenes", icon: "scene", label: root.scenes ? "I / II" : "Off" },
+            { on: root.sequencer, cmd: "sequencer", icon: "loop", label: root.sequencer ? "Parts" : "Off" },
+            { on: root.chord-detect, cmd: "chord_detect", icon: "keys-split", label: root.chord-detect ? "Detect" : "Off" },
+        ]: Pressable {
+            x: 24px + i * 100px;
             y: 440px;
-            width: 144px;
+            width: 96px;
             height: 78px;
             border-radius: Shape.key;
-            background: root.sequencer ? Palette.amber-soft : Palette.card;
-            border-width: root.sequencer ? 2px : 1px;
-            border-color: root.sequencer ? Palette.amber : Palette.border;
-            clicked => { root.send("{\"cmd\":\"sequencer\",\"on\":" + (root.sequencer ? "false" : "true") + "}"); }
-            Icon { x: 14px; y: (parent.height - 26px) / 2; width: 26px; height: 26px; name: "loop"; tint: root.sequencer ? Palette.amber : Palette.text2; }
-            Text { x: 50px; height: parent.height; vertical-alignment: center; text: root.sequencer ? "Parts on" : "Off"; font-size: 19px; font-weight: 700; color: root.sequencer ? Palette.amber-ink : Palette.text; }
+            background: t.on ? Palette.amber-soft : Palette.card;
+            border-width: t.on ? 2px : 1px;
+            border-color: t.on ? Palette.amber : Palette.border;
+            clicked => { root.send("{\"cmd\":\"" + t.cmd + "\",\"on\":" + (t.on ? "false" : "true") + "}"); }
+            Icon { x: (parent.width - 26px) / 2; y: 12px; width: 26px; height: 26px; name: t.icon; tint: t.on ? Palette.amber : Palette.text2; }
+            Text { width: parent.width; y: 46px; horizontal-alignment: center; text: t.label; font-size: 17px; font-weight: 700; color: t.on ? Palette.amber-ink : Palette.text; }
         }
         // Saving (2026-12-09): Autosave (two seconds after an edit), Manual save (the
         // footer's Save and Revert while the song has edits) or Locked (for playing live:
@@ -3790,10 +4012,22 @@ export component App inherits Window {
                     clicked => { root.send("{\"cmd\":\"device_shape\",\"device\":\"" + d.name + "\",\"field\":\"transpose\",\"delta\":" + t + "}"); }
                     Mono { y: 6px; width: parent.width; height: parent.height - 6px; horizontal-alignment: center; vertical-alignment: center; text: ["OCT −", "−1", "+1", "OCT +"][j]; font-size: 13px; color: Palette.text; }
                 }
-                Label { x: 24px; y: 256px; height: Shape.floor; vertical-alignment: center; text: "TOUCH"; }
+                // Its size: the screen draws this keyboard for the sounds it plays.
+                Label { x: 24px; y: 252px; height: Shape.floor; vertical-alignment: center; text: "KEYS"; }
+                for n[j] in [0, 25, 37, 49, 61, 73, 76, 88]: Key {
+                    x: 130px + j * 61px;
+                    y: 252px;
+                    width: 57px;
+                    height: Shape.floor;
+                    on: d.size == n;
+                    tone: Palette.edit;
+                    clicked => { root.send("{\"cmd\":\"device_shape\",\"device\":\"" + d.name + "\",\"field\":\"keys_set\",\"delta\":" + j + "}"); }
+                    Mono { y: 8px; width: parent.width; height: parent.height - 8px; horizontal-alignment: center; vertical-alignment: center; text: n == 0 ? "?" : n; font-size: 15px; color: d.size == n ? Palette.text : Palette.muted; }
+                }
+                Label { x: 24px; y: 314px; height: Shape.floor; vertical-alignment: center; text: "TOUCH"; }
                 for t[j] in ["SOFT", "NORMAL", "HARD", "FIXED"]: Key {
                     x: 130px + j * 122px;
-                    y: 256px;
+                    y: 314px;
                     width: 116px;
                     height: Shape.floor;
                     on: d.touch == j;
@@ -3801,10 +4035,10 @@ export component App inherits Window {
                     clicked => { root.send("{\"cmd\":\"device_shape\",\"device\":\"" + d.name + "\",\"field\":\"touch_set\",\"delta\":" + j + "}"); }
                     Mono { y: 8px; width: parent.width; height: parent.height - 8px; horizontal-alignment: center; vertical-alignment: center; text: t; font-size: 13px; color: d.touch == j ? Palette.text : Palette.muted; }
                 }
-                SectionLabel { x: 24px; y: 334px; width: 592px; text: "SUSTAIN PEDAL"; }
+                SectionLabel { x: 24px; y: 384px; width: 592px; text: "SUSTAIN PEDAL"; }
                 for t[j] in [{ f: "sustain_invert", t: "REVERSED", on: d.sustain-invert }, { f: "half_damper", t: "HALF-DAMPER", on: d.half-damper }]: Key {
                     x: 24px + j * 300px;
-                    y: 358px;
+                    y: 408px;
                     width: 292px;
                     height: Shape.floor;
                     on: t.on;
@@ -3814,7 +4048,7 @@ export component App inherits Window {
                 }
                 Text {
                     x: 24px;
-                    y: 422px;
+                    y: 470px;
                     width: 592px;
                     wrap: word-wrap;
                     text: (d.sustain-invert ? "Down reads as up: for a pedal that works the wrong way round. " : "") + (d.half-damper ? "Half-pedalling goes through as played." : "Down or up only, for a plain footswitch.") + (d.keys ? " Splits: Touch › ZONE learns from this keyboard's keys." : "");
@@ -3824,7 +4058,7 @@ export component App inherits Window {
             }
             if d.output: Rectangle {
                 x: 0;
-                y: d.input ? 470px : 166px;
+                y: d.input ? 522px : 166px;
                 width: 640px;
                 height: 160px;
                 SectionLabel { x: 24px; y: 0; width: 592px; text: "CLOCK"; }
@@ -4255,6 +4489,219 @@ export component App inherits Window {
         }
     }
 
+    // ---------------------------------------------------------------- Updates
+    // Over Settings: the version, what the update thread found, Check now, automatic checks, and
+    // Update. Nothing installs until Update is confirmed here; then Live OS stops for about a
+    // minute and comes back on the new version, or on this one if the new one doesn't start.
+    if root.updates-open: Rectangle {
+        x: 0;
+        y: 72px;
+        width: parent.width;
+        height: 664px;
+        background: Palette.bg;
+        TouchArea { mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none; }
+        Label { x: 24px; y: 18px; text: "SETTINGS  ·  UPDATES"; color: Palette.amber-ink; }
+        Text {
+            x: 24px;
+            y: 36px;
+            text: "Live OS " + root.upd-current;
+            font-size: 30px;
+            font-weight: 800;
+            color: Palette.text;
+        }
+        Button {
+            x: 1116px;
+            y: 14px;
+            width: 140px;
+            height: 56px;
+            label: "Done";
+            clicked => { root.updates-open = false; root.upd-confirm = false; }
+        }
+        Rectangle {
+            x: 24px;
+            y: 108px;
+            width: 900px;
+            height: 120px;
+            border-radius: Shape.key;
+            background: Palette.card;
+            border-width: root.upd-state == "ready" ? 2px : 1px;
+            border-color: root.upd-state == "ready" ? Palette.green : Palette.border;
+            Text {
+                x: 20px;
+                y: 16px;
+                width: parent.width - 40px;
+                height: 56px;
+                text: root.upd-line;
+                font-size: 20px;
+                font-weight: 700;
+                color: Palette.text;
+                wrap: word-wrap;
+                overflow: elide;
+            }
+            if root.upd-state == "busy" && root.upd-pct > 0: Rectangle {
+                x: 20px;
+                y: 88px;
+                width: parent.width - 40px;
+                height: 8px;
+                border-radius: 4px;
+                background: Palette.well;
+                Rectangle {
+                    width: parent.width * root.upd-pct / 100;
+                    height: parent.height;
+                    border-radius: 4px;
+                    background: Palette.green;
+                }
+            }
+            if root.upd-state != "busy": Text {
+                x: 20px;
+                y: 80px;
+                width: parent.width - 40px;
+                text: root.upd-last;
+                font-size: 15px;
+                color: Palette.text2;
+                overflow: elide;
+            }
+        }
+        Button {
+            x: 944px;
+            y: 108px;
+            width: 312px;
+            height: 120px;
+            label: root.upd-state == "installing" ? "Updating…" : root.upd-version != "" && root.upd-state == "ready" ? "Update to " + root.upd-version : "Update";
+            size: 24;
+            active: root.upd-state == "ready";
+            accent: Palette.green;
+            enabled: root.upd-state == "ready";
+            clicked => { root.upd-confirm = true; }
+        }
+        Label { x: 24px; y: 252px; text: root.upd-state == "ready" ? "WHAT'S NEW IN " + root.upd-version : "WHAT'S NEW"; }
+        Rectangle {
+            x: 24px;
+            y: 272px;
+            width: 1232px;
+            height: 230px;
+            border-radius: Shape.key;
+            background: Palette.well;
+            Text {
+                x: 16px;
+                y: 12px;
+                width: parent.width - 32px;
+                height: parent.height - 24px;
+                text: root.upd-notes != "" ? root.upd-notes : "Release notes show here once an update is downloaded. Every release is also on the Live OS website.";
+                font-size: 17px;
+                color: root.upd-notes != "" ? Palette.text : Palette.muted;
+                wrap: word-wrap;
+                overflow: elide;
+            }
+        }
+        Label { x: 24px; y: 526px; text: "CHECKING"; }
+        Button {
+            x: 24px;
+            y: 546px;
+            width: 279px;
+            height: 56px;
+            label: root.upd-auto ? "Automatic: on" : "Automatic: off";
+            active: root.upd-auto;
+            accent: Palette.green;
+            enabled: root.upd-state != "off" && root.upd-state != "installing";
+            clicked => { root.upd-auto-set(!root.upd-auto); }
+        }
+        Button {
+            x: 319px;
+            y: 546px;
+            width: 220px;
+            height: 56px;
+            label: "Check now";
+            enabled: root.upd-state == "idle" || root.upd-state == "ready";
+            clicked => { root.upd-check(); }
+        }
+        Text {
+            x: 556px;
+            y: 546px;
+            width: 700px;
+            height: 56px;
+            vertical-alignment: center;
+            wrap: word-wrap;
+            text: "Updates are signed and checked before they install; your sounds, setlists and settings stay. Each check is counted anonymously: the version and a random number.";
+            font-size: 15px;
+            color: Palette.text2;
+        }
+
+        // Update pressed: the sound stops while it installs, so it asks first, and names what
+        // isn't saved.
+        if root.upd-confirm: Rectangle {
+            width: parent.width;
+            height: parent.height;
+            background: Palette.scrim;
+            TouchArea { }
+            Rectangle {
+                x: (parent.width - 720px) / 2;
+                y: (parent.height - self.height) / 2;
+                width: 720px;
+                height: 400px;
+                border-radius: Shape.key;
+                background: Palette.bar;
+                border-width: 2px;
+                border-color: Palette.green;
+                Label { x: 32px; y: 26px; text: "UPDATE"; color: Palette.green; }
+                Text {
+                    x: 32px;
+                    y: 48px;
+                    text: root.upd-state == "installing" ? "Updating…" : "Update to " + root.upd-version + "?";
+                    font-family: Type.face;
+                    font-size: 44px;
+                    font-weight: 700;
+                    color: Palette.ink;
+                }
+                Text {
+                    x: 32px;
+                    y: 116px;
+                    width: parent.width - 64px;
+                    height: 140px;
+                    wrap: word-wrap;
+                    overflow: elide;
+                    font-family: Type.face;
+                    font-size: 22px;
+                    color: Palette.ink2;
+                    text: root.upd-state == "installing"
+                        ? root.upd-line
+                        : (root.unsaved-count > 0
+                            ? "Not saved: " + root.unsaved-names + ". Save first, or those edits are lost. The sound stops for about a minute."
+                            : "The sound stops for about a minute while Live OS updates and restarts. If the new version doesn't start, this one comes back.");
+                }
+                if root.upd-state != "installing": Button {
+                    x: 32px;
+                    y: parent.height - 32px - 80px;
+                    width: 180px;
+                    height: 80px;
+                    label: "CANCEL";
+                    size: 22;
+                    clicked => { root.upd-confirm = false; }
+                }
+                if root.upd-state != "installing" && root.unsaved-count > 0 && root.save-mode != "locked": Button {
+                    x: 228px;
+                    y: parent.height - 32px - 80px;
+                    width: 180px;
+                    height: 80px;
+                    label: "SAVE";
+                    size: 22;
+                    clicked => { root.send("{\"cmd\":\"save\"}"); }
+                }
+                if root.upd-state != "installing": Button {
+                    x: parent.width - 32px - 244px;
+                    y: parent.height - 32px - 80px;
+                    width: 244px;
+                    height: 80px;
+                    label: root.unsaved-count > 0 ? "UPDATE ANYWAY" : "UPDATE NOW";
+                    size: 22;
+                    active: true;
+                    accent: Palette.green;
+                    clicked => { root.upd-install(); }
+                }
+            }
+        }
+    }
+
     if root.touch-open: Rectangle {
         x: 0;
         y: 72px;
@@ -4478,6 +4925,32 @@ export component App inherits Window {
                 }
                 Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: (d > 0 ? "+" : "−") + p.d; font-size: 18px; color: Palette.text; }
             }
+        }
+        // Scale lock (2026-12-11): wrong keys play the right note, before it sounds. Each card
+        // steps on with a tap; LOCK goes Off, Scale, Chord, Chord + scale, Off; KEY steps its own key up
+        // a semitone (and makes it this sound's own).
+        Label { x: 24px; y: 540px; text: "SCALE LOCK  ·  " + (root.lock-has ? root.lock-label.to-uppercase() : "EVERY KEY PLAYS AS IT IS"); }
+        for c[i] in [
+            { name: "Lock", val: root.lock-mode, on: root.lock-has, f: !root.lock-has ? "add" : root.lock-mode == "Chord + scale" ? "remove" : "mode", shown: true },
+            { name: "Key from", val: root.lock-key-from, on: root.lock-has && root.lock-key-from != "Song", f: "key_from", shown: root.lock-has },
+            { name: "Key", val: root.lock-key == "no key" ? "none" : root.lock-key, on: root.lock-key-from == "Own key", f: "tonic", shown: root.lock-has },
+            { name: "Major/minor", val: "Flip", on: false, f: "minor", shown: root.lock-has },
+            { name: "Scale", val: root.lock-scale, on: root.lock-has && root.lock-scale != "Key's own", f: "scale", shown: root.lock-has },
+            { name: "Wrong note", val: root.lock-wrong, on: root.lock-has && root.lock-wrong != "Nearest", f: "wrong", shown: root.lock-has },
+            { name: "White keys", val: root.lock-white ? "Scale" : "Off", on: root.lock-white, f: "white_keys", shown: root.lock-has },
+        ]: Pressable {
+            x: 24px + i * 176px;
+            y: 560px;
+            width: 168px;
+            height: 80px;
+            visible: c.shown;
+            border-radius: Shape.key;
+            background: Palette.card;
+            border-width: 1px;
+            border-color: c.on ? Palette.edit.transparentize(40%) : Palette.border;
+            clicked => { root.send("{\"cmd\":\"scale_edit\",\"field\":\"" + c.f + "\",\"delta\":1}"); }
+            Text { x: 14px; y: 10px; text: c.name; font-size: 17px; font-weight: 600; color: Palette.text2; }
+            Text { x: 14px; y: 40px; width: parent.width - 20px; text: c.val; font-size: 20px; font-weight: 700; color: c.on ? Palette.edit : Palette.text; overflow: elide; }
         }
     }
 

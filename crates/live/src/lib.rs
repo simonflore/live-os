@@ -6,6 +6,7 @@ pub mod brain;
 pub mod arp;
 pub mod clock;
 pub mod transport;
+pub mod beat;
 pub mod parts;
 pub mod desk;
 pub mod control;

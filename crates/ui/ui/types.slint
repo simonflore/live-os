@@ -33,6 +33,8 @@ export struct MidiDevItem {
     sustain-invert: bool,
     half-damper: bool,
     transport: bool,
+    // How many keys it has (rig::midi::KEY_SIZES), 0 not set.
+    size: int,
     learning: string,
 }
 
@@ -237,4 +239,15 @@ export struct StoreItem {
     beta: bool,
     has-thumb: bool,
     thumb: image,
+}
+
+// The KEYS tab's keyboard: the selected sound's span, C to C (keys `count` from note `lo`), its
+// zone and where the MPC's keys sit on it, 0..1.
+export struct SelKeys {
+    lo: int,
+    count: int,
+    from: float,
+    to: float,
+    win-from: float,
+    win-to: float,
 }

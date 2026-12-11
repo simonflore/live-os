@@ -89,6 +89,8 @@ pub enum Cmd {
     PartsVariation { v: usize, #[serde(default)] store: bool },
     /// MIDI clock to MIDI OUT on or off (`sounds::Global::clock_out`), saved.
     ClockOut { on: bool },
+    /// The footswitch reads the wrong way round, or not (`sounds::Global::footswitch_reversed`), saved.
+    FootswitchReversed { on: bool },
     /// The keybed moved `delta` octaves (the OCTAVE buttons), -4..+3 from C3..C6. Not saved.
     KeybedOctave { delta: i8 },
     /// The MPC's keys swap between the main sounds and the aux sounds (16 LEVELS, the KEYS key).
@@ -172,6 +174,18 @@ pub enum Cmd {
     /// "long", "ratchet". "timing" flips the song between Free and Grid, "song_swing" moves the
     /// song's swing (`sounds::SongSounds`).
     ArpEdit { field: String, delta: i32 },
+    /// The selected sound's scale lock (`harmony::ScaleLock`), by `delta` (a switch flips on any
+    /// delta): "add", "remove", "mode", "key_from", "tonic", "minor", "scale", "wrong",
+    /// "white_keys". Ours (2026-12-11).
+    ScaleEdit { field: String, delta: i32 },
+    /// Chord and key detection from the notes played on or off (`sounds::Global::chord_detect`), saved.
+    ChordDetect { on: bool },
+    /// The current step's tempo (`sounds::StepTempo`): "song", "follow" or "catch", saved with
+    /// the song; "next" steps through them. Ours (2026-12-11).
+    StepTempo { mode: String },
+    /// Where a followed tempo is heard (`sounds::TempoSource`): "line", "line_left",
+    /// "line_right" or "midi_clock", saved; "next" steps through them.
+    TempoSource { source: String },
     /// The aux keyboard: "device" or "channel" by `delta` (`sounds::Global::aux_device`), saved.
     AuxKeyboard { field: String, delta: i32 },
     /// Turns `role` (`midi::Role::name`) on or off for MIDI device `device`, saved. Aux moves
@@ -608,6 +622,11 @@ pub struct LayerView {
     /// Who plays it: "MPC keys", "Aux", "MIDI ch 2", "<device> ch 1" (`Layer::played_by`).
     #[serde(default)]
     pub played_by: String,
+    /// The notes of the keyboard that plays it, lowest and highest (`midi::Shape::key_range`),
+    /// when that keyboard's size is set: the screen draws that keyboard for it. None: the
+    /// MPC's keys, or a keyboard of unknown size.
+    #[serde(default)]
+    pub keyboard: Option<(u8, u8)>,
     /// The device its channel comes from (empty: any input), and whether the aux keyboard plays it.
     #[serde(default)]
     pub input: String,
@@ -627,6 +646,18 @@ pub struct LayerView {
     /// Its arp, when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arp: Option<crate::arp::Arp>,
+    /// Its scale lock, when it has one (`Layer::scale`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<crate::harmony::ScaleLock>,
+    /// The lock as it plays now: "E major", "Am7 chord", "no key" (empty without a lock).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lock: String,
+    /// The key the lock follows now ("E minor", "no key"), empty without a lock.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lock_key: String,
+    /// The pitch classes the lock lets through now (bit 0 = C), 0 without a lock or a key.
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub lock_notes: u16,
     /// The sources its morphs follow, in the order first set ("wheel pedal"), "" for none.
     #[serde(default)]
     pub morphs: String,
@@ -804,6 +835,31 @@ pub struct View {
     /// MIDI clock goes to MIDI OUT (Global, saved).
     #[serde(default)]
     pub clock_out: bool,
+    /// The footswitch reads the wrong way round (Global, saved).
+    #[serde(default)]
+    pub footswitch_reversed: bool,
+    /// Chord and key detection from the notes played (Global, saved).
+    #[serde(default)]
+    pub chord_detect: bool,
+    /// The key heard from the notes played ("Em"), empty when none yet or detection is off.
+    #[serde(default)]
+    pub heard_key: String,
+    /// The chord held now or last ("Am7", "C/E"), empty when none or detection is off.
+    #[serde(default)]
+    pub chord: String,
+    /// The current step's tempo setting ("song", "follow", "catch"; `sounds::StepTempo`).
+    #[serde(default)]
+    pub step_tempo: String,
+    /// Tempo following: "" off, "search", "lock" or "hold"; the tempo followed (0 none yet).
+    #[serde(default)]
+    pub follow: String,
+    #[serde(default)]
+    pub tempo_followed: f64,
+    /// Where a followed tempo is heard (`sounds::TempoSource::as_str`), and as the screen says it.
+    #[serde(default)]
+    pub tempo_source: String,
+    #[serde(default)]
+    pub tempo_source_label: String,
     /// A sound of the step is an aux sound played by the MPC's keys (`Layer::aux_keys`).
     #[serde(default)]
     pub keys_as_aux: bool,
@@ -851,6 +907,10 @@ pub struct View {
     /// The keybed's octave move (`Cmd::KeybedOctave`): its keys are C3..C6 moved this many.
     #[serde(default)]
     pub keybed_octave: i8,
+    /// The keys held down now on the keybed and the keyboards that play sounds, by the note
+    /// they play (after the octave move), lowest first: the screen's keyboards light them.
+    #[serde(default)]
+    pub keys_down: Vec<u8>,
     /// How song edits are kept (`sounds::SaveMode`). Not Auto: `dirty` stays while the song
     /// has edits (Save and Revert, or Revert only when Locked).
     #[serde(default)]
@@ -1129,4 +1189,8 @@ pub struct HostStat {
     /// Resident memory, and major page faults (reads from storage) in the last minute.
     pub rss_mb: Option<u64>,
     pub faults_minute: u64,
+}
+
+fn is_zero_u16(v: &u16) -> bool {
+    *v == 0
 }

@@ -110,3 +110,50 @@ mod tests {
         assert_eq!(parse_stat(s), Some((42, 5)));
     }
 }
+
+/// How often the hosts may move to other cores, and how fast a host's weight forgets a busy
+/// moment (per publish): about 10 s to halve, so a song's hits keep counting between them.
+const BALANCE_EVERY: Duration = Duration::from_secs(3);
+const FORGET: f32 = 0.965;
+
+/// Spreads the plugin hosts over the host cores by their time per block (`engine::balance`).
+/// Ours: a host's weight is its 99th percentile, held while it decays, so one quiet second
+/// does not pull an organ back beside the others.
+pub(super) struct Balancer {
+    weight_us: Vec<f32>,
+    next: Instant,
+}
+
+impl Balancer {
+    pub(super) fn new(slots: usize) -> Balancer {
+        Balancer { weight_us: vec![0.0; slots], next: Instant::now() + BALANCE_EVERY }
+    }
+
+    /// After each `publish`: takes in the hosts' times, and now and then moves hosts.
+    pub(super) fn tick(&mut self, m: &mut HostManager, slots: &[SlotId], sh: &Shared, cores: &[usize], now: Instant) {
+        let st = &sh.stats;
+        for (i, w) in self.weight_us.iter_mut().enumerate().take(slots.len().min(SLOTS)) {
+            *w = (st.p99_us[i].load(Ordering::Relaxed) as f32).max(*w * FORGET);
+        }
+        if now < self.next {
+            return;
+        }
+        self.next = now + BALANCE_EVERY;
+        let mut ids = Vec::new();
+        let mut hosts = Vec::new();
+        for (i, &id) in slots.iter().enumerate().take(SLOTS) {
+            if let (Some(cpu), Some(HostState::Running)) = (m.cpu(id), m.state(id)) {
+                ids.push(id);
+                hosts.push(engine::balance::Host { cpu, weight_us: self.weight_us[i] as u32 });
+            }
+        }
+        let period_us = st.period_us.load(Ordering::Relaxed);
+        if let Some(next) = engine::balance::plan(&hosts, cores, period_us / 10) {
+            for ((id, h), cpu) in ids.iter().zip(&hosts).zip(next) {
+                if h.cpu != cpu {
+                    m.move_to(*id, cpu);
+                }
+            }
+        }
+    }
+}

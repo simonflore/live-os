@@ -10,3 +10,5 @@
 tools/hw/build/
 .claude/worktrees/
 dist/
+/installer/target/
+__pycache__/

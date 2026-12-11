@@ -31,6 +31,14 @@ impl Limiter {
             return;
         }
         for (a, b) in l.iter_mut().zip(r.iter_mut()) {
+            // A NaN or an infinity is no sound: it leaves as silence, and it does not duck the
+            // rest (an infinity would set the gain to 0 and make a NaN of itself).
+            if !a.is_finite() {
+                *a = 0.0;
+            }
+            if !b.is_finite() {
+                *b = 0.0;
+            }
             let peak = a.abs().max(b.abs());
             self.cut *= 1.0 - self.release;
             if self.cut < 1e-5 {
@@ -98,5 +106,23 @@ mod tests {
         let orig = l.clone();
         lim.process(&mut l, &mut r);
         assert_eq!(l, orig);
+    }
+
+    #[test]
+    fn garbage_in_leaves_as_silence_and_the_gain_recovers() {
+        let mut lim = Limiter::new(44100.0);
+        let mut l = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5];
+        let mut r = vec![0.5, f32::NAN, f32::INFINITY, f32::NAN];
+        lim.process(&mut l, &mut r);
+        assert_eq!(l, vec![0.0, 0.0, 0.0, 0.5], "a NaN or an infinity is no sound");
+        assert_eq!(r, vec![0.5, 0.0, 0.0, 0.0]);
+        assert_eq!(lim.take_reduction_db(), 0.0, "and it does not duck what plays beside it");
+        // A huge sample is held at the ceiling, and the gain is back within two seconds.
+        let (mut l, mut r) = (vec![1e30, -1e30], vec![-1e30, 0.0]);
+        lim.process(&mut l, &mut r);
+        assert!(l.iter().chain(r.iter()).all(|x| x.abs() <= CEILING + 1e-6));
+        let (mut l, mut r) = (sine(0.2, 88200), sine(0.2, 88200));
+        lim.process(&mut l, &mut r);
+        assert_eq!(&l[84000..], &sine(0.2, 88200)[84000..]);
     }
 }

@@ -208,6 +208,9 @@ impl Out for RealOut {
     fn led(&mut self, l: Led) {
         self.sh.leds.push(l);
     }
+    fn footswitch_reversed(&mut self, on: bool) {
+        self.sh.footswitch_reversed.store(on, Ordering::Relaxed);
+    }
     fn midi(&mut self, port: u8, b: &[u8]) {
         let Some(r) = self.sh.progs.get(port as usize) else { return };
         let mut m = [0u8; 3];

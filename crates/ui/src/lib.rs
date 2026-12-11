@@ -27,6 +27,7 @@ pub mod sound;
 pub mod store;
 pub mod thumbs;
 pub mod touch;
+pub mod updates;
 pub mod view;
 pub mod web;
 pub mod wifi;
@@ -159,7 +160,8 @@ impl Stage {
     pub fn set_status(&self) -> (String, bool) {
         let synced = self.set.synced_at.as_deref().map(|s| s.replacen('T', " ", 1).trim_end_matches('Z').get(..16).unwrap_or(s).to_string());
         match (&self.source, &self.sync_error, synced) {
-            (Source::Demo, _, _) => ("Set: none cached, demo shown".into(), false),
+            (Source::Demo, _, _) if self.set.songs().next().is_none() => ("Set: none yet".into(), false),
+            (Source::Demo, _, _) => ("Set: demo".into(), false),
             (_, Some(_), Some(t)) => (format!("Set: offline copy, {t} UTC"), true),
             (Source::Fresh, None, _) => ("Set: synced just now".into(), true),
             (_, _, Some(t)) => (format!("Set: cached {t} UTC"), true),
@@ -170,6 +172,7 @@ impl Stage {
     /// The set tile's value in the top bar.
     pub fn set_short(&self) -> &'static str {
         match (&self.source, &self.sync_error) {
+            (Source::Demo, _) if self.set.songs().next().is_none() => "NO SET",
             (Source::Demo, _) => "DEMO",
             (_, Some(_)) => "OFFLINE",
             (Source::Fresh, None) => "SYNCED",
@@ -479,8 +482,9 @@ fn apply_play(app: &App, v: &rig::proto::View) {
     // Views come every 80 ms, so the last one is what the sheet was opened on.
     let now: RenameFor = (v.song, v.step, v.layers.iter().map(|l| l.plugin.clone()).collect());
     let was = RENAME_FOR.with(|r| r.replace(Some(now.clone())));
-    if app.get_rename_open() {
-        let l = app.get_rename_layer().max(0) as usize;
+    // A song's or a set's name (a negative row) has no sound under it.
+    if app.get_rename_open() && app.get_rename_layer() >= 0 {
+        let l = app.get_rename_layer() as usize;
         if was.is_some_and(|w| (w.0, w.1, w.2.len(), w.2.get(l)) != (now.0, now.1, now.2.len(), now.2.get(l))) {
             app.set_rename_open(false);
         }
@@ -555,6 +559,15 @@ pub fn apply_sound(app: &App, v: Option<&rig::proto::View>) {
     let empty = rig::proto::View::default();
     let v = v.unwrap_or(&empty);
     app.set_tempo_tapped(v.tempo_tapped.map(|t| format!("{t:.0}")).unwrap_or_default().into());
+    app.set_step_tempo(s(&v.step_tempo));
+    app.set_follow(s(&v.follow));
+    app.set_tempo_followed(if v.tempo_followed > 0.0 { format!("{:.0}", v.tempo_followed).into() } else { Default::default() });
+    app.set_tempo_source(s(match v.tempo_source.as_str() {
+        "line_left" => "line L",
+        "line_right" => "line R",
+        "midi_clock" => "MIDI clock",
+        _ => "line L+R",
+    }));
     let keys = sound::key_view(&v.layers, v.keybed_octave);
     app.set_key_count((keys.1 - keys.0) as i32 + 1);
     let k = v.keybed_octave as i32 * 12;
@@ -562,13 +575,32 @@ pub fn apply_sound(app: &App, v: Option<&rig::proto::View>) {
     app.set_keybed_from(sound::on_keys(bed_lo, keys));
     app.set_keybed_to(sound::on_keys(bed_hi, keys));
     app.set_keybed_text(s(&if v.keybed_octave == 0 { String::new() } else { format!("KEYS {} – {}", sound::note_name(bed_lo), sound::note_name(bed_hi)) }));
+    app.set_key_lo(keys.0 as i32);
+    // The KEYS tab shows the selected sound only: the keybed and its zone, C to C, so a sound on
+    // the MPC's keys gets 37 keys big enough to read rather than every sound's span.
+    if let Some(l) = v.layers.get(v.selected) {
+        let span = sound::key_view(std::slice::from_ref(l), v.keybed_octave);
+        app.set_sel_keys(SelKeys {
+            lo: span.0 as i32,
+            count: (span.1 - span.0) as i32 + 1,
+            from: sound::on_keys(l.lo, span),
+            to: sound::on_keys(l.hi, span),
+            win_from: sound::on_keys(bed_lo, span),
+            win_to: sound::on_keys(bed_hi, span),
+        });
+    }
+    let down = sound::keys_held(&v.keys_down);
+    let model = app.get_keys_down();
+    if model.row_count() != down.len() || model.iter().zip(&down).any(|(a, b)| a != *b) {
+        app.set_keys_down(Rc::new(VecModel::from(down)).into());
+    }
     let layers: Vec<LayerItem> = v
         .layers
         .iter()
         .enumerate()
         .map(|(i, l)| LayerItem {
             name: s(&layer_title(l)),
-            preset: s(&l.preset),
+            preset: s(&layer_detail(l)),
             zone: s(&sound::zone_text(l)),
             zone_from: sound::on_keys(l.lo, keys),
             zone_to: sound::on_keys(l.hi, keys),
@@ -608,6 +640,7 @@ pub fn apply_sound(app: &App, v: Option<&rig::proto::View>) {
     app.set_expr_heel(sel.and_then(|l| l.expression).map_or(-30, |h| h.round() as i32));
     app.set_sustain_on(sel.is_none_or(|l| l.sustain));
     app.set_fade(sel.map_or(0, |l| l.fade as i32));
+    apply_lock(app, sel);
     app.set_midi_channel(sel.map_or(0, |l| l.channel as i32));
     app.set_played_by(s(&sel.map(|l| if l.played_by.is_empty() { "MPC keys".to_string() } else { l.played_by.clone() }).unwrap_or_default()));
     app.set_layer_input(s(&sel.map(|l| if l.input.is_empty() { "Any input".to_string() } else { l.input.clone() }).unwrap_or_default()));
@@ -743,6 +776,7 @@ pub fn apply_sound(app: &App, v: Option<&rig::proto::View>) {
                 sustain_invert: d.shape.sustain_invert,
                 half_damper: d.shape.half_damper,
                 transport: d.shape.transport,
+                size: d.shape.keys as i32,
                 learning: s(&d.learning),
             }
         })
@@ -765,6 +799,10 @@ pub fn apply_sound(app: &App, v: Option<&rig::proto::View>) {
     app.set_scene(v.scene as i32);
     app.set_scenes(v.scenes);
     app.set_clock_out(v.clock_out);
+    app.set_footswitch_reversed(v.footswitch_reversed);
+    app.set_chord_detect(v.chord_detect);
+    app.set_heard_key(s(&v.heard_key));
+    app.set_chord(s(&v.chord));
     app.set_save_mode(s(v.save_mode.as_str()));
     app.set_unsaved_count(v.unsaved.len() as i32);
     app.set_unsaved_names(s(&v.unsaved.join(", ")));
@@ -1840,7 +1878,34 @@ fn apply_parts(app: &App, v: &rig::proto::View) {
     app.set_parts_vamp(p.vamp);
 }
 
-/// What a sound is called on screen: its plugin, or for a MIDI out layer its own name ("Keys out").
+/// The selected sound's scale lock (the Touch page's SCALE LOCK row).
+fn apply_lock(app: &App, sel: Option<&rig::proto::LayerView>) {
+    use rig::harmony::{KeyFrom, LockMode, Scale, Wrong};
+    let k = sel.and_then(|l| l.scale);
+    app.set_lock_has(k.is_some());
+    app.set_lock_label(s(sel.map_or("", |l| l.lock.as_str())));
+    app.set_lock_key(s(sel.map_or("", |l| l.lock_key.as_str())));
+    app.set_lock_mode(s(match k.map(|k| k.mode) {
+        None => "Off",
+        Some(LockMode::Scale) => "Scale",
+        Some(LockMode::Chord) => "Chord",
+        Some(LockMode::ChordScale) => "Chord + scale",
+    }));
+    app.set_lock_key_from(s(match k.map(|k| k.key_from) {
+        Some(KeyFrom::Detected) => "Heard",
+        Some(KeyFrom::Fixed) => "Own key",
+        _ => "Song",
+    }));
+    app.set_lock_scale(s(k.map_or(Scale::Key, |k| k.scale).label()));
+    app.set_lock_wrong(s(match k.map(|k| k.wrong) {
+        Some(Wrong::Up) => "Next up",
+        Some(Wrong::Mute) => "Silent",
+        _ => "Nearest",
+    }));
+    app.set_lock_white(k.is_some_and(|k| k.white_keys));
+    app.set_lock_notes(sel.map_or(0, |l| l.lock_notes as i32));
+}
+
 /// The selected sound's arp (the ARP tab) and the step's first arp (the strip while ARP is held).
 fn apply_arp(app: &App, v: &rig::proto::View, sel: Option<&rig::proto::LayerView>) {
     let a = sel.and_then(|l| l.arp.as_ref());
@@ -1896,10 +1961,60 @@ fn apply_arp(app: &App, v: &rig::proto::View, sel: Option<&rig::proto::LayerView
     app.set_arp_lane(keep(app.get_arp_lane(), lane));
 }
 
+/// What a sound is called on screen: the name the player gave it, else its plugin; a MIDI out
+/// layer always by its own name ("Keys out").
 fn layer_title(l: &rig::proto::LayerView) -> String {
-    if l.midi_out.is_some() && !l.name.is_empty() {
+    if renamed(l) || (l.midi_out.is_some() && !l.name.is_empty()) {
         l.name.clone()
     } else {
         sound::plugin_names(&l.plugin).0
+    }
+}
+
+/// The line under a sound's name: its preset, after the plugin when the name no longer says it.
+fn layer_detail(l: &rig::proto::LayerView) -> String {
+    if renamed(l) {
+        format!("{} · {}", sound::plugin_names(&l.plugin).0, l.preset)
+    } else {
+        l.preset.clone()
+    }
+}
+
+/// The player gave the sound its own name: not its plugin's short name (what a new sound is
+/// called), nor that with a device's number ("Keys Piano 2", `brain::devices::device_name`).
+fn renamed(l: &rig::proto::LayerView) -> bool {
+    let plugin = rig::sounds::short_name(&l.plugin);
+    let base = match l.name.rsplit_once(' ') {
+        Some((b, n)) if !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()) => b,
+        _ => l.name.as_str(),
+    };
+    l.midi_out.is_none() && !l.name.is_empty() && base != plugin
+}
+
+#[cfg(test)]
+mod layer_title_tests {
+    use super::{layer_detail, layer_title};
+    use rig::proto::LayerView;
+
+    fn layer(name: &str, plugin: &str) -> LayerView {
+        LayerView { name: name.into(), plugin: plugin.into(), preset: "Strings 2".into(), ..Default::default() }
+    }
+
+    /// A sound the player renamed shows that name; the plugin moves to the line under it.
+    #[test]
+    fn a_renamed_sound_shows_its_own_name_with_the_plugin_below() {
+        let l = layer("Pad lush", "Maker - VST - JN-106");
+        assert_eq!(layer_title(&l), "Pad lush");
+        assert_eq!(layer_detail(&l), "JN-106 · Strings 2");
+    }
+
+    /// Not renamed (the default name, or a device's numbered one): the plugin, as before.
+    #[test]
+    fn a_sound_not_renamed_shows_its_plugin() {
+        for name in ["JN-106", "JN-106 2", ""] {
+            let l = layer(name, "Maker - VST - JN-106");
+            assert_eq!(layer_title(&l), "JN-106", "{name:?}");
+            assert_eq!(layer_detail(&l), "Strings 2", "{name:?}");
+        }
     }
 }

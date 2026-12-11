@@ -1,0 +1,22 @@
+[package]
+name = "update"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+description = "Over-the-air updates: the signed release feed, the download, the staged package (docs/updates.md)"
+
+[[bin]]
+name = "livesign"
+path = "src/bin/livesign.rs"
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1"
+# The release feed and the package over HTTPS (the same client as the plugin store and reports).
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+sha2 = "0.10"
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+# The feed's signature: ed25519, the public key in src/key.rs.
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }

@@ -18,6 +18,10 @@ MPC keys (the default), a MIDI channel from any input or one device, or the aux 
 area: 24 512 1232 80
 Expression: the sound follows the expression pedal from its heel level up to its own level. Sustain: tap so it ignores the sustain pedal (a dry bass split). Split fade: keys past the zone's edges still play, softer, so a split blends. Song key: moves every sound of this song, on top of each sound's own transpose.
 
+## Scale lock
+area: 24 612 1232 100
+Wrong keys play the nearest scale note before the sound hears them, with no delay; the split still goes by the key pressed. [Lock]: Scale, Chord (only the chord your other hand holds), Chord + scale, then off. [Key from]: the song's key, the key heard (Settings > CHORDS) or its own ([Key] steps it, [Major/minor] flips it). [Wrong note]: nearest, next up or silent. [White keys]: the white keys play the scale from C as tonic.
+
 ## Done
 area: 1116 86 140 56
 hands: TRACK EDIT

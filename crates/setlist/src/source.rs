@@ -77,6 +77,8 @@ pub fn sync<S: Source + ?Sized>(source: &S, cache: &Cache, wanted: Option<&str>,
     match source.fetch(wanted, cached.as_ref(), today) {
         Ok(mut set) => {
             set.synced_at = Some(now_utc());
+            // The songs added on the MPC during the gig stay (`extras`).
+            crate::extras::apply_beside(cache, &mut set);
             let error = cache.save(&set).err().map(SyncError::Write);
             SyncOutcome { set: Some(set), fresh: true, error }
         }
