@@ -16,5 +16,5 @@ path = "src/main.rs"
 [dependencies]
 update = { path = "../crates/update" }
 eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
-russh = { version = "0.54", default-features = false, features = ["ring", "rsa", "flate2"] }
+russh = { version = "0.60", default-features = false, features = ["ring", "rsa", "flate2"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync"] }
