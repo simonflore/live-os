@@ -289,6 +289,9 @@ export component SamplesSheet inherits Rectangle {
     in property <string> drop-url;
     in property <string> message;
     callback send(string);
+    callback sample-source(string);
+    callback sample-edit(string);
+    callback sample-delete(string);
 
     // Send: the first pad (0..63), the bank shown, song or step, and where to.
     in-out property <int> send-pad: 0;
@@ -341,7 +344,7 @@ export component SamplesSheet inherits Rectangle {
             border-width: 1px;
             border-color: root.source == s.source ? Palette.edit : Palette.border;
             opacity: s.present || s.source == "library" || s.source == "web" ? 1.0 : 0.45;
-            clicked => { root.page = 0; root.op("{\"op\":\"source\",\"source\":\"" + s.source + "\"}"); }
+            clicked => { root.page = 0; root.sample-source(s.source); }
             Icon {
                 x: 14px;
                 y: (parent.height - self.height) / 2;
@@ -397,7 +400,7 @@ export component SamplesSheet inherits Rectangle {
                     border-width: 1px;
                     border-color: i == root.selected && !e.folder ? Palette.edit : Palette.border;
                     clicked => { if (e.folder) { root.page = 0; } root.op("{\"op\":\"open\",\"index\":" + i + "}"); }
-                    double-clicked => { if (root.library && e.id != "") { root.op("{\"op\":\"edit\",\"id\":\"" + e.id + "\"}"); root.tab = 1; } }
+                    double-clicked => { if (root.library && e.id != "") { root.sample-edit(e.id); root.tab = 1; } }
                     Icon { x: 14px; y: 17px; name: e.folder ? "folder" : "wave"; tint: e.folder ? Palette.text2 : Palette.amber; }
                     Text { x: 50px; width: parent.width - 170px; height: parent.height; vertical-alignment: center; text: e.name; font-size: 17px; color: Palette.text; overflow: elide; }
                     Mono { x: parent.width - 116px; width: 104px; height: parent.height; vertical-alignment: center; horizontal-alignment: right; text: e.folder ? "" : e.detail; font-size: 14px; color: Palette.muted; }
@@ -453,8 +456,8 @@ export component SamplesSheet inherits Rectangle {
                 label: "CHOP";
                 accent: Palette.amber;
                 active: true;
-                enabled: root.selected < root.entries.length;
-                clicked => { root.op("{\"op\":\"edit\",\"id\":\"" + root.entries[root.selected].id + "\"}"); root.tab = 1; }
+                enabled: root.selected >= 0 && root.selected < root.entries.length;
+                clicked => { root.sample-edit(root.entries[root.selected].id); root.tab = 1; }
             }
             if root.library: Tile {
                 x: 0;
@@ -463,8 +466,8 @@ export component SamplesSheet inherits Rectangle {
                 height: 64px;
                 icon: "trash";
                 label: "TRASH";
-                enabled: root.selected < root.entries.length;
-                clicked => { root.op("{\"op\":\"delete\",\"id\":\"" + root.entries[root.selected].id + "\"}"); }
+                enabled: root.selected >= 0 && root.selected < root.entries.length;
+                clicked => { root.sample-delete(root.entries[root.selected].id); }
             }
             Tile {
                 x: 0;

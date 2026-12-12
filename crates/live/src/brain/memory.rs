@@ -24,6 +24,77 @@ impl Brain {
                 }
             }
         }
+        for s in self.prune(h) {
+            o.render(ToRender::Silence { slot: s as u8 });
+        }
+    }
+
+    /// Gives back the hosts no held song plays any more, which letting a song go leaves running:
+    /// a device started for a step that wanted one more of its kind (the show's own devices stay),
+    /// and a sound's own chain whose sounds in the held songs have none (a device's chain stays
+    /// with the device otherwise, the device never being let go).
+    /// Seen 12 Dec 2026: a tour of the set left 16 hosts and about 430 MB free where the show
+    /// started with 9 and 1.8 GB, and the next big song had the kernel kill a Piano host.
+    /// A device the song being loaded has taken already (`claimed`) stays. The slots stopped, to
+    /// be silenced.
+    pub(super) fn prune(&mut self, h: &mut dyn Hosts) -> Vec<usize> {
+        let mut stopped = Vec::new();
+        let wanted: HashSet<usize> = self.loaded.values().flat_map(|l| l.sounds.steps.values()).flat_map(|st| &st.layers).filter_map(|l| l.device.map(usize::from)).chain(self.claimed.iter().copied()).collect();
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        for d in 0..self.devices.len() {
+            let plugin = self.devices[d].clone();
+            if plugin.is_empty() {
+                continue;
+            }
+            let n = seen.entry(plugin.clone()).or_insert(0);
+            *n += 1;
+            let own = self.devices_cfg.iter().filter(|p| **p == plugin).count();
+            if *n <= own || wanted.contains(&d) {
+                continue;
+            }
+            let s = self.device_slot[d];
+            self.devices[d].clear();
+            self.device_slot[d] = NO_SLOT;
+            self.device_owner.remove(&s);
+            self.device_pending.remove(&s);
+            self.device_dirty.remove(&s);
+            self.release_slot(s, h, &mut stopped);
+        }
+        let chains: HashSet<usize> = self
+            .loaded
+            .values()
+            .flat_map(|l| l.sounds.steps.iter().filter_map(move |(step, st)| l.slots.get(step).map(|v| (st, v))))
+            .flat_map(|(st, v)| st.layers.iter().zip(v).filter(|(l, _)| l.insert.is_some()).map(|(_, &s)| s))
+            .collect();
+        let gone: Vec<usize> = self.inserts.keys().copied().filter(|s| !chains.contains(s)).collect();
+        for s in gone {
+            if let Some((r, _)) = self.inserts.remove(&s) {
+                self.insert_given.remove(&r);
+                self.insert_names.remove(&r);
+                self.release_slot(r, h, &mut stopped);
+            }
+        }
+        stopped
+    }
+
+    /// Stops the host on slot `s` and forgets what was kept of it.
+    fn release_slot(&mut self, s: usize, h: &mut dyn Hosts, stopped: &mut Vec<usize>) {
+        if s == NO_SLOT {
+            return;
+        }
+        if let Some((r, _)) = self.inserts.remove(&s) {
+            self.insert_given.remove(&r);
+            self.insert_names.remove(&r);
+            self.release_slot(r, h, stopped);
+        }
+        h.release(s);
+        self.used[s] = false;
+        self.names.remove(&s);
+        self.shapes.remove(&s);
+        self.rss_base.remove(&s);
+        self.rotary_param.remove(&s);
+        self.tempo_told.remove(&s);
+        stopped.push(s);
     }
 
     /// Writes the song's edits (saving by hand: keeps them; Locked: drops them) and stops its
@@ -94,6 +165,7 @@ impl Brain {
                 return true;
             }
             self.let_go(&g, h, None);
+            self.prune(h);
         }
         h.mem_free_mb().is_none_or(|mb| mb >= need)
     }

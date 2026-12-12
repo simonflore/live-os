@@ -11,6 +11,7 @@
 use super::*;
 use rig::control::Ask;
 use rig::library::{self, Kind};
+use super::rest::Rested;
 
 pub(super) struct Trying {
     kind: Kind,
@@ -59,7 +60,7 @@ impl Brain {
                 self.trying = Some(Trying { kind, song_id, before, was_edited, was_dirty: self.dirty_since, names, at, from: String::new(), sounds: Vec::new() });
             }
         }
-        self.try_load(h, o);
+        self.pick(Rested::Try, h, o);
     }
 
     /// `Cmd::TryMove`: the next or previous preset, round the list.
@@ -67,7 +68,7 @@ impl Brain {
         let Some(t) = self.trying.as_mut() else { return };
         let n = t.names.len() as i32;
         t.at = (t.at as i32 + delta).rem_euclid(n) as usize;
-        self.try_load(h, o);
+        self.pick(Rested::Try, h, o);
     }
 
     /// `Cmd::TryLetter`: the first preset of the next or previous letter, round the list.
@@ -79,11 +80,11 @@ impl Brain {
         let i = letters.iter().position(|&l| l == here).unwrap_or(0) as i32;
         let want = letters[(i + delta.signum()).rem_euclid(letters.len() as i32) as usize];
         t.at = t.names.iter().position(|n| letter_of(n) == want).unwrap_or(0);
-        self.try_load(h, o);
+        self.pick(Rested::Try, h, o);
     }
 
     /// The preset at the cursor on the step, in place of what is there.
-    fn try_load(&mut self, h: &mut dyn Hosts, o: &mut dyn Out) {
+    pub(super) fn try_load(&mut self, h: &mut dyn Hosts, o: &mut dyn Out) {
         let Some(t) = self.trying.as_ref() else { return };
         let (kind, name) = (t.kind, t.names[t.at].clone());
         let p = match library::load(&library::dir_for(&self.paths.sounds), kind, &name) {
@@ -113,7 +114,8 @@ impl Brain {
     }
 
     /// `Cmd::TryKeep`: the preset playing stays, and is saved as any edit is.
-    pub(super) fn try_keep(&mut self) {
+    pub(super) fn try_keep(&mut self, h: &mut dyn Hosts, o: &mut dyn Out) {
+        self.load_picked(h, o); // the one shown, not the one before it
         if let Some(t) = self.trying.take() {
             self.message = format!("{} kept on this step", t.names[t.at]);
             self.dirty_since = Some(Instant::now());

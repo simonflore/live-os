@@ -295,3 +295,98 @@ fn names_fit_a_fat_card_and_missing_plugins_are_named() {
     std::env::set_var("TZ", "UTC");
     assert_eq!(when_text("2026-12-10T13:30:00Z"), "10 Dec 2026 13:30");
 }
+
+#[test]
+fn format_zero_is_refused() {
+    let (b, card) = (tmp("fmt0-b"), tmp("fmt0-card"));
+    put(&b, "global.json", "{}");
+    let dir = export(&b, &card, "B", &opts(), &mut none).unwrap();
+    let mut m: serde_json::Value = serde_json::from_slice(&fs::read(dir.join(MANIFEST)).unwrap()).unwrap();
+    m["format"] = 0.into();
+    fs::write(dir.join(MANIFEST), m.to_string()).unwrap();
+    assert!(read(&dir).is_err());
+}
+
+#[test]
+fn long_folder_names_do_not_end_in_dots_or_spaces() {
+    let dotted = format!("{}...tail", "a".repeat(63));
+    let out = folder_name(&dotted);
+    assert_eq!(out, "a".repeat(63));
+    assert!(!out.ends_with('.') && !out.ends_with(' '));
+
+    let spaced = format!("{}   tail", "b".repeat(62));
+    let out = folder_name(&spaced);
+    assert_eq!(out, "b".repeat(62));
+    assert!(!out.ends_with('.') && !out.ends_with(' '));
+
+    let only_dots_after_prefix = format!("{}....", ".".repeat(70));
+    assert_eq!(folder_name(&only_dots_after_prefix), "Setup");
+}
+
+#[test]
+fn manifest_bytes_saturates_and_request_rejects_overflowing_sizes() {
+    let m = Manifest {
+        format: FORMAT,
+        name: "Huge".into(),
+        created: "2026-12-10T13:30:00Z".into(),
+        made_by: String::new(),
+        items: vec!["global.json".into(), "devices.json".into()],
+        files: vec![
+            Entry { path: "global.json".into(), size: u64::MAX - 10, sha256: None },
+            Entry { path: "devices.json".into(), size: 100, sha256: None },
+        ],
+        plugins: vec![],
+        extensions: vec![],
+        songs: 0,
+        presets: 0,
+        samples: 0,
+    };
+    assert_eq!(m.bytes(), u64::MAX);
+
+    let (root, card) = (tmp("ovf-root"), tmp("ovf-card"));
+    let dir = card.join("Huge");
+    fs::create_dir_all(dir.join(FILES)).unwrap();
+    fs::write(dir.join(MANIFEST), serde_json::to_vec(&m).unwrap()).unwrap();
+    let err = request(&root, &dir).unwrap_err();
+    assert!(err.contains("Not enough room"), "{err}");
+    assert!(!pending(&root));
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_rejects_symlinks_in_setup_folder() {
+    use std::os::unix::fs::symlink;
+
+    // 1. Leaf file replaced by a symlink pointing outside the setup folder.
+    let (a, b, card) = (tmp("sym-a"), tmp("sym-b"), tmp("sym-card"));
+    band_a(&a);
+    let secret = tmp("sym-secret").join("secret.txt");
+    fs::write(&secret, "TOPSECRET").unwrap();
+    put(&b, "global.json", "TOPSECRET");
+    let dir = export(&b, &card, "Sym", &opts(), &mut none).unwrap();
+    let target = dir.join(FILES).join("global.json");
+    fs::remove_file(&target).unwrap();
+    symlink(&secret, &target).unwrap();
+
+    request(&a, &dir).unwrap();
+    let err = resume(&a, &mut none).unwrap_err();
+    assert!(err.contains("nothing changed"), "{err}");
+    assert_eq!(text(&a, "global.json").unwrap(), r#"{"line_db": -3.0}"#);
+    assert!(!pending(&a));
+
+    // 2. Intermediate directory replaced by a symlink.
+    let (a2, b2, card2) = (tmp("symdir-a"), tmp("symdir-b"), tmp("symdir-card"));
+    band_a(&a2);
+    let ext_dir = tmp("symdir-ext");
+    fs::write(ext_dir.join("hit.json"), "{}").unwrap();
+    put(&b2, "sounds/hit.json", "{}");
+    let dir2 = export(&b2, &card2, "SymDir", &opts(), &mut none).unwrap();
+    fs::remove_dir_all(dir2.join(FILES).join("sounds")).unwrap();
+    symlink(&ext_dir, dir2.join(FILES).join("sounds")).unwrap();
+
+    request(&a2, &dir2).unwrap();
+    let err2 = resume(&a2, &mut none).unwrap_err();
+    assert!(err2.contains("nothing changed"), "{err2}");
+    assert!(a2.join("sounds/song-1.json").exists());
+    assert!(!pending(&a2));
+}

@@ -29,6 +29,7 @@ pub enum PluginError {
     NullEffect,
     NoLibraryInFolder,
     AmbiguousFolder(Vec<std::path::PathBuf>),
+    InvalidConfig(String),
 }
 
 impl fmt::Display for PluginError {
@@ -41,6 +42,7 @@ impl fmt::Display for PluginError {
             PluginError::NullEffect => write!(f, "VSTPluginMain returned a null effect or a null object"),
             PluginError::NoLibraryInFolder => write!(f, "no .so or .dylib in the plugin folder"),
             PluginError::AmbiguousFolder(v) => write!(f, "more than one library in the plugin folder: {v:?}"),
+            PluginError::InvalidConfig(e) => write!(f, "invalid plugin configuration: {e}"),
         }
     }
 }

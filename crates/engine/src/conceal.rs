@@ -35,24 +35,30 @@ impl Concealer {
     /// Adds this period's audio into `out_l` and `out_r`. `got` is the host's block, or `None`
     /// for a miss (or a host that is not running). Never allocates.
     pub fn apply(&mut self, got: Option<(&[f32], &[f32])>, out_l: &mut [f32], out_r: &mut [f32]) {
-        let n = out_l.len().min(out_r.len()).min(self.last_l.len());
+        let n = out_l.len().min(out_r.len()).min(self.last_l.len()).min(self.last_r.len());
         match (got, self.mode) {
             (Some((l, r)), Mode::Good) => {
-                for i in 0..n {
+                let m = n.min(l.len()).min(r.len());
+                for i in 0..m {
                     out_l[i] += l[i];
                     out_r[i] += r[i];
                 }
-                self.last_l[..n].copy_from_slice(&l[..n]);
-                self.last_r[..n].copy_from_slice(&r[..n]);
+                self.last_l[..m].copy_from_slice(&l[..m]);
+                self.last_r[..m].copy_from_slice(&r[..m]);
+                self.last_l[m..n].fill(0.0);
+                self.last_r[m..n].fill(0.0);
             }
             (Some((l, r)), Mode::Silent) => {
-                for i in 0..n {
-                    let g = ramp_up(i, n);
+                let m = n.min(l.len()).min(r.len());
+                for i in 0..m {
+                    let g = ramp_up(i, m);
                     out_l[i] += l[i] * g;
                     out_r[i] += r[i] * g;
                 }
-                self.last_l[..n].copy_from_slice(&l[..n]);
-                self.last_r[..n].copy_from_slice(&r[..n]);
+                self.last_l[..m].copy_from_slice(&l[..m]);
+                self.last_r[..m].copy_from_slice(&r[..m]);
+                self.last_l[m..n].fill(0.0);
+                self.last_r[m..n].fill(0.0);
                 self.mode = Mode::Good;
             }
             (None, Mode::Good) => {
@@ -118,5 +124,18 @@ mod tests {
         let b = [0.5; N];
         c.apply(Some((&b, &b)), &mut l, &mut r);
         assert_eq!((l[0], r[0]), (1.5, 2.5));
+    }
+
+    #[test]
+    fn shorter_input_slices_do_not_panic() {
+        let mut c = Concealer::new(N);
+        let (mut l, mut r) = ([0.0; N], [0.0; N]);
+        let short_l = [0.5; 10];
+        let short_r = [0.25; 6];
+        c.apply(Some((&short_l, &short_r)), &mut l, &mut r);
+        assert_eq!((l[5], r[5], l[6], r[6]), (0.5, 0.25, 0.0, 0.0));
+        // Transition to Silent and back with short slices.
+        c.apply(None, &mut l, &mut r);
+        c.apply(Some((&short_l, &short_r)), &mut l, &mut r);
     }
 }

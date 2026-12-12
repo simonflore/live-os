@@ -16,6 +16,10 @@ use crate::state::Layout;
 
 /// Files a package must hold to be installable.
 pub const REQUIRED: &[&str] = &["install.sh", "VERSION", "SHA256SUMS", "bin/superd", "bin/lived", "bin/mpc-ui", "live/live-start.sh", "live/live-update.sh", "live/stock-check.sh", "live/stock-firmware"];
+/// Maximum total unpacked bytes accepted from a package archive.
+pub const MAX_UNPACKED: u64 = 512 * 1024 * 1024;
+/// Maximum number of entries accepted from a package archive.
+const MAX_ENTRIES: usize = 10_000;
 
 /// Unpacks `package` (already checked against `m`) and marks it ready.
 pub fn unpack(package: &Path, m: &Manifest, layout: &Layout) -> Result<PathBuf, String> {
@@ -29,9 +33,29 @@ pub fn unpack(package: &Path, m: &Manifest, layout: &Layout) -> Result<PathBuf, 
         return Err(e);
     }
     let staged = layout.staged();
-    let _ = std::fs::remove_dir_all(&staged);
-    std::fs::rename(&new, &staged).map_err(|e| format!("cannot keep the package ({e})"))?;
-    layout.mark_ready(m).map_err(|e| format!("cannot keep the package ({e})"))?;
+    let old = dir.join("staged.old");
+    let _ = std::fs::remove_dir_all(&old);
+    let had_old = if staged.exists() {
+        std::fs::rename(&staged, &old).map_err(|e| format!("cannot keep the package ({e})"))?;
+        true
+    } else {
+        false
+    };
+    if let Err(e) = std::fs::rename(&new, &staged) {
+        if had_old {
+            let _ = std::fs::rename(&old, &staged);
+        }
+        let _ = std::fs::remove_dir_all(&new);
+        return Err(format!("cannot keep the package ({e})"));
+    }
+    if let Err(e) = layout.mark_ready(m) {
+        let _ = std::fs::remove_dir_all(&staged);
+        if had_old {
+            let _ = std::fs::rename(&old, &staged);
+        }
+        return Err(format!("cannot keep the package ({e})"));
+    }
+    let _ = std::fs::remove_dir_all(&old);
     Ok(staged)
 }
 
@@ -58,11 +82,21 @@ fn inner(path: &Path, top: &mut Option<String>) -> Result<Option<PathBuf>, Strin
 }
 
 fn extract(package: &Path, into: &Path) -> Result<(), String> {
+    extract_limited(package, into, MAX_UNPACKED)
+}
+
+fn extract_limited(package: &Path, into: &Path, max_unpacked: u64) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     let file = std::fs::File::open(package).map_err(|e| format!("cannot read the download ({e})"))?;
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(std::io::BufReader::new(file)));
     let mut top = None;
+    let mut unpacked = 0u64;
+    let mut entries = 0usize;
     for entry in archive.entries().map_err(|e| format!("the package does not unpack ({e})"))? {
+        entries += 1;
+        if entries > MAX_ENTRIES {
+            return Err("the package has too many files".into());
+        }
         let mut entry = entry.map_err(|e| format!("the package does not unpack ({e})"))?;
         let path = entry.path().map_err(|e| format!("the package does not unpack ({e})"))?.into_owned();
         let kind = entry.header().entry_type();
@@ -81,11 +115,19 @@ fn extract(package: &Path, into: &Path) -> Result<(), String> {
         if kind.is_dir() {
             std::fs::create_dir_all(&dest).map_err(|e| format!("cannot unpack ({e})"))?;
         } else if kind.is_file() {
+            let remaining = max_unpacked.saturating_sub(unpacked);
+            if entry.size() > remaining {
+                return Err("the unpacked package is too large".into());
+            }
             if let Some(d) = dest.parent() {
                 std::fs::create_dir_all(d).map_err(|e| format!("cannot unpack ({e})"))?;
             }
             let mut out = std::fs::File::create(&dest).map_err(|e| format!("cannot unpack ({e})"))?;
-            std::io::copy(&mut entry, &mut out).map_err(|e| format!("the package does not unpack ({e})"))?;
+            let n = std::io::copy(&mut (&mut entry).take(remaining.saturating_add(1)), &mut out).map_err(|e| format!("the package does not unpack ({e})"))?;
+            unpacked = unpacked.saturating_add(n);
+            if unpacked > max_unpacked {
+                return Err("the unpacked package is too large".into());
+            }
             let exec = entry.header().mode().map(|m| m & 0o111 != 0).unwrap_or(false);
             let mode = if exec { 0o755 } else { 0o644 };
             std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(mode)).map_err(|e| format!("cannot unpack ({e})"))?;
@@ -103,10 +145,16 @@ fn files(dir: &Path, base: &Path, out: &mut Vec<String>) -> std::io::Result<()> 
     for e in std::fs::read_dir(dir)? {
         let e = e?;
         let p = e.path();
-        if e.file_type()?.is_dir() {
+        let ft = e.file_type()?;
+        if ft.is_symlink() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "symlink in staged package"));
+        }
+        if ft.is_dir() {
             files(&p, base, out)?;
-        } else {
+        } else if ft.is_file() {
             out.push(p.strip_prefix(base).unwrap_or(&p).to_string_lossy().into_owned());
+        } else {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "special file in staged package"));
         }
     }
     Ok(())
@@ -128,8 +176,13 @@ fn sha256(path: &Path) -> std::io::Result<String> {
 
 /// The unpacked package is whole, unchanged and the version the feed named.
 pub fn verify(dir: &Path, m: &Manifest) -> Result<(), String> {
+    if !std::fs::symlink_metadata(dir).is_ok_and(|md| md.file_type().is_dir()) {
+        return Err("staged package directory is missing".into());
+    }
+    let mut all = Vec::new();
+    files(dir, dir, &mut all).map_err(|e| format!("cannot read the package ({e})"))?;
     for r in REQUIRED {
-        if !dir.join(r).is_file() {
+        if !dir.join(r).symlink_metadata().is_ok_and(|md| md.file_type().is_file()) {
             return Err(format!("the package has no {r}"));
         }
     }
@@ -143,9 +196,12 @@ pub fn verify(dir: &Path, m: &Manifest) -> Result<(), String> {
         let (hash, name) = line.split_once(char::is_whitespace).ok_or("SHA256SUMS does not read")?;
         let name = name.trim_start().trim_start_matches('*');
         let name = name.strip_prefix("./").unwrap_or(name).to_string();
-        let path = dir.join(&name);
-        if name.split('/').any(|c| c == ".." || c.is_empty()) {
+        if name.contains('\\') || name.split('/').any(|c| c == ".." || c == "." || c.is_empty()) {
             return Err(format!("SHA256SUMS names an odd path: {name}"));
+        }
+        let path = dir.join(&name);
+        if !path.symlink_metadata().is_ok_and(|md| md.file_type().is_file()) {
+            return Err(format!("the package has no {name}"));
         }
         let got = sha256(&path).map_err(|_| format!("the package has no {name}"))?;
         if got != hash.to_ascii_lowercase() {
@@ -153,8 +209,6 @@ pub fn verify(dir: &Path, m: &Manifest) -> Result<(), String> {
         }
         listed.insert(name);
     }
-    let mut all = Vec::new();
-    files(dir, dir, &mut all).map_err(|e| format!("cannot read the package ({e})"))?;
     if let Some(extra) = all.iter().find(|f| f.as_str() != "SHA256SUMS" && !listed.contains(f.as_str())) {
         return Err(format!("{extra} is not in SHA256SUMS"));
     }
@@ -300,5 +354,17 @@ pub mod tests {
             assert!(e.contains(why), "{why}: {e}");
             assert!(!l.staged().exists());
         }
+    }
+
+    #[test]
+    fn oversized_unpacked_package_is_refused() {
+        let l = layout("bomb");
+        let pkg = package("0.3.0", &[("big.bin", &[0u8; 4096])]);
+        let f = l.dir().join("p.tar.gz");
+        std::fs::write(&f, &pkg).unwrap();
+        let out = l.dir().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let e = extract_limited(&f, &out, 1024).unwrap_err();
+        assert!(e.contains("too large"), "{e}");
     }
 }

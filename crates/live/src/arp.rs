@@ -88,10 +88,9 @@ pub struct Arp {
     origin: i64,
     queue: [Ev; QUEUE],
     nq: usize,
-    /// Per note: the serial of the note-on that sounds now (0: none), so an earlier note's
-    /// queued off never ends a newer one on the same key.
-    sounding: [u32; 128],
-    sounding_ch: [u8; 128],
+    /// Per channel and note: the serial of the note-on that sounds now (0: none), so an earlier
+    /// note's queued off never ends a newer one on the same key, and channels never collide.
+    sounding: [[u32; 128]; 16],
     serial: u32,
     /// Keys passed straight through while the arp is off: a bit per channel per note.
     through: [u16; 128],
@@ -127,8 +126,7 @@ impl Arp {
             origin: 0,
             queue: [Ev::default(); QUEUE],
             nq: 0,
-            sounding: [0; 128],
-            sounding_ch: [0; 128],
+            sounding: [[0; 128]; 16],
             serial: 0,
             through: [0; 128],
         }
@@ -274,10 +272,12 @@ impl Arp {
 
     fn release_all(&mut self, emit: &mut impl FnMut(usize, [u8; 3])) {
         self.nq = 0;
-        for n in 0..128 {
-            if self.sounding[n] != 0 {
-                emit(0, [0x80 | self.sounding_ch[n], n as u8, 0]);
-                self.sounding[n] = 0;
+        for ch in 0..16u8 {
+            for n in 0..128 {
+                if self.sounding[ch as usize][n] != 0 {
+                    emit(0, [0x80 | ch, n as u8, 0]);
+                    self.sounding[ch as usize][n] = 0;
+                }
             }
         }
     }
@@ -354,12 +354,15 @@ impl Arp {
                 n -= 1;
             }
             let late = (base - self.step_beat(n, clock)) * spb / clock.sr;
-            self.begin_chord(n);
-            if late <= CATCH_S && self.last_step.is_none_or(|l| l <= n) {
+            if late <= CATCH_S && self.last_step.is_none_or(|l| l < n) {
+                self.begin_chord(n);
                 self.fire(n, 0, spb, clock);
                 self.last_step = Some(n);
-            } else if self.last_step.is_none() {
-                self.last_step = Some(n);
+            } else {
+                self.begin_chord(n + 1);
+                if self.last_step.is_none_or(|l| l < n) {
+                    self.last_step = Some(n);
+                }
             }
         } else if self.fresh && playing {
             self.begin_chord(0);
@@ -374,8 +377,8 @@ impl Arp {
                 let off = (((b - base) * spb).round().max(0.0) as usize).min(frames.saturating_sub(1));
                 if self.nheld > 0 {
                     self.fire(n, off, spb, clock);
+                    self.last_step = Some(n);
                 }
-                self.last_step = Some(n);
             }
             n += 1;
         }
@@ -459,7 +462,7 @@ impl Arp {
             let off_at = on_at + dur.round().max(1.0) as i64;
             for &(note, vel, ch) in &notes[..count] {
                 let nn = note as i32 + shift;
-                if !(0..=127).contains(&nn) {
+                if !(0..=127).contains(&nn) || self.nq + 2 > QUEUE {
                     continue;
                 }
                 let v = self.velocity(vel, st.accent, ghost);
@@ -658,17 +661,20 @@ impl Arp {
             self.nq -= 1;
             self.queue[b] = self.queue[self.nq];
             let off = (e.at - start).clamp(0, (end - start - 1).max(0)) as usize;
+            let ch = (e.ch & 0x0F) as usize;
             let n = e.note as usize;
             if e.on {
-                if self.sounding[n] != 0 {
-                    emit(off, [0x80 | self.sounding_ch[n], e.note, 0]);
+                if self.sounding[ch][n] != 0 {
+                    emit(off, [0x80 | e.ch, e.note, 0]);
                 }
                 self.serial = self.serial.wrapping_add(1).max(1);
-                self.sounding[n] = self.serial;
-                self.sounding_ch[n] = e.ch;
+                self.sounding[ch][n] = self.serial;
                 emit(off, [0x90 | e.ch, e.note, e.vel]);
-                // Its off is the next queued off for this note without a serial.
-                if let Some(j) = (0..self.nq).filter(|&j| !self.queue[j].on && self.queue[j].note == e.note && self.queue[j].serial == 0).min_by_key(|&j| self.queue[j].at) {
+                // Its off is the next queued off for this channel and note without a serial.
+                if let Some(j) = (0..self.nq)
+                    .filter(|&j| !self.queue[j].on && self.queue[j].ch == e.ch && self.queue[j].note == e.note && self.queue[j].serial == 0)
+                    .min_by_key(|&j| self.queue[j].at)
+                {
                     self.queue[j].serial = self.serial;
                 }
             } else {
@@ -676,9 +682,9 @@ impl Arp {
                     // An off whose on is still queued later: leave it for that on.
                     e.serial = u32::MAX;
                 }
-                if self.sounding[n] == e.serial {
+                if self.sounding[ch][n] == e.serial {
                     emit(off, [0x80 | e.ch, e.note, 0]);
-                    self.sounding[n] = 0;
+                    self.sounding[ch][n] = 0;
                 }
             }
         }

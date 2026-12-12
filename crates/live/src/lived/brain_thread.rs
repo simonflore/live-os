@@ -7,7 +7,6 @@
 use super::*;
 use live::link::{Ask, Tell};
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 #[allow(clippy::too_many_arguments)]
@@ -45,7 +44,9 @@ fn brain_run(args: Args, base: PathBuf, parent: libc::pid_t) -> Result<u8, Strin
     let again = sh.brains.fetch_add(1, Ordering::Relaxed) > 0;
 
     // A setup restore waits for this start, before the set and the sounds are read (`live::setups`).
-    let restored = live::setups::at_start(args.sounds.parent().unwrap_or(Path::new("/storage/mpc-live-os")));
+    sh.beat();
+    let restored = live::setups::at_start_beating(args.sounds.parent().unwrap_or(Path::new("/storage/mpc-live-os")), || sh.beat());
+    sh.beat();
     // A setlist that is missing, damaged or too new is a data problem, not a reason to fail the
     // start (three failed starts would drop to safe mode): play an empty set and say why.
     let (set, set_error) = match setlist::Cache::new(&args.set).load() {
@@ -122,13 +123,15 @@ fn brain_run(args: Args, base: PathBuf, parent: libc::pid_t) -> Result<u8, Strin
     if let Some(r) = restored {
         brain.say(&r.say);
     }
-    let mut hosts = RealHosts { link: link.clone(), sh, base: base.clone(), adopting: again, has: HashMap::new() };
+    let mut hosts = RealHosts { link: link.clone(), sh, base: base.clone(), adopting: again, adopt: AdoptState::default() };
     let mut out = RealOut { link: link.clone(), sh };
     let (from_render, meters, stop) = (&sh.from_render, &sh.meters, &sh.brain_stop);
 
     brain.start(&mut hosts, &mut out);
     hosts.adopted();
     if again {
+        while meters.line_dec.pop().is_some() {}
+        brain.sync_follow(meters.dec_count.load(Ordering::Relaxed));
         eprintln!("lived brain: started beside the playing engine");
         brain.say("The brain started again; the sound played on. Edits that were not saved are gone");
     }
@@ -174,6 +177,7 @@ fn brain_run(args: Args, base: PathBuf, parent: libc::pid_t) -> Result<u8, Strin
                 brain.pedal(FromRender::Pedal(m), &mut hosts, &mut out, now);
             }
             brain.pedal_tick(&mut hosts, &mut out, now);
+            brain.rest_tick(&mut hosts, &mut out, now);
             if sh.ports_gen.load(Ordering::Relaxed) != ports_seen {
                 if let Tell::Ports { ports, gen } = link.borrow_mut().ask(&Ask::Ports) {
                     ports_seen = gen;
@@ -197,7 +201,7 @@ fn brain_run(args: Args, base: PathBuf, parent: libc::pid_t) -> Result<u8, Strin
                 // Kept on tmpfs during the show (no write to /storage per step), so a restarted
                 // lived comes back at the same place; written to /storage on a clean stop.
                 kept = brain.position();
-                if let Err(e) = std::fs::write(&position.run, kept.to_string()) {
+                if let Err(e) = setlist::write_atomic(&position.run, kept.to_string().as_bytes()) {
                     eprintln!("lived: position not kept: {e}");
                 }
             }
@@ -237,7 +241,7 @@ fn brain_run(args: Args, base: PathBuf, parent: libc::pid_t) -> Result<u8, Strin
             }
             let count = meters.dec_count.load(Ordering::Relaxed);
             let at = f64::from_bits(meters.dec_beat.load(Ordering::Relaxed));
-            let fin = live::brain::FollowInput { line: &line_buf, count, beat: at.is_finite().then_some(at), clock: clock_in_bpm() };
+            let fin = live::brain::FollowInput { line: &line_buf, count, beat: at.is_finite().then_some(at), clock: clock_in_bpm(sh) };
             brain.follow_tick(fin, &mut hosts, &mut out, now);
             meters.listen.store(brain.listening(), Ordering::Relaxed);
             let seq = meters.seq.load(Ordering::Relaxed);
@@ -279,6 +283,9 @@ fn brain_run(args: Args, base: PathBuf, parent: libc::pid_t) -> Result<u8, Strin
         if let Err(p) = pass {
             let what = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
             eprintln!("lived: brain panic caught: {what}");
+            line_odd = None;
+            while meters.line_dec.pop().is_some() {}
+            brain.sync_follow(meters.dec_count.load(Ordering::Relaxed));
             brain.fault(&what);
         }
         // Not on Linux (no PDEATHSIG there): an engine that is gone takes its brain along.

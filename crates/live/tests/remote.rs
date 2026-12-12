@@ -1087,6 +1087,11 @@ fn trying_ready(name: &str) -> (PathBuf, Brain, FakeHosts, Rec, Remote) {
     (d, b, h, o, r)
 }
 
+/// Browsing has rested: a preset picked is loaded (`Brain::rest_tick`).
+fn rest(b: &mut Brain, h: &mut FakeHosts, o: &mut Rec) {
+    b.rest_tick(h, o, Instant::now() + Duration::from_secs(1));
+}
+
 fn sound_names(r: &mut Remote, b: &mut Brain, h: &mut FakeHosts, o: &mut Rec) -> Vec<String> {
     let st = ask(r, b, h, o, Ask::Step { song: None, step: None });
     st["sounds"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap_or("").to_string()).collect()
@@ -1097,15 +1102,18 @@ fn trying_presets_plays_them_one_by_one_and_done_puts_the_step_back_unsaved() {
     let (d, mut b, mut h, mut o, mut r) = trying_ready("try-done");
     let before = song_file(&d, "s1").unwrap();
     b.command(Cmd::TryPresets { kind: "step".into(), from: None, letter: None }, &mut h, &mut o);
+    rest(&mut b, &mut h, &mut o);
     assert_eq!(sound_names(&mut r, &mut b, &mut h, &mut o).len(), 1, "Alpha: one organ");
     let t = b.take_view(&h, &[], 0.0, 0.0, true).unwrap().trying.expect("trying");
     assert_eq!((t.name.as_str(), t.index, t.total), ("Alpha", 1, 2));
     b.command(Cmd::TryMove { delta: 1 }, &mut h, &mut o);
+    rest(&mut b, &mut h, &mut o);
     assert_eq!(sound_names(&mut r, &mut b, &mut h, &mut o).len(), 2, "Beta: piano and organ");
     b.tick(&mut h, Instant::now() + Duration::from_secs(5));
     b.save_all(&mut h);
     assert_eq!(song_file(&d, "s1").unwrap(), before, "nothing tried is written");
     b.command(Cmd::TryMove { delta: 1 }, &mut h, &mut o);
+    rest(&mut b, &mut h, &mut o);
     assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().trying.unwrap().name, "Alpha", "wraps around");
     b.command(Cmd::TryEnd, &mut h, &mut o);
     assert_eq!(sound_names(&mut r, &mut b, &mut h, &mut o), vec!["Mine".to_string()]);
@@ -1114,10 +1122,26 @@ fn trying_presets_plays_them_one_by_one_and_done_puts_the_step_back_unsaved() {
     assert!(song_file(&d, "s1").unwrap().contains("Mine"));
 }
 
+/// Going through library presets quickly: the name follows each move, and only the preset it
+/// rests on is loaded onto the step ("browse, then load on rest", 12 Dec 2026).
+#[test]
+fn going_through_presets_quickly_loads_only_where_it_rests() {
+    let (_d, mut b, mut h, mut o, mut r) = trying_ready("try-rest");
+    b.command(Cmd::TryPresets { kind: "step".into(), from: None, letter: None }, &mut h, &mut o);
+    for _ in 0..3 {
+        b.command(Cmd::TryMove { delta: 1 }, &mut h, &mut o);
+    }
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().trying.unwrap().name, "Beta", "the name at once");
+    assert_eq!(sound_names(&mut r, &mut b, &mut h, &mut o), vec!["Mine".to_string()], "the step plays on until it rests");
+    rest(&mut b, &mut h, &mut o);
+    assert_eq!(sound_names(&mut r, &mut b, &mut h, &mut o).len(), 2, "Beta, loaded once it rests");
+}
+
 #[test]
 fn a_tried_preset_added_to_the_song_is_saved() {
     let (d, mut b, mut h, mut o, mut r) = trying_ready("try-keep");
     b.command(Cmd::TryPresets { kind: "step".into(), from: Some("Beta".into()), letter: None }, &mut h, &mut o);
+    rest(&mut b, &mut h, &mut o);
     b.command(Cmd::TryKeep, &mut h, &mut o);
     assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().trying.is_none());
     b.tick(&mut h, Instant::now() + Duration::from_secs(5));
@@ -1130,6 +1154,7 @@ fn a_tried_preset_added_to_the_song_is_saved() {
 fn moving_on_while_trying_puts_the_step_back_first() {
     let (_d, mut b, mut h, mut o, mut r) = trying_ready("try-move");
     b.command(Cmd::TryPresets { kind: "step".into(), from: Some("Beta".into()), letter: None }, &mut h, &mut o);
+    rest(&mut b, &mut h, &mut o);
     ask(&mut r, &mut b, &mut h, &mut o, Ask::Goto { song: 1, step: 0 });
     assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().trying.is_none());
     ask(&mut r, &mut b, &mut h, &mut o, Ask::Goto { song: 0, step: 0 });
@@ -1140,6 +1165,7 @@ fn moving_on_while_trying_puts_the_step_back_first() {
 fn while_trying_the_wheel_and_next_step_through_presets_not_the_set() {
     let (_d, mut b, mut h, mut o, _r) = trying_ready("try-keys");
     b.command(Cmd::TryPresets { kind: "step".into(), from: None, letter: None }, &mut h, &mut o);
+    rest(&mut b, &mut h, &mut o);
     b.surface(live::brain::FromRender::Wheel(1), &mut h, &mut o);
     assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().trying.unwrap().name, "Beta");
     b.surface(live::brain::FromRender::Button { button: engine::controls::Button::Plus, down: true }, &mut h, &mut o);
@@ -1153,6 +1179,7 @@ fn while_trying_the_wheel_and_next_step_through_presets_not_the_set() {
 fn trying_sound_presets_plays_each_alone() {
     let (_d, mut b, mut h, mut o, mut r) = trying_ready("try-sound");
     b.command(Cmd::TryPresets { kind: "sound".into(), from: None, letter: None }, &mut h, &mut o);
+    rest(&mut b, &mut h, &mut o);
     assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().trying.unwrap().name, "Solo Organ");
     assert_eq!(sound_names(&mut r, &mut b, &mut h, &mut o).len(), 1);
     b.command(Cmd::TryEnd, &mut h, &mut o);
@@ -1163,6 +1190,7 @@ fn trying_sound_presets_plays_each_alone() {
 fn pushing_the_wheel_while_trying_adds_the_preset_to_the_song() {
     let (d, mut b, mut h, mut o, _r) = trying_ready("try-push");
     b.command(Cmd::TryPresets { kind: "step".into(), from: Some("Beta".into()), letter: None }, &mut h, &mut o);
+    rest(&mut b, &mut h, &mut o);
     b.surface(live::brain::FromRender::Button { button: engine::controls::Button::WheelPush, down: true }, &mut h, &mut o);
     b.surface(live::brain::FromRender::Button { button: engine::controls::Button::WheelPush, down: false }, &mut h, &mut o);
     assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().trying.is_none());

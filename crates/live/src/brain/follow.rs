@@ -33,11 +33,13 @@ pub(super) struct Following {
     nudged: Option<Instant>,
     /// Decimated line-in frames taken so far (`push`), to know where the transport stood.
     taken: u64,
+    /// Consecutive ticks where `taken != inp.count` (resyncs after a jump or dropped frames).
+    lag_ticks: u8,
 }
 
 impl Default for Following {
     fn default() -> Following {
-        Following { follower: Box::new(Follower::new(SAMPLE_RATE)), at: None, mode: StepTempo::Song, bpm: None, state: State::Searching, nudged: None, taken: 0 }
+        Following { follower: Box::new(Follower::new(SAMPLE_RATE)), at: None, mode: StepTempo::Song, bpm: None, state: State::Searching, nudged: None, taken: 0, lag_ticks: 0 }
     }
 }
 
@@ -55,6 +57,13 @@ pub struct FollowInput<'a> {
 }
 
 impl Brain {
+    /// Syncs the brain's decimated frame counter with the engine's (on brain restart or after a
+    /// caught panic), so beat nudging does not stay stuck thinking frames are still in flight.
+    pub fn sync_follow(&mut self, count: u64) {
+        self.following.taken = count;
+        self.following.lag_ticks = 0;
+    }
+
     /// The song's tempo now: followed, else tapped, else the song's own, else 120.
     pub(super) fn song_bpm(&self) -> f64 {
         self.followed_bpm().or_else(|| self.tapped_bpm()).or(self.song().and_then(|s| s.tempo)).filter(|t| (20.0..=300.0).contains(t)).unwrap_or(120.0)
@@ -96,6 +105,18 @@ impl Brain {
         self.follow_step();
         let frames = (inp.line.len() / 2) as u64;
         self.following.taken += frames;
+        let current = if self.following.taken == inp.count {
+            self.following.lag_ticks = 0;
+            true
+        } else if self.following.taken > inp.count || inp.count - self.following.taken > 4096 || self.following.lag_ticks >= 2 {
+            // Count jumped (brain restart, caught panic, or dropped frames): resync without nudging this tick.
+            self.following.taken = inp.count;
+            self.following.lag_ticks = 0;
+            false
+        } else {
+            self.following.lag_ticks += 1;
+            false
+        };
         if self.following.mode == StepTempo::Song {
             return;
         }
@@ -136,7 +157,6 @@ impl Brain {
         }
         // The beat: a little at a time onto the drummer's, while locked and the transport runs.
         if let (Some(p), Some(at), Some(b)) = (phase, inp.beat, self.followed_bpm()) {
-            let current = self.following.taken == inp.count;
             if current && self.following.nudged.is_none_or(|t| now.duration_since(t) >= NUDGE_EVERY) {
                 let target = p + ROUND_TRIP_S * b / 60.0;
                 let off = (target - at).rem_euclid(1.0);

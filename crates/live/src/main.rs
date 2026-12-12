@@ -70,6 +70,7 @@ use threads::*;
 use brain_thread::*;
 use shared::*;
 use engine_link::*;
+use live::combos::EXIT_SAFE_MODE;
 
 const SAMPLE_RATE: u32 = 44100;
 const MIDI_CPU: usize = 3;
@@ -78,9 +79,8 @@ const ENGINE_CPU: usize = 7;
 const ENGINE_PRIO: i32 = 80;
 const HOST_CPUS: [usize; 3] = [4, 5, 6];
 const HOST_PRIO: i32 = 75;
-const EXIT_TO_STOCK: u8 = 10;
-const EXIT_SAFE_MODE: u8 = 11;
-const COMBO_HOLD_S: f64 = 2.0;
+/// The MPC's keybed/pads stayed gone past `MIDI_REOPEN_FOR`: exit gracefully for a restart.
+const EXIT_MIDI_GONE: u8 = 70;
 /// Powering off, the sound fades to silence in this long.
 const FADE_OUT_S: f32 = 0.3;
 /// A footswitch press this long goes back a step instead of on.
@@ -95,6 +95,8 @@ const LINK_FILE: &str = "link";
 const LINK_SOCK: &str = "link.sock";
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Non-zero when a background thread (e.g. `midi_thread`) asks for a graceful shutdown with this exit code.
+static EXIT_REQUESTED: AtomicU8 = AtomicU8::new(0);
 
 /// Periods the render loop has finished, and whether it has ended on purpose (a stop, an exit
 /// code): what the heartbeat goes by.
@@ -211,7 +213,7 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
             Ok(port) => {
                 din_in_ok = true;
                 let (dev, ring) = (dev.clone(), din_in.clone());
-                std::thread::spawn(move || din_in_thread(dev, port, ring));
+                std::thread::spawn(move || din_in_thread(dev, port, ring, sh));
             }
             Err(e) => eprintln!("lived: MIDI IN {dev}: {e} (no MIDI IN this run)"),
         }
@@ -237,7 +239,7 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
     let ports = Arc::new(Mutex::new(PortTable::new(din_in_ok, din_out_ok)));
     {
         let skip: Vec<u32> = args.midi_in.iter().chain(&args.surface_out).chain(&args.din_in).chain(&args.din_out).filter_map(|d| live::ports::card_of(d)).collect();
-        let threads = PortThreads { table: ports.clone(), ins: port_in.clone(), keys: port_keys.clone(), progs: port_progs.clone(), alive: Arc::new(std::array::from_fn(|_| [AtomicBool::new(false), AtomicBool::new(false)])), rt: args.rt };
+        let threads = PortThreads { table: ports.clone(), ins: port_in.clone(), keys: port_keys.clone(), progs: port_progs.clone(), alive: Arc::new(std::array::from_fn(|_| [AtomicBool::new(false), AtomicBool::new(false)])), rt: args.rt, sh };
         std::thread::Builder::new().name("ports".into()).spawn(move || ports_thread(skip, threads)).expect("ports thread");
     }
     // A USB mic or interface (`live::usbaudio`, `engine::usbin`): its own thread opens and reads
@@ -373,8 +375,7 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
     let mut delay = engine::delay::Delay::new(SAMPLE_RATE as f32);
     let (mut reverb_gain, mut delay_gain) = (0.0f32, 0.0f32);
     let (mut shift, mut menu, mut stop_btn) = (false, false, false);
-    let mut combo: Option<(u64, u8)> = None;
-    let combo_frames = (COMBO_HOLD_S * SAMPLE_RATE as f64) as u64;
+    let mut combos = live::combos::Combos::new(SAMPLE_RATE);
     let mut exit_code = 0u8;
     // The sampler and what the pads do (`docs/samples.md`); the playhead last told the brain.
     let mut sampler = engine::sampler::Sampler::new();
@@ -427,6 +428,10 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
     let mut save_end: Option<SaveEnd> = None;
     let (mut fade, fade_step) = (1.0f32, 1.0 / (FADE_OUT_S * SAMPLE_RATE as f32));
     loop {
+        let req_exit = EXIT_REQUESTED.load(Ordering::Relaxed);
+        if exit_code == 0 && req_exit != 0 {
+            exit_code = req_exit;
+        }
         if STOP_REQUESTED.load(Ordering::Relaxed) || exit_code != 0 || BRAIN_LOST.load(Ordering::Relaxed) {
             match save_wait.as_mut() {
                 None => {
@@ -471,6 +476,9 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
                     }
                 }
                 panic_all(&mut engine, &slots, &mut zones, &mut mo, &mut router, &mut ext_routers);
+                if keys_down.clear() {
+                    store_keys(&meters.keys, keys_down.bits());
+                }
             }};
         }
         while let Some(c) = to_render.pop() {
@@ -483,15 +491,26 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
                         r.set_current(mask, &mut |i, d| send_from(&mut engine, &slots, &mut zones, &mut mo, i, d, from));
                     }
                 }
-                ToRender::Zone { slot, zone } => zones.set(slot as usize, zone),
+                ToRender::Zone { slot, zone } => {
+                    let i = slot as usize;
+                    zones.set_releasing(i, zone, &mut |d| {
+                        let OutPorts { outs, keys, meters, arps } = &mut mo;
+                        if arps.get_mut(i).is_some_and(|a| a.pedal(false)) {
+                            return;
+                        }
+                        deliver(&mut engine, &slots, outs, keys, meters, i, 0, d);
+                    });
+                }
                 ToRender::UsbStrips(s) => usb_strips = s,
                 ToRender::PortRoles { port, keys, pedals, controller, clock, shape, mapped } => {
                     if let Some(r) = roles.get_mut(port as usize) {
                         if r.keys != keys || r.pedals != pedals || r.shape.transpose != shape.transpose {
                             // Notes held on the old way end before the device changes its job.
                             let p = port as usize;
-                            let from = r.port(p);
-                            ext_routers[p].panic(&mut |i, d| send_from(&mut engine, &slots, &mut zones, &mut mo, i, d, from));
+                            panic_router(&mut engine, &slots, &mut zones, &mut mo, &mut ext_routers[p]);
+                            if keys_down.clear() {
+                                store_keys(&meters.keys, keys_down.bits());
+                            }
                         }
                         *r = PortRole { keys, pedals, controller, clock, shape, mapped };
                     }
@@ -579,8 +598,10 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
                 ToRender::KeybedAs(to) => {
                     if to != keybed_as {
                         // Notes held on the old way end before the keys change sides.
-                        let from = keybed_from([0x80, 0, 0], keybed_as).0;
-                        router.panic(&mut |i, d| send_from(&mut engine, &slots, &mut zones, &mut mo, i, d, from));
+                        panic_router(&mut engine, &slots, &mut zones, &mut mo, &mut router);
+                        if keys_down.clear() {
+                            store_keys(&meters.keys, keys_down.bits());
+                        }
                         keybed_as = to;
                     }
                 }
@@ -666,24 +687,21 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
                         }
                     }
                 }
-                Event::Volume(v) => {
-                    knob.store(v.min(127), Ordering::Relaxed);
-                    match takeover.feed(v) {
-                        live::volume::Report::Set(x) => {
-                            engine.set_volume(engine::volume::gain(x));
-                            if volume_told {
-                                volume_told = false;
-                                from_render.push(FromRender::VolumeWaiting(None));
-                            }
-                        }
-                        live::volume::Report::Waiting(at) => {
-                            if !volume_told {
-                                volume_told = true;
-                                from_render.push(FromRender::VolumeWaiting(Some(at)));
-                            }
+                Event::Volume(v) => match apply_volume_event(&mut takeover, knob, v) {
+                    live::volume::Report::Set(x) => {
+                        engine.set_volume(engine::volume::gain(x));
+                        if volume_told {
+                            volume_told = false;
+                            from_render.push(FromRender::VolumeWaiting(None));
                         }
                     }
-                }
+                    live::volume::Report::Waiting(at) => {
+                        if !volume_told {
+                            volume_told = true;
+                            from_render.push(FromRender::VolumeWaiting(Some(at)));
+                        }
+                    }
+                },
                 Event::Pad { pad, velocity } => match pad_router.pad(pad, velocity) {
                     live::pads::PadAction::Play { pad, velocity } => sampler.hit(pad, velocity),
                     live::pads::PadAction::Forward { pad, velocity } => {
@@ -773,21 +791,8 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
         if held {
             from_render.push(FromRender::Prev);
         }
-        let want = if shift && menu {
-            Some(EXIT_TO_STOCK)
-        } else if shift && stop_btn {
-            Some(EXIT_SAFE_MODE)
-        } else {
-            None
-        };
-        match (want, combo) {
-            (None, _) => combo = None,
-            (Some(c), Some((since, held))) if c == held => {
-                if frame - since >= combo_frames {
-                    exit_code = c;
-                }
-            }
-            (Some(c), _) => combo = Some((frame, c)),
+        if let Some(c) = combos.poll(frame, shift, menu, stop_btn) {
+            exit_code = c;
         }
         let busy = Instant::now();
         let block_ns = anchor.block(rt::now_ns());
@@ -950,9 +955,9 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
             meters.scope.push(0.5 * (l[f] + r[f]));
         }
         Meters::hold(&meters.out, peak);
-        // Powering off: the sound fades out over FADE_OUT_S while the brain saves, so the unit
-        // goes quiet before the codec and the amps lose power.
-        if exit_code == live::power::EXIT_POWER_OFF {
+        // Powering off or restarting after keybed loss: fade out over FADE_OUT_S while the brain
+        // saves, so the unit goes quiet cleanly before closing the codec.
+        if exit_code == live::power::EXIT_POWER_OFF || exit_code == EXIT_MIDI_GONE {
             for f in 0..block {
                 fade = (fade - fade_step).max(0.0);
                 l[f] *= fade;
@@ -1117,6 +1122,27 @@ fn silence(engine: &mut Engine, slots: &[SlotId], zones: &mut live::zone::Zones,
     zones.silence(i, &mut |m| engine.queue(slot, MidiEvent { delta_frames: 0, data: m }));
 }
 
+/// Feeds a MAIN VOLUME report through soft takeover, persisting `knob` only once the knob has
+/// taken over (`Report::Set`), never while waiting (`Report::Waiting`).
+fn apply_volume_event(takeover: &mut live::volume::Takeover, knob: &AtomicU8, v: u8) -> live::volume::Report {
+    let report = takeover.feed(v);
+    if let live::volume::Report::Set(x) = report {
+        knob.store(x.min(127), Ordering::Relaxed);
+    }
+    report
+}
+
+/// Silences every slot known to one router on every channel, bypassing its zone (see `silence`).
+fn panic_router(engine: &mut Engine, slots: &[SlotId], zones: &mut live::zone::Zones, mo: &mut OutPorts, router: &mut engine::keys::Router) {
+    let mut mask = 0u64;
+    router.panic(&mut |i, _| mask |= 1 << i);
+    while mask != 0 {
+        let i = mask.trailing_zeros() as usize;
+        silence(engine, slots, zones, mo, i);
+        mask &= mask - 1;
+    }
+}
+
 /// Panic: every router forgets held notes and the pedal, and every slot they know is silenced
 /// on every channel, so a sound with its own MIDI channel is reached too, and every MIDI out
 /// layer on every channel it used.
@@ -1223,5 +1249,83 @@ mod reopen_tests {
         let t = Instant::now();
         assert_eq!(reopen("x", Duration::from_millis(300), |_| Err::<(), _>("gone".to_string())), None);
         assert!(t.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn midi_clock_bpm_crosses_shared_memory_mapping_and_expires() {
+        let p = std::env::temp_dir().join(format!("lived-shared-clock-{}", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let engine_sh = Shared::create(&p).unwrap();
+        let brain_sh = Shared::open(&p).unwrap();
+        let mut meter = live::beat::ClockMeter::default();
+        assert_eq!(clock_in_bpm_at(brain_sh, 1_000_000_000), None);
+        // 120 BPM = 24 ticks per 0.5 s => 20_833_333 ns per tick.
+        let step_ns = 500_000_000u64 / 24;
+        let mut t = 1_000_000_000u64;
+        for _ in 0..30 {
+            clock_in_tick_at(&mut meter, engine_sh, t);
+            t += step_ns;
+        }
+        let bpm = clock_in_bpm_at(brain_sh, t).expect("brain sees engine clock BPM via Shared");
+        assert!((bpm - 120.0).abs() < 0.5, "got {bpm}");
+        assert_eq!(clock_in_bpm_at(brain_sh, t + 600_000_000), None, "stale clock expires");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn soft_volume_takeover_does_not_persist_knob_while_waiting() {
+        let mut takeover = live::volume::Takeover::new(50);
+        let knob = AtomicU8::new(50);
+        // Bumped knob at 120: waiting -> must NOT overwrite knob.
+        assert_eq!(apply_volume_event(&mut takeover, &knob, 120), live::volume::Report::Waiting(50));
+        assert_eq!(knob.load(Ordering::Relaxed), 50);
+        assert_eq!(apply_volume_event(&mut takeover, &knob, 118), live::volume::Report::Waiting(50));
+        assert_eq!(knob.load(Ordering::Relaxed), 50);
+        // Turning through 50 catches -> now persists.
+        assert_eq!(apply_volume_event(&mut takeover, &knob, 50), live::volume::Report::Set(50));
+        assert_eq!(apply_volume_event(&mut takeover, &knob, 62), live::volume::Report::Set(62));
+        assert_eq!(knob.load(Ordering::Relaxed), 62);
+    }
+
+    #[test]
+    fn din_drain_sends_program_changes_before_notes_and_propagates_errors() {
+        let progs: DinRing = Ring::new(([0; 3], 0));
+        let keys: DinRing = Ring::new(([0; 3], 0));
+        keys.push(([0x90, 60, 100], 3));
+        progs.push(([0xC0, 5, 0], 2));
+        let mut sent = Vec::new();
+        let (mut batch, mut buf) = (Vec::new(), Vec::new());
+        drain_din(&progs, &keys, &mut batch, &mut buf, |b| {
+            sent.push(b.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(sent, vec![vec![0xC0, 5], vec![0x90, 60, 100]]);
+
+        progs.push(([0xC0, 7, 0], 2));
+        let err = drain_din(&progs, &keys, &mut batch, &mut buf, |_| Err("gone".into()));
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn adopt_state_does_not_skip_set_state_after_kept_other_sound_failure() {
+        let mut a = AdoptState::default();
+        let st = PluginState { program: 0, params: vec![(0, 0.5)], chunk: None };
+        a.on_assign(0);
+        // KeptOtherSound's SetState failed:
+        a.on_set_state_failed(0);
+        // Subsequent remember sees engine spec already updated (same == true), but mismatch blocks skipping!
+        a.on_remember(0, true, true, &st);
+        assert!(!a.take_skip(0, &st), "must not skip SetState after initial SetState failed");
+        // Once a later SetState succeeds, remember can skip normally on future adopts.
+        a.on_set_state_ok(0);
+        a.on_remember(0, true, true, &st);
+        assert!(a.take_skip(0, &st));
+    }
+
+    #[test]
+    fn midi_gone_exit_code_is_preserved_by_final_code() {
+        assert_eq!(final_code(EXIT_MIDI_GONE, false, false), EXIT_MIDI_GONE);
+        assert_eq!(final_code(EXIT_MIDI_GONE, true, false), EXIT_MIDI_GONE);
     }
 }

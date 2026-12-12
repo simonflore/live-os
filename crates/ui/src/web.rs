@@ -10,6 +10,8 @@ use crate::store::{cpu_label, State, Store};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const PORT: u16 = 8790;
@@ -21,8 +23,22 @@ pub const PAGE: &str = include_str!("../web/store.html");
 pub const DROP_PAGE: &str = include_str!("../web/drop.html");
 /// The largest file the drop page takes.
 pub const DROP_MAX: u64 = 1 << 30;
+/// Free space left untouched on the inbox filesystem (128 MiB).
+pub const DROP_MIN_FREE: u64 = 128 << 20;
+/// Maximum total size of files kept in the drop inbox (2 GiB).
+pub const DROP_INBOX_MAX: u64 = 2 << 30;
+/// Maximum simultaneous TCP connections accepted by `serve()`.
+pub const MAX_CONNECTIONS: usize = 16;
+/// Header parsing bounds.
+const MAX_HEAD: usize = 64 * 1024;
+const MAX_LINE: usize = 8 * 1024;
+const MAX_HEADERS: usize = 64;
 /// What the drop page takes, by extension (the sample decoder's list).
 pub const DROP_KINDS: [&str; 9] = ["wav", "wave", "aif", "aiff", "flac", "mp3", "m4a", "aac", "mp4"];
+
+static DROP_SEQ: AtomicU64 = AtomicU64::new(0);
+static DROP_INFLIGHT: AtomicU64 = AtomicU64::new(0);
+static DROP_NAME_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Request {
@@ -76,7 +92,7 @@ impl Response {
 
 /// Reads one request: its line, headers and body (at most 64 KB).
 pub fn read_request(r: impl Read) -> Option<Request> {
-    let mut r = BufReader::new(r.take(80 * 1024));
+    let mut r = BufReader::new(r.take((MAX_HEAD + 64 * 1024) as u64));
     let mut req = read_head(&mut r)?;
     let len = req.content_length().min(64 * 1024) as usize;
     let mut body = vec![0; len];
@@ -85,31 +101,53 @@ pub fn read_request(r: impl Read) -> Option<Request> {
     Some(req)
 }
 
-/// The request line and headers, leaving the body in `r`.
-fn read_head(r: &mut impl BufRead) -> Option<Request> {
-    let mut line = String::new();
-    r.read_line(&mut line).ok()?;
-    if line.len() > 8 * 1024 {
+/// Reads a single line of at most `max` bytes without reading unbounded data from `r`
+/// and without consuming past `\n`.
+fn read_line_bounded(r: &mut impl BufRead, max: usize, out: &mut String) -> Option<usize> {
+    out.clear();
+    if max == 0 {
         return None;
     }
+    let n = r.take((max + 1) as u64).read_line(out).ok()?;
+    if n > max {
+        return None;
+    }
+    Some(n)
+}
+
+/// The request line and headers (bounded to `MAX_HEAD` total bytes and `MAX_LINE` per line),
+/// leaving the body untouched in `r`.
+fn read_head(r: &mut impl BufRead) -> Option<Request> {
+    let mut remaining = MAX_HEAD;
+    let mut line = String::new();
+    let n = read_line_bounded(r, MAX_LINE.min(remaining), &mut line)?;
+    if n == 0 || !line.ends_with('\n') {
+        return None;
+    }
+    remaining -= n;
     let mut parts = line.split_whitespace();
     let (method, path) = (parts.next()?.to_string(), parts.next()?.to_string());
     let mut headers = Vec::new();
+    let mut h = String::new();
     loop {
-        let mut h = String::new();
-        if r.read_line(&mut h).ok()? == 0 {
-            break;
-        }
-        let h = h.trim_end();
-        if h.is_empty() {
-            break;
-        }
-        if headers.len() > 64 {
+        let n = read_line_bounded(r, MAX_LINE.min(remaining), &mut h)?;
+        if n == 0 || !h.ends_with('\n') {
             return None;
         }
-        if let Some((k, v)) = h.split_once(':') {
-            headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+        remaining -= n;
+        let trimmed = h.trim_end();
+        if trimmed.is_empty() {
+            break;
         }
+        if headers.len() >= MAX_HEADERS {
+            return None;
+        }
+        let (k, v) = trimmed.split_once(':')?;
+        let k = k.trim().to_ascii_lowercase();
+        if k.is_empty() {
+            return None;
+        }
+        headers.push((k, v.trim().to_string()));
     }
     Some(Request { method, path, headers, body: Vec::new() })
 }
@@ -162,8 +200,50 @@ fn free_name(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
     p
 }
 
-/// Streams a drop's body into `inbox` (as a .part file, renamed when whole).
+#[cfg(target_os = "linux")]
+fn free_bytes(dir: &std::path::Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(cpath.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let unit = if st.f_frsize > 0 { st.f_frsize as u64 } else { st.f_bsize as u64 };
+    Some((st.f_bavail as u64).saturating_mul(unit))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn free_bytes(_dir: &std::path::Path) -> Option<u64> {
+    None
+}
+
+fn inbox_bytes(dir: &std::path::Path) -> u64 {
+    std::fs::read_dir(dir)
+        .map(|d| {
+            d.flatten()
+                .filter(|e| !e.file_name().to_string_lossy().ends_with(".part"))
+                .filter_map(|e| e.metadata().ok())
+                .filter(|m| m.is_file())
+                .map(|m| m.len())
+                .fold(0u64, u64::saturating_add)
+        })
+        .unwrap_or(0)
+}
+
+struct InflightGuard(u64);
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        DROP_INFLIGHT.fetch_sub(self.0, Ordering::AcqRel);
+    }
+}
+
+/// Streams a drop's body into `inbox` (as a unique .part file, renamed when whole).
 pub fn take_drop(req: &Request, body: &mut impl Read, inbox: &std::path::Path) -> Response {
+    take_drop_with_limits(req, body, inbox, DROP_MIN_FREE, DROP_INBOX_MAX)
+}
+
+fn take_drop_with_limits(req: &Request, body: &mut impl Read, inbox: &std::path::Path, min_free: u64, inbox_max: u64) -> Response {
     if !req.may_change() {
         return Response::error(403, "not from the drop page");
     }
@@ -175,19 +255,37 @@ pub fn take_drop(req: &Request, body: &mut impl Read, inbox: &std::path::Path) -
     if std::fs::create_dir_all(inbox).is_err() {
         return Response::error(500, "no inbox");
     }
-    let path = free_name(inbox, &name);
-    let part = path.with_extension("part");
+    let prev = DROP_INFLIGHT.fetch_add(len, Ordering::AcqRel);
+    let _inflight = InflightGuard(len);
+    let inflight_total = prev.saturating_add(len);
+    if inbox_bytes(inbox).saturating_add(inflight_total) > inbox_max {
+        return Response::error(507, "inbox is full");
+    }
+    if let Some(avail) = free_bytes(inbox) {
+        if avail < inflight_total.saturating_add(min_free) {
+            return Response::error(507, "not enough free space");
+        }
+    }
+    let seq = DROP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let part = inbox.join(format!(".drop-{}-{seq}.part", std::process::id()));
     let res = (|| -> std::io::Result<u64> {
-        let mut f = std::fs::File::create(&part)?;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&part)?;
         let n = std::io::copy(&mut body.take(len), &mut f)?;
         f.sync_all()?;
         Ok(n)
     })();
     match res {
-        Ok(n) if n == len => match std::fs::rename(&part, &path) {
-            Ok(()) => Response::json(&json!({ "ok": true, "name": path.file_name().map(|f| f.to_string_lossy().into_owned()) })),
-            Err(_) => Response::error(500, "could not keep it"),
-        },
+        Ok(n) if n == len => {
+            let _lock = DROP_NAME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let path = free_name(inbox, &name);
+            match std::fs::rename(&part, &path) {
+                Ok(()) => Response::json(&json!({ "ok": true, "name": path.file_name().map(|f| f.to_string_lossy().into_owned()) })),
+                Err(_) => {
+                    let _ = std::fs::remove_file(&part);
+                    Response::error(500, "could not keep it")
+                }
+            }
+        }
         _ => {
             let _ = std::fs::remove_file(&part);
             Response::error(500, "the upload broke off")
@@ -210,6 +308,7 @@ fn write_response(mut w: impl Write, res: &Response) {
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
+        507 => "Insufficient Storage",
         _ => "Error",
     };
     let _ = write!(w, "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", res.status, res.kind, res.body.len());
@@ -242,16 +341,43 @@ pub fn store_json(st: &Store) -> Value {
     json!({ "loading": st.loading, "busy": st.busy.is_some(), "status": st.status, "updates": st.updates(), "plugins": plugins })
 }
 
-/// Serves on `port` until the process ends; `handle` answers each request (on its own thread).
+struct ConnGuard(Arc<AtomicUsize>);
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_conn(active: &Arc<AtomicUsize>, max: usize) -> Option<ConnGuard> {
+    let mut cur = active.load(Ordering::Acquire);
+    while cur < max {
+        match active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(ConnGuard(active.clone())),
+            Err(next) => cur = next,
+        }
+    }
+    None
+}
+
+/// Serves on `port` until the process ends; `handle` answers each request (on its own thread,
+/// bounded to `MAX_CONNECTIONS` concurrent clients).
 /// With an `inbox`, `/drop` is the drop page and `PUT /drop/<name>` streams a file into it.
 pub fn serve(port: u16, inbox: Option<std::path::PathBuf>, handle: impl Fn(Request) -> Response + Send + Sync + 'static) -> std::io::Result<()> {
     let listener = TcpListener::bind(("0.0.0.0", port))?;
-    let handle = std::sync::Arc::new(handle);
-    let inbox = std::sync::Arc::new(inbox);
+    let handle = Arc::new(handle);
+    let inbox = Arc::new(inbox);
+    let active = Arc::new(AtomicUsize::new(0));
     std::thread::spawn(move || {
         for conn in listener.incoming().flatten() {
+            let Some(guard) = try_acquire_conn(&active, MAX_CONNECTIONS) else {
+                drop(conn);
+                continue;
+            };
             let (handle, inbox) = (handle.clone(), inbox.clone());
-            std::thread::spawn(move || answer(conn, &*handle, inbox.as_deref()));
+            let _ = std::thread::Builder::new().spawn(move || {
+                let _guard = guard;
+                answer(conn, &*handle, inbox.as_deref());
+            });
         }
     });
     Ok(())
@@ -259,6 +385,7 @@ pub fn serve(port: u16, inbox: Option<std::path::PathBuf>, handle: impl Fn(Reque
 
 fn answer(conn: TcpStream, handle: &dyn Fn(Request) -> Response, inbox: Option<&std::path::Path>) {
     let _ = conn.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = conn.set_write_timeout(Some(Duration::from_secs(30)));
     let mut r = BufReader::new(&conn);
     let Some(mut req) = read_head(&mut r) else { return };
     let res = match (inbox, req.method.as_str(), req.path.as_str()) {
@@ -293,6 +420,65 @@ mod tests {
     }
 
     #[test]
+    fn rejects_oversized_headers_and_malformed_requests_without_overreading() {
+        // Request line longer than MAX_LINE is rejected without draining an infinite stream.
+        let mut huge_line = BufReader::new(std::io::repeat(b'A'));
+        assert!(read_head(&mut huge_line).is_none());
+
+        // Header line longer than MAX_LINE is rejected.
+        let mut long_hdr = b"GET / HTTP/1.1\r\nX-Big: ".to_vec();
+        long_hdr.extend(vec![b'a'; MAX_LINE + 10]);
+        long_hdr.extend_from_slice(b"\r\n\r\n");
+        assert!(read_head(&mut BufReader::new(&long_hdr[..])).is_none());
+
+        // Total headers exceeding MAX_HEAD (even with short lines) are rejected.
+        let mut huge_head = b"GET / HTTP/1.1\r\n".to_vec();
+        let line = format!("X-Pad: {}\r\n", "b".repeat(4000));
+        for _ in 0..20 {
+            huge_head.extend_from_slice(line.as_bytes());
+        }
+        huge_head.extend_from_slice(b"\r\n");
+        assert!(read_head(&mut BufReader::new(&huge_head[..])).is_none());
+
+        // Too many headers (> MAX_HEADERS) rejected.
+        let mut many_hdrs = b"GET / HTTP/1.1\r\n".to_vec();
+        for i in 0..=MAX_HEADERS {
+            many_hdrs.extend_from_slice(format!("X-H{i}: 1\r\n").as_bytes());
+        }
+        many_hdrs.extend_from_slice(b"\r\n");
+        assert!(read_head(&mut BufReader::new(&many_hdrs[..])).is_none());
+
+        // Malformed requests: missing blank line, missing colon, empty header name, missing path.
+        assert!(read_head(&mut BufReader::new(&b"GET / HTTP/1.1\r\nHost: x\r\n"[..])).is_none());
+        assert!(read_head(&mut BufReader::new(&b"GET / HTTP/1.1\r\nBadHeader\r\n\r\n"[..])).is_none());
+        assert!(read_head(&mut BufReader::new(&b"GET / HTTP/1.1\r\n: val\r\n\r\n"[..])).is_none());
+        assert!(read_head(&mut BufReader::new(&b"GET\r\n\r\n"[..])).is_none());
+
+        // Valid head leaves body bytes completely untouched in BufReader.
+        let raw = b"PUT /drop/a.wav HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nHELLO";
+        let mut br = BufReader::new(&raw[..]);
+        let req = read_head(&mut br).unwrap();
+        assert_eq!(req.content_length(), 5);
+        let mut rest = Vec::new();
+        br.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, b"HELLO");
+    }
+
+    #[test]
+    fn connection_cap_rejects_excess_and_releases_on_drop() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let mut guards = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            guards.push(try_acquire_conn(&active, MAX_CONNECTIONS).unwrap());
+        }
+        assert!(try_acquire_conn(&active, MAX_CONNECTIONS).is_none());
+        guards.pop();
+        assert!(try_acquire_conn(&active, MAX_CONNECTIONS).is_some());
+        drop(guards);
+        assert_eq!(active.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
     fn only_the_page_itself_may_change_things() {
         let mut r = Request { method: "POST".into(), path: "/api/remove".into(), headers: vec![("host".into(), "mpc:8790".into())], body: vec![] };
         assert!(!r.may_change(), "no header: a plain form or link from elsewhere");
@@ -303,6 +489,12 @@ mod tests {
         r.headers.pop();
         r.headers.push(("origin".into(), "http://mpc:8790".into()));
         assert!(r.may_change());
+    }
+
+    #[test]
+    fn store_page_has_no_inline_event_handlers_or_css_url_interpolation() {
+        assert!(!PAGE.contains("onclick="), "store.html must not use inline onclick handlers");
+        assert!(!PAGE.contains("background-image:url"), "store.html must not interpolate URLs into CSS");
     }
 
     #[test]
@@ -344,10 +536,66 @@ mod tests {
         // Cut short: nothing is kept.
         assert_eq!(take_drop(&req(200_000), &mut &data[..], &dir).status, 500);
         assert_eq!(inbox_json(&dir)["waiting"].as_array().unwrap().len(), 2);
+        // Inbox cap enforced (507).
+        assert_eq!(take_drop_with_limits(&req(data.len()), &mut &data[..], &dir, 0, 250_000).status, 507);
+        // Free-space headroom enforced on Linux (507).
+        #[cfg(target_os = "linux")]
+        assert_eq!(take_drop_with_limits(&req(10), &mut &data[..10], &dir, u64::MAX / 2, DROP_INBOX_MAX).status, 507);
         // Not from the page: refused.
         let mut r = req(10);
         r.headers.remove(0);
         assert_eq!(take_drop(&r, &mut &data[..10], &dir).status, 403);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_same_stem_and_duplicate_drops_never_clobber_each_other() {
+        let dir = std::env::temp_dir().join(format!("drop-conc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(6));
+        let jobs: Vec<(&str, u8)> = vec![
+            ("/drop/hit.wav", 1),
+            ("/drop/hit.mp3", 2),
+            ("/drop/hit.flac", 3),
+            ("/drop/hit.wav", 4),
+            ("/drop/hit.wav", 5),
+            ("/drop/hit.mp3", 6),
+        ];
+        let handles: Vec<_> = jobs
+            .into_iter()
+            .map(|(path, fill)| {
+                let dir = dir.clone();
+                let barrier = barrier.clone();
+                let path = path.to_string();
+                std::thread::spawn(move || {
+                    let data = vec![fill; 64 * 1024];
+                    let req = Request {
+                        method: "PUT".into(),
+                        path,
+                        headers: vec![("x-live".into(), "1".into()), ("content-length".into(), data.len().to_string())],
+                        body: vec![],
+                    };
+                    barrier.wait();
+                    let res = take_drop(&req, &mut &data[..], &dir);
+                    assert_eq!(res.status, 200);
+                    let v: Value = serde_json::from_slice(&res.body).unwrap();
+                    (v["name"].as_str().unwrap().to_string(), fill)
+                })
+            })
+            .collect();
+        let mut seen_names = std::collections::HashSet::new();
+        for h in handles {
+            let (name, fill) = h.join().unwrap();
+            assert!(seen_names.insert(name.clone()), "duplicate filename assigned: {name}");
+            let bytes = std::fs::read(dir.join(&name)).unwrap();
+            assert_eq!(bytes.len(), 64 * 1024);
+            assert!(bytes.iter().all(|&b| b == fill), "file {name} was clobbered");
+        }
+        // No leftover .part files.
+        let entries: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(entries.len(), 6);
+        assert!(entries.iter().all(|n| !n.ends_with(".part")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

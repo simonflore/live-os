@@ -103,10 +103,16 @@ pub fn start(root: PathBuf, on_status: impl Fn(Status, Option<String>) + Send + 
     tx
 }
 
+fn format_clock(r: &str) -> String {
+    match r.get(11..16) {
+        Some(t) => format!("{t} UTC"),
+        None => r.to_string(),
+    }
+}
+
 /// HH:MM in UTC (the unit's clock has no time zone we can trust).
 fn clock(secs: u64) -> String {
-    let r = reports::rfc3339(secs);
-    format!("{} UTC", &r[11..16])
+    format_clock(&reports::rfc3339(secs))
 }
 
 #[cfg(target_os = "linux")]
@@ -145,5 +151,13 @@ mod tests {
     #[test]
     fn clock_reads_hours_and_minutes() {
         assert_eq!(clock(1_796_893_399), "09:03 UTC");
+    }
+
+    #[test]
+    fn malformed_clock_timestamps_do_not_panic() {
+        assert_eq!(format_clock("2026-12-10T09:03:19Z"), "09:03 UTC");
+        assert_eq!(format_clock(""), "");
+        assert_eq!(format_clock("2026-12-10T"), "2026-12-10T");
+        assert_eq!(format_clock("éééééééééé"), "éééééééééé");
     }
 }

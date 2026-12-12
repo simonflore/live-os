@@ -105,12 +105,12 @@ pub fn serve_ctl(p: &vst2::Ctl, req: Req) -> Resp {
         display: p.param_display(i),
         label: p.param_label(i),
     };
-    let n = p.info().num_params;
+    let n = p.info().num_params.max(0);
     match req {
         Req::Info => Resp::Info {
             name: p.name(),
             num_params: n,
-            num_programs: p.info().num_programs,
+            num_programs: p.info().num_programs.max(0),
             program: p.program(),
             program_name: p.program_name(),
         },
@@ -124,12 +124,16 @@ pub fn serve_ctl(p: &vst2::Ctl, req: Req) -> Resp {
             Resp::Ok
         }
         Req::SetParam { index, value } if (0..n).contains(&index) => {
-            p.set_parameter(index, value.clamp(0.0, 1.0));
+            if value.is_finite() {
+                p.set_parameter(index, value.clamp(0.0, 1.0));
+            }
             Resp::Param { param: param(p, index) }
         }
         Req::Nudge { index, delta } if (0..n).contains(&index) => {
-            let v = (p.get_parameter(index) + delta).clamp(0.0, 1.0);
-            p.set_parameter(index, v);
+            if delta.is_finite() {
+                let v = (p.get_parameter(index) + delta).clamp(0.0, 1.0);
+                p.set_parameter(index, v);
+            }
             Resp::Param { param: param(p, index) }
         }
         Req::GetState => Resp::State { state: p.state() },

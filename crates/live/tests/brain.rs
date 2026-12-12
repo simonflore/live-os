@@ -46,6 +46,8 @@ struct FakeHosts {
     stepped: HashMap<i32, f32>,
     /// What `engine_stats` reports, as a test sets it.
     stats: Option<live::brain::RawStats>,
+    /// Presets loaded (`Req::SetProgram`), by slot, in order.
+    loads: Vec<(usize, i32)>,
 }
 
 impl Hosts for FakeHosts {
@@ -139,6 +141,7 @@ impl Hosts for FakeHosts {
             }
             Req::SetProgram { index } => {
                 self.programs.insert(slot, index);
+                self.loads.push((slot, index));
                 Resp::Ok
             }
             Req::SetState { state } => {
@@ -407,6 +410,71 @@ fn zone_learn_takes_the_next_two_keys() {
     let s = o.last_current().unwrap().trailing_zeros() as u8;
     assert_eq!(o.render.iter().rev().find(|c| matches!(c, ToRender::Zone { .. })), Some(&ToRender::Zone { slot: s, zone: Zone { lo: 60, hi: 72, ..Zone::default() } }));
     assert!(!b.take_view(&h, &[], 0.0, 0.0, true).unwrap().learning);
+}
+
+/// Browsing has rested: a preset picked is loaded (`Brain::rest_tick`).
+fn rest(b: &mut Brain, h: &mut FakeHosts, o: &mut Rec) {
+    b.rest_tick(h, o, Instant::now() + std::time::Duration::from_secs(1));
+}
+
+/// Ours, 12 Dec 2026: "browse, then load on rest". Flicking through presets showed each name and
+/// loaded each preset, so a fast turn queued loads the player had already passed. The name follows
+/// the wheel at once; only the preset it rests on is loaded.
+#[test]
+fn flicking_through_presets_loads_only_the_one_it_rests_on() {
+    let d = tmp("restflick");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    let s = o.last_current().unwrap().trailing_zeros() as usize;
+    for _ in 0..5 {
+        b.command(Cmd::Program { delta: 1 }, &mut h, &mut o);
+    }
+    assert!(h.loads.is_empty(), "nothing is loaded while browsing");
+    assert_eq!(h.programs[&s], 0, "the sound playing stays");
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.program, 2, "the highlight follows at once");
+    assert_eq!(v.layers[0].preset, "C");
+    b.rest_tick(&mut h, &mut o, Instant::now());
+    assert!(h.loads.is_empty(), "not before it rests");
+    rest(&mut b, &mut h, &mut o);
+    assert_eq!(h.loads, [(s, 2)], "one load, of the last pick");
+    rest(&mut b, &mut h, &mut o);
+    assert_eq!(h.loads.len(), 1);
+}
+
+/// The same for taps on the preset sheet: a newer pick takes the place of one waiting.
+#[test]
+fn tapping_presets_quickly_loads_only_the_last() {
+    let d = tmp("resttap");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    let s = o.last_current().unwrap().trailing_zeros() as usize;
+    for i in [1, 0, 2] {
+        b.command(Cmd::SetProgram { index: i }, &mut h, &mut o);
+    }
+    assert!(h.loads.is_empty());
+    rest(&mut b, &mut h, &mut o);
+    assert_eq!(h.loads, [(s, 2)]);
+}
+
+/// An edit made before browsing rests lands on the preset picked, not on the one it leaves.
+#[test]
+fn an_edit_right_after_a_pick_loads_the_pick_first() {
+    let d = tmp("restedit");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    let s = o.last_current().unwrap().trailing_zeros() as usize;
+    b.command(Cmd::SetProgram { index: 2 }, &mut h, &mut o);
+    b.command(Cmd::Level { delta_db: -6.0 }, &mut h, &mut o);
+    assert_eq!(h.loads, [(s, 2)], "loaded before the edit");
+    rest(&mut b, &mut h, &mut o);
+    assert_eq!(h.loads.len(), 1, "and not again");
 }
 
 #[test]
@@ -996,6 +1064,7 @@ fn a_device_still_loading_at_the_start_gets_its_sound_once_it_is_in() {
     b.start(&mut h, &mut o);
     b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
     b.command(Cmd::SetProgram { index: 2 }, &mut h, &mut o);
+    rest(&mut b, &mut h, &mut o);
     let dev = o.last_current().unwrap().trailing_zeros() as usize;
     b.save_all(&mut h);
     // Power on: the hosts take seconds to load.
@@ -1048,6 +1117,73 @@ fn a_step_can_play_two_pianos_and_the_second_device_stays_for_later_songs() {
     b.start(&mut h, &mut o);
     assert_eq!(o.last_current().unwrap().count_ones(), 2);
     assert_eq!(h.slots.len(), 4);
+}
+
+/// Seen 12 Dec 2026: after a tour of the set the unit ran 16 hosts (a second Piano and Organ
+/// device, five sounds' own chains) where it started with 9, and stayed at about 430 MB free
+/// on a song of two synth sounds; the next big song had the kernel kill a Piano host. A device
+/// started for a song that wanted one more of its kind goes once no song held needs it; the
+/// show's own devices stay.
+#[test]
+fn a_second_piano_device_goes_once_no_held_song_needs_it() {
+    let d = tmp("devicesextra");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+    b.command(Cmd::SetProgram { index: 1 }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+    b.command(Cmd::SetProgram { index: 2 }, &mut h, &mut o);
+    assert_eq!(h.slots.len(), 4, "a second piano device for song 1");
+    let pianos: Vec<usize> = (0..64).filter(|s| o.last_current().unwrap() & 1 << s != 0).collect();
+    b.command(Cmd::Goto { song: 2, step: 0 }, &mut h, &mut o);
+    assert_eq!(h.slots.len(), 3, "song 1 is let go, and the piano only it used goes with it");
+    let kinds: std::collections::HashSet<String> = h.slots.keys().map(|&s| kind(&h, s)).collect();
+    assert_eq!(kinds.len(), 3, "the show's piano, organ and synth stay");
+    b.command(Cmd::Goto { song: 0, step: 0 }, &mut h, &mut o);
+    assert_eq!(h.slots.len(), 4, "back: a second piano starts again");
+    let now: Vec<usize> = (0..64).filter(|s| o.last_current().unwrap() & 1 << s != 0).collect();
+    assert_eq!(now.len(), 2);
+    let mut back: Vec<i32> = now.iter().map(|s| h.programs[s]).collect();
+    back.sort();
+    assert_eq!(back, [1, 2], "with both of song 1's presets");
+    let _ = pianos;
+}
+
+/// The same day the memory guard let go of the warm songs and still had the kernel kill a Piano
+/// host: what those songs' extra devices held was not given back. Now it is.
+#[test]
+fn low_memory_gives_back_the_device_a_warm_song_started() {
+    let d = tmp("devicesextralow");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+    assert_eq!(h.slots.len(), 4);
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    assert_eq!(h.slots.len(), 4, "song 1 is the song before: warm, with its second piano");
+    h.mem = Some(2100); // 100 MB free
+    b.tick(&mut h, Instant::now());
+    assert_eq!(h.slots.len(), 3, "song 1 goes, and its second piano with it");
+}
+
+/// The same tour: a device sound's own chain (an "Own FX" host) stayed after its song was let
+/// go, since the device it belongs to is never let go.
+#[test]
+fn a_device_sounds_own_chain_goes_with_its_song() {
+    let d = tmp("devicesinsert");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+    b.command(Cmd::Insert, &mut h, &mut o);
+    assert_eq!(h.slots.len(), 4, "three devices and the piano's own chain");
+    b.command(Cmd::Goto { song: 2, step: 0 }, &mut h, &mut o);
+    assert_eq!(h.slots.len(), 3, "the chain goes with song 1; the devices stay");
+    b.command(Cmd::Goto { song: 0, step: 0 }, &mut h, &mut o);
+    assert_eq!(h.slots.len(), 4, "and comes back with it");
+    assert_eq!(rack_slots(&o).len(), 2, "routed again when it came back");
 }
 
 #[test]
@@ -4502,4 +4638,92 @@ fn a_song_added_during_the_gig_starts_with_the_sounds_playing() {
     b.command(Cmd::Goto { song: 2, step: 0 }, &mut h, &mut o);
     let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
     assert!(v.layers.is_empty(), "s2 has no sounds of its own");
+}
+
+#[test]
+fn brain_start_explicitly_syncs_keybed_octave_and_pad_role() {
+    let d = tmp("start-sync");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    assert!(o.render.contains(&ToRender::KeybedOctave(0)), "start must sync KeybedOctave: {:?}", o.render);
+    assert!(o.render.contains(&ToRender::Pads(0)), "start must sync PadRole: {:?}", o.render);
+}
+
+#[test]
+fn built_in_delay_tracks_followed_tempo_and_nudges_recover_after_count_jump() {
+    use live::brain::FollowInput;
+    let d = tmp("follow-delay-sync");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::StepTempo { mode: "follow".into() }, &mut h, &mut o);
+    b.command(Cmd::TempoSource { source: "midi_clock".into() }, &mut h, &mut o);
+    // Turn delay on (default quarter note at song tempo 120 = 500 ms).
+    b.command(Cmd::Fx { unit: 1, param: "on".into(), delta: 1.0 }, &mut h, &mut o);
+    let last_delay_ms = |o: &Rec| {
+        o.render.iter().rev().find_map(|c| match c {
+            ToRender::Fx { delay_ms, .. } => Some(*delay_ms),
+            _ => None,
+        })
+    };
+    let d120 = last_delay_ms(&o).unwrap();
+    o.render.clear();
+    let t0 = Instant::now();
+    // Follow MIDI clock at 150 BPM -> delay_ms should shorten proportionally (120 / 150 = 0.8x).
+    b.follow_tick(FollowInput { clock: Some(150.0), ..Default::default() }, &mut h, &mut o, t0);
+    let d150 = last_delay_ms(&o).expect("render_fx runs on followed tempo update");
+    assert!((d150 - d120 * (120.0 / 150.0)).abs() < 1.0, "expected ~{}, got {d150}", d120 * 0.8);
+
+    // Line-in beat nudging recovers cleanly after a count jump (e.g. brain restart / caught panic).
+    b.command(Cmd::TempoSource { source: "line_left".into() }, &mut h, &mut o);
+    let fs = 44_100.0 / live::beat::DECIMATE as f64;
+    let spb = fs * 60.0 / 126.0;
+    let mut seed = 1u32;
+    let audio: Vec<f32> = (0..(fs * 10.0) as usize)
+        .map(|i| {
+            let into = (i as f64 % spb) / fs;
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let n = (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5;
+            if into < 0.03 { n * (1.0 - into as f32 / 0.03) } else { 0.0 }
+        })
+        .collect();
+    // Simulate engine already at dec_count = 50_000 when a new brain starts (no sync_follow called).
+    let mut count = 50_000u64;
+    let mut sent = 0usize;
+    for chunk in audio.chunks(88) {
+        let line: Vec<f32> = chunk.iter().flat_map(|&x| [x, 0.0]).collect();
+        count += chunk.len() as u64;
+        sent += 1;
+        b.follow_tick(FollowInput { line: &line, count, beat: Some(1000.25), clock: None }, &mut h, &mut o, t0 + Duration::from_millis(sent as u64 * 8));
+    }
+    let nudges: Vec<f64> = o.render.iter().filter_map(|c| if let ToRender::TransportNudge { beats } = c { Some(*beats) } else { None }).collect();
+    assert!(!nudges.is_empty(), "beat nudging must recover after a count jump");
+}
+
+#[test]
+fn give_racks_retries_set_state_when_host_call_fails() {
+    let d = tmp("rack-retry");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_racks(&d);
+    b.start(&mut h, &mut o);
+    let rack_slot = rack_slots(&o)[0].0 as usize;
+    // Edit rack 0 on song 0 so song 0 and song 1 hold different rack states.
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::EditRack { rack: 0 }, &mut h, &mut o);
+    b.command(Cmd::Knob { knob: 1, delta: 10 }, &mut h, &mut o);
+    // Move to song 1 (which has clean rack state).
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+
+    // Move back to song 0 while the rack host is unreachable (loading): SetState fails.
+    h.loading.insert(rack_slot);
+    h.set_states.clear();
+    b.command(Cmd::Goto { song: 0, step: 0 }, &mut h, &mut o);
+    assert!(!h.set_states.contains(&rack_slot), "SetState could not succeed while loading");
+
+    // Once the rack host is reachable again, re-applying song 0 must retry SetState!
+    h.loading.remove(&rack_slot);
+    b.command(Cmd::Goto { song: 0, step: 0 }, &mut h, &mut o);
+    assert!(h.set_states.contains(&rack_slot), "give_racks must retry SetState after earlier failure");
 }

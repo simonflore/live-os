@@ -43,42 +43,56 @@ pub struct Synth {
     clock: u64,
 }
 
+/// The text a parameter shows, without needing voice state.
+pub fn display_param(params: &[f32; PARAMS], i: usize) -> String {
+    let v = params.get(i).copied().unwrap_or(0.0);
+    match i {
+        0 => {
+            if v <= 0.0 {
+                "-inf dB".into()
+            } else {
+                format!("{:.1} dB", 20.0 * (v * v).log10())
+            }
+        }
+        2 => format!("{:.1} s", decay_seconds_for(params[2], 60)),
+        4 => format!("{:.0} ms", release_seconds_for(params[4]) * 1000.0),
+        _ => format!("{:.0}%", v * 100.0),
+    }
+}
+
+fn decay_seconds_for(param: f32, note: u8) -> f32 {
+    // 1.5 s to 12 s at middle C, longer below and shorter above.
+    let base = 1.5 * 8f32.powf(param);
+    base * 2f32.powf((60.0 - note as f32) / 24.0)
+}
+
+fn release_seconds_for(param: f32) -> f32 {
+    0.03 + 0.8 * param * param
+}
+
 impl Synth {
     pub fn new(sr: f32) -> Synth {
+        let sr = if sr.is_finite() && sr > 0.0 { sr } else { 44100.0 };
         Synth { params: DEFAULTS, sr, voices: [Voice::default(); VOICES], sustain: false, clock: 0 }
     }
 
     pub fn set_sample_rate(&mut self, sr: f32) {
-        if sr > 0.0 {
+        if sr.is_finite() && sr > 0.0 {
             self.sr = sr;
         }
     }
 
     /// The text a parameter shows.
     pub fn display(&self, i: usize) -> String {
-        let v = self.params.get(i).copied().unwrap_or(0.0);
-        match i {
-            0 => {
-                if v <= 0.0 {
-                    "-inf dB".into()
-                } else {
-                    format!("{:.1} dB", 20.0 * (v * v).log10())
-                }
-            }
-            2 => format!("{:.1} s", self.decay_seconds(60)),
-            4 => format!("{:.0} ms", self.release_seconds() * 1000.0),
-            _ => format!("{:.0}%", v * 100.0),
-        }
+        display_param(&self.params, i)
     }
 
     fn decay_seconds(&self, note: u8) -> f32 {
-        // 1.5 s to 12 s at middle C, longer below and shorter above.
-        let base = 1.5 * 8f32.powf(self.params[2]);
-        base * 2f32.powf((60.0 - note as f32) / 24.0)
+        decay_seconds_for(self.params[2], note)
     }
 
     fn release_seconds(&self) -> f32 {
-        0.03 + 0.8 * self.params[4] * self.params[4]
+        release_seconds_for(self.params[4])
     }
 
     /// A per-sample multiplier that falls 60 dB in `secs`.
@@ -131,11 +145,15 @@ impl Synth {
         let vel = vel as f32 / 127.0;
         let decay = self.per_sample(self.decay_seconds(note));
         let v = &mut self.voices[i];
+        let same_sounding = v.on && v.note == note;
         *v = Voice {
             note,
             on: true,
             vel,
-            amp: if v.on { v.amp } else { 0.0 },
+            phase_c: if same_sounding { v.phase_c } else { 0.0 },
+            phase_m: if same_sounding { v.phase_m } else { 0.0 },
+            phase_b: if same_sounding { v.phase_b } else { 0.0 },
+            amp: if same_sounding { v.amp } else { 0.0 },
             decay,
             index: 0.6 + 4.0 * self.params[1] * (0.4 + 0.6 * vel),
             bell: self.params[3] * vel,
@@ -172,6 +190,10 @@ impl Synth {
 
     /// Adds `n` frames into `l` and `r` from `from`.
     pub fn render(&mut self, l: &mut [f32], r: &mut [f32], from: usize, n: usize) {
+        let end = from.saturating_add(n).min(l.len()).min(r.len());
+        if from >= end {
+            return;
+        }
         let gain = self.params[0] * self.params[0] * 0.35;
         let sr = self.sr;
         let att = 1.0 / (0.002 * sr);
@@ -183,7 +205,7 @@ impl Synth {
             // Keys at the left and right of the keyboard sit a little left and right.
             let pan = ((v.note as f32 - 64.0) / 48.0).clamp(-1.0, 1.0) * 0.3;
             let (gl, gr) = (gain * (1.0 - pan), gain * (1.0 + pan));
-            for f in from..from + n {
+            for f in from..end {
                 if v.attack < 1.0 {
                     v.attack = (v.attack + att).min(1.0);
                     v.amp = v.amp.max(v.attack * v.vel);
@@ -205,7 +227,7 @@ impl Synth {
             }
         }
         // A soft ceiling, so a big chord bends instead of clipping.
-        for x in l[from..from + n].iter_mut().chain(r[from..from + n].iter_mut()) {
+        for x in l[from..end].iter_mut().chain(r[from..end].iter_mut()) {
             *x /= (1.0 + *x * *x).sqrt();
         }
     }
@@ -274,5 +296,31 @@ mod tests {
         let s = Synth::new(44100.0);
         assert!(s.decay_seconds(36) > s.decay_seconds(84));
         assert_eq!(s.display(0), "-3.9 dB");
+    }
+
+    #[test]
+    fn non_finite_or_non_positive_sample_rate_is_ignored() {
+        let mut s = Synth::new(44100.0);
+        s.set_sample_rate(f32::NAN);
+        s.set_sample_rate(f32::INFINITY);
+        s.set_sample_rate(-44100.0);
+        s.set_sample_rate(0.0);
+        s.midi([0x90, 60, 100]);
+        let out = run(&mut s, 512);
+        assert!(out.iter().all(|v| v.is_finite()) && rms(&out) > 0.01);
+    }
+
+    #[test]
+    fn retriggering_same_note_preserves_phase_without_hard_click() {
+        let mut s = Synth::new(44100.0);
+        // Zero bell and low tone so the carrier phase continuity is cleanly visible.
+        s.params[1] = 0.0;
+        s.params[3] = 0.0;
+        s.midi([0x90, 60, 100]);
+        let a = run(&mut s, 200);
+        let last = *a.last().unwrap();
+        s.midi([0x90, 60, 100]);
+        let b = run(&mut s, 64);
+        assert!((b[0] - last).abs() < 0.05, "hard click on retrigger: last={last} first={}", b[0]);
     }
 }

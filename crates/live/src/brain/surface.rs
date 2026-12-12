@@ -231,7 +231,7 @@ impl Brain {
                     // While trying presets the push keeps the one playing, as Add to song.
                     Button::WheelPush if self.trying.is_some() => {
                         if self.save_mode != SaveMode::Locked {
-                            self.try_keep();
+                            self.try_keep(h, o);
                         }
                     }
                     Button::WheelPush if self.screen == "play" && self.play_push(h, o) => {}

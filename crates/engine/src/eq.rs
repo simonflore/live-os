@@ -68,8 +68,8 @@ impl Eq {
         // A NaN counts as flat: as a gain it would go into the band's state and stay for good.
         let db = db.map(|d| if d.is_nan() { 0.0 } else { d.clamp(-RANGE_DB, RANGE_DB) });
         let fresh = [Biquad::shelf(self.rate, LOW_HZ, db[0], false), Biquad::bell(self.rate, MID_HZ, db[1], 0.9), Biquad::shelf(self.rate, HIGH_HZ, db[2], true)];
-        for (old, new) in self.bands.iter_mut().zip(fresh) {
-            let z = old.z;
+        for (i, (old, new)) in self.bands.iter_mut().zip(fresh).enumerate() {
+            let z = if db[i] == 0.0 { [[0.0; 2]; 2] } else { old.z };
             *old = new;
             old.z = z;
         }
@@ -79,6 +79,7 @@ impl Eq {
     pub fn process(&mut self, l: &mut [f32], r: &mut [f32]) {
         for (i, band) in self.bands.iter_mut().enumerate() {
             if self.db[i] == 0.0 {
+                band.z = [[0.0; 2]; 2];
                 continue;
             }
             // `sane`: a NaN or an infinity in the mix would stay in the band's state for good.
@@ -149,5 +150,20 @@ mod tests {
         assert_eq!(xl, vec![0.1; 64]);
         eq.set([6.0, 0.0, 0.0]);
         assert!((gain_db(&mut eq, 40.0) - 6.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn bypassed_band_clears_state_before_reenabling() {
+        let mut eq = Eq::new(44100.0);
+        eq.set([12.0, 0.0, 0.0]);
+        let (mut l, mut r) = (vec![0.8; 64], vec![0.8; 64]);
+        eq.process(&mut l, &mut r);
+        // Bypass band 0, then re-enable it on silence: no stale filter energy may emerge.
+        eq.set([0.0, 0.0, 0.0]);
+        let (mut zl, mut zr) = (vec![0.0; 64], vec![0.0; 64]);
+        eq.process(&mut zl, &mut zr);
+        eq.set([12.0, 0.0, 0.0]);
+        eq.process(&mut zl, &mut zr);
+        assert!(zl.iter().chain(&zr).all(|&x| x == 0.0), "stale filter energy leaked: {:?}", &zl[..8]);
     }
 }

@@ -63,9 +63,10 @@ impl Brain {
         if let Some(&(r, _)) = self.inserts.get(&s) {
             if self.insert_given.get(&r) != Some(state) {
                 h.remember(r, state); // first: a host restarted mid-call comes back with this sound
-                h.call(r, Req::SetState { state: state.clone() });
-                self.insert_given.insert(r, state.clone());
-                self.read_insert_name(r, h);
+                if h.call(r, Req::SetState { state: state.clone() }) == Some(Resp::Ok) {
+                    self.insert_given.insert(r, state.clone());
+                    self.read_insert_name(r, h);
+                }
             }
             return;
         }
@@ -110,7 +111,7 @@ impl Brain {
     pub(super) fn render_fx(&self, o: &mut dyn Out) {
         let sf = self.step_fx();
         let f = &sf.units;
-        let tempo = self.tapped_bpm().or(self.song().and_then(|s| s.tempo));
+        let tempo = self.followed_bpm().or_else(|| self.tapped_bpm()).or(self.song().and_then(|s| s.tempo));
         o.render(ToRender::Fx {
             reverb_gain: if sf.reverb { db_to_gain(f.reverb_db) } else { 0.0 },
             reverb_decay: f.reverb_decay,
@@ -141,13 +142,14 @@ impl Brain {
             let want = fx.racks.get(r).filter(|st| !st.params.is_empty() || st.chunk.is_some()).cloned().unwrap_or_else(fxunits::clean_state);
             if self.rack_given.get(r) != Some(&want) {
                 h.remember(s, &want); // first: a host restarted mid-call comes back with this sound
-                h.call(s, Req::SetState { state: want.clone() });
-                if let Some(g) = self.rack_given.get_mut(r) {
-                    *g = want;
-                }
-                changed = true;
-                if self.editing_rack == Some(r) {
-                    self.sections_for = None;
+                if h.call(s, Req::SetState { state: want.clone() }) == Some(Resp::Ok) {
+                    if let Some(g) = self.rack_given.get_mut(r) {
+                        *g = want;
+                    }
+                    changed = true;
+                    if self.editing_rack == Some(r) {
+                        self.sections_for = None;
+                    }
                 }
             }
         }

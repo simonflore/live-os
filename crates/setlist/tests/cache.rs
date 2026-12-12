@@ -84,3 +84,24 @@ fn write_atomic_replaces_whole_and_creates_dirs() {
     assert_eq!(left.len(), 1);
 }
 
+#[test]
+fn concurrent_write_atomic_calls_do_not_collide() {
+    let d = tmpdir("concurrent");
+    let p = d.join("shared.json");
+    let handles: Vec<_> = (0..8)
+        .map(|t| {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                for i in 0..20 {
+                    write_atomic(&p, format!("{t}:{i}").as_bytes()).unwrap();
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    let left: Vec<_> = fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    assert_eq!(left, vec!["shared.json"]);
+}
+

@@ -100,7 +100,7 @@ pub struct Manifest {
 
 impl Manifest {
     pub fn bytes(&self) -> u64 {
-        self.files.iter().map(|f| f.size).sum()
+        self.files.iter().fold(0u64, |acc, f| acc.saturating_add(f.size))
     }
 
     pub fn has_samples(&self) -> bool {
@@ -135,8 +135,9 @@ pub fn size_text(b: u64) -> String {
 /// A folder name that FAT and exFAT accept, from the player's name for the setup.
 pub fn folder_name(name: &str) -> String {
     let s: String = name.trim().chars().map(|c| if c.is_control() || "/\\:*?\"<>|".contains(c) { '-' } else { c }).collect();
-    let s = s.trim_matches(|c: char| c == '.' || c == ' ').to_string();
+    let s = s.trim_matches(|c: char| c == '.' || c == ' ');
     let s: String = s.chars().take(64).collect();
+    let s = s.trim_end_matches(|c: char| c == '.' || c == ' ').to_string();
     if s.is_empty() { "Setup".into() } else { s }
 }
 
@@ -192,10 +193,11 @@ pub struct ExportOptions {
 /// name is replaced only once the new one is complete.
 pub fn export(root: &Path, parent: &Path, name: &str, opts: &ExportOptions, progress: &mut Progress) -> Result<PathBuf, String> {
     let (items, files) = plan(root, opts.with_samples).map_err(|e| format!("reading {}: {e}", root.display()))?;
-    let total: u64 = files.iter().map(|f| f.1).sum();
+    let total: u64 = files.iter().fold(0u64, |acc, f| acc.saturating_add(f.1));
+    let needed = files.iter().try_fold(1u64 << 20, |acc, f| acc.checked_add(f.1));
     fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     if let Some(free) = free_bytes(parent) {
-        if free < total + (1 << 20) {
+        if needed.map_or(true, |n| free < n) {
             return Err(format!("Not enough room on the card: {} needed, {} free", size_text(total), size_text(free)));
         }
     }
@@ -209,7 +211,7 @@ pub fn export(root: &Path, parent: &Path, name: &str, opts: &ExportOptions, prog
         for (rel, _) in &files {
             progress(done, total, rel);
             let (size, sha) = copy_hashing(&root.join(rel), &part.join(FILES).join(rel), None).map_err(|e| format!("{rel}: {e}"))?;
-            done += size;
+            done = done.saturating_add(size);
             entries.push(Entry { path: rel.clone(), size, sha256: Some(sha) });
         }
         progress(done, total, "");
@@ -237,10 +239,19 @@ pub fn export(root: &Path, parent: &Path, name: &str, opts: &ExportOptions, prog
     }
     let old = parent.join(format!("{folder}.old"));
     let _ = fs::remove_dir_all(&old);
-    if dest.exists() {
+    let moved_old = if dest.exists() {
         fs::rename(&dest, &old).map_err(|e| format!("{}: {e}", dest.display()))?;
+        true
+    } else {
+        false
+    };
+    if let Err(e) = fs::rename(&part, &dest) {
+        if moved_old {
+            let _ = fs::rename(&old, &dest);
+        }
+        let _ = fs::remove_dir_all(&part);
+        return Err(format!("{}: {e}", dest.display()));
     }
-    fs::rename(&part, &dest).map_err(|e| format!("{}: {e}", dest.display()))?;
     let _ = fs::remove_dir_all(&old);
     sync_dir(parent);
     Ok(dest)
@@ -256,6 +267,9 @@ pub fn read(folder: &Path) -> Result<Manifest, String> {
     let p = folder.join(MANIFEST);
     let b = fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
     let m: Manifest = serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", p.display()))?;
+    if m.format == 0 {
+        return Err(format!("{}: unsupported setup format 0", p.display()));
+    }
     if m.format > FORMAT {
         return Err(format!("{} was made by a newer Live OS (format {}): update first", m.name, m.format));
     }
@@ -343,12 +357,42 @@ fn under(path: &str, item: &str) -> bool {
     path == item || path.strip_prefix(item).is_some_and(|r| r.starts_with('/'))
 }
 
+/// Rejects symlinks anywhere along `base/rel` (including `base` itself).
+fn reject_symlinks_in(base: &Path, rel: &str) -> io::Result<()> {
+    if fs::symlink_metadata(base)?.file_type().is_symlink() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "symlink is not allowed"));
+    }
+    let mut cur = base.to_path_buf();
+    let parts: Vec<&str> = rel.split('/').collect();
+    for (idx, part) in parts.iter().enumerate() {
+        cur.push(part);
+        let ft = fs::symlink_metadata(&cur)?.file_type();
+        if ft.is_symlink() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "symlink is not allowed"));
+        }
+        if idx + 1 < parts.len() && !ft.is_dir() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a directory"));
+        }
+    }
+    Ok(())
+}
+
 /// Copies `from` to `to` (parents made), synced, and gives its size and sha256. With `want`,
 /// a different checksum is an error.
 fn copy_hashing(from: &Path, to: &Path, want: Option<&str>) -> io::Result<(u64, String)> {
+    let md = fs::symlink_metadata(from)?;
+    if !md.file_type().is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+    }
     if let Some(d) = to.parent() {
         fs::create_dir_all(d)?;
     }
+    #[cfg(unix)]
+    let mut r = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(from)?
+    };
+    #[cfg(not(unix))]
     let mut r = fs::File::open(from)?;
     let mut w = fs::File::create(to)?;
     let mut h = Sha256::new();
@@ -361,7 +405,7 @@ fn copy_hashing(from: &Path, to: &Path, want: Option<&str>) -> io::Result<(u64, 
         }
         h.update(&buf[..k]);
         w.write_all(&buf[..k])?;
-        n += k as u64;
+        n = n.saturating_add(k as u64);
     }
     w.sync_all()?;
     let sha = hex(&h.finalize());
@@ -392,7 +436,7 @@ pub fn free_bytes(p: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
-    (unsafe { libc::statvfs(c.as_ptr(), &mut s) } == 0).then(|| s.f_bavail as u64 * s.f_frsize as u64)
+    (unsafe { libc::statvfs(c.as_ptr(), &mut s) } == 0).then(|| (s.f_bavail as u64).saturating_mul(s.f_frsize as u64))
 }
 
 // ------------------------------------------------------------------------------------ restore
@@ -431,8 +475,9 @@ pub fn request(root: &Path, folder: &Path) -> Result<Manifest, String> {
     if root.join(PENDING).exists() {
         return Err("A restore is already waiting for Live OS to restart".into());
     }
+    let needed = m.files.iter().try_fold(64u64 << 20, |acc, f| acc.checked_add(f.size));
     if let Some(free) = free_bytes(root) {
-        if free < m.bytes() + (64 << 20) {
+        if needed.map_or(true, |n| free < n) {
             return Err(format!("Not enough room on the MPC to restore: {} needed, {} free", size_text(m.bytes()), size_text(free)));
         }
     }
@@ -477,14 +522,16 @@ pub fn resume(root: &Path, progress: &mut Progress) -> Result<Option<Restored>, 
             let m = read(&p.from)?;
             let _ = fs::remove_dir_all(&staging);
             let total = m.bytes();
-            let mut done = 0;
+            let mut done = 0u64;
+            let files_dir = p.from.join(FILES);
             for f in &m.files {
                 progress(done, total, &f.path);
-                let (n, _) = copy_hashing(&p.from.join(FILES).join(&f.path), &staging.join(FILES).join(&f.path), f.sha256.as_deref()).map_err(|e| format!("{}: {e}", f.path))?;
+                reject_symlinks_in(&files_dir, &f.path).map_err(|e| format!("{}: {e}", f.path))?;
+                let (n, _) = copy_hashing(&files_dir.join(&f.path), &staging.join(FILES).join(&f.path), f.sha256.as_deref()).map_err(|e| format!("{}: {e}", f.path))?;
                 if n != f.size {
                     return Err(format!("{}: damaged (size differs)", f.path));
                 }
-                done += n;
+                done = done.saturating_add(n);
             }
             progress(done, total, "");
             write_synced(&staging.join(MANIFEST), &serde_json::to_vec_pretty(&m).map_err(|e| e.to_string())?).map_err(|e| e.to_string())

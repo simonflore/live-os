@@ -24,13 +24,17 @@ fn warn(who: &str, step: &str) {
 /// SCHED_FIFO at `prio` for the calling thread, pinned to `cpu` (when given), memory locked
 /// for the whole process. `who` prefixes the warnings.
 pub fn setup(who: &str, cpu: Option<usize>, prio: i32) -> RtStatus {
-    let fifo = unsafe {
+    let rc = unsafe {
         let mut p: libc::sched_param = std::mem::zeroed();
         p.sched_priority = prio;
-        libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &p) == 0
+        libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &p)
     };
+    let fifo = rc == 0;
     if !fifo {
-        warn(who, "SCHED_FIFO");
+        eprintln!(
+            "{who}: warning: SCHED_FIFO failed ({}); timings are not real-time",
+            std::io::Error::from_raw_os_error(rc)
+        );
     }
     let affinity = match cpu {
         None => true,
@@ -51,6 +55,9 @@ pub fn setup(who: &str, cpu: Option<usize>, prio: i32) -> RtStatus {
 
 #[cfg(target_os = "linux")]
 fn pin(cpu: usize) -> bool {
+    if cpu >= libc::CPU_SETSIZE as usize {
+        return false;
+    }
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
         libc::CPU_SET(cpu, &mut set);
@@ -68,6 +75,9 @@ fn pin(_cpu: usize) -> bool {
 /// on the unit).
 #[cfg(target_os = "linux")]
 pub fn repin(pid: u32, from: usize, to: usize) -> bool {
+    if from >= libc::CPU_SETSIZE as usize || to >= libc::CPU_SETSIZE as usize {
+        return false;
+    }
     let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return false };
     let mut moved = false;
     for t in tasks.flatten() {
@@ -136,4 +146,21 @@ pub fn now_ns() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repin_rejects_out_of_range_cpu_indices() {
+        let pid = std::process::id();
+        assert!(!repin(pid, usize::MAX, 0));
+        assert!(!repin(pid, 0, usize::MAX));
+        #[cfg(target_os = "linux")]
+        {
+            assert!(!repin(pid, libc::CPU_SETSIZE as usize, 0));
+            assert!(!repin(pid, 0, libc::CPU_SETSIZE as usize));
+        }
+    }
 }

@@ -91,9 +91,12 @@ pub fn check(layout: &Layout, current: &str, public_key: &[u8; 32], by_hand: boo
     if layout.ready().as_ref() == Some(&manifest) {
         return Ok(Outcome::Ready(manifest));
     }
-    layout.clear_staged();
+    let _ = std::fs::remove_dir_all(layout.download_dir());
     let file = layout.download_dir().join(&manifest.file);
-    net.download(&manifest, &file, progress)?;
+    if let Err(e) = net.download(&manifest, &file, progress) {
+        let _ = std::fs::remove_dir_all(layout.download_dir());
+        return Err(e);
+    }
     let staged = stage::unpack(&file, &manifest, layout);
     let _ = std::fs::remove_dir_all(layout.download_dir());
     staged?;
@@ -114,6 +117,7 @@ mod tests {
         pkg: Vec<u8>,
         downloads: usize,
         online: bool,
+        fail_download: bool,
     }
 
     impl Fake {
@@ -122,7 +126,7 @@ mod tests {
             let m = stage::tests::manifest(version, &pkg);
             let feed = serde_json::to_vec(&m).unwrap();
             let sig = sig::sign(&SEED, &feed).into_bytes();
-            Fake { feed, sig, pkg, downloads: 0, online: true }
+            Fake { feed, sig, pkg, downloads: 0, online: true, fail_download: false }
         }
     }
 
@@ -135,6 +139,9 @@ mod tests {
         }
         fn download(&mut self, m: &Manifest, dest: &Path, progress: &mut dyn FnMut(u8)) -> Result<(), String> {
             self.downloads += 1;
+            if self.fail_download {
+                return Err("download broke off".into());
+            }
             net::save(&self.pkg[..], m, dest, progress)
         }
         fn ping(&mut self, _url: &str) {}
@@ -205,5 +212,19 @@ mod tests {
         f.online = false;
         assert!(check(&l, "0.2.0", &key(), false, &mut f, &mut |_| {}).is_err());
         assert!(l.ready().is_some());
+    }
+
+    #[test]
+    fn failed_newer_download_preserves_existing_staged_package() {
+        let l = layout("keep-staged");
+        let mut f3 = Fake::new("0.3.0");
+        check(&l, "0.2.0", &key(), false, &mut f3, &mut |_| {}).unwrap();
+        assert_eq!(l.ready().map(|m| m.version), Some("0.3.0".into()));
+
+        let mut f4 = Fake::new("0.4.0");
+        f4.fail_download = true;
+        assert!(check(&l, "0.2.0", &key(), false, &mut f4, &mut |_| {}).is_err());
+        assert_eq!(l.ready().map(|m| m.version), Some("0.3.0".into()), "previously staged update must remain intact");
+        assert!(!l.download_dir().exists());
     }
 }

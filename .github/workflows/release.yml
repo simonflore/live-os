@@ -50,6 +50,20 @@ jobs:
           # variable; empty means nothing is counted.
           LIVEOS_PING_URL: ${{ vars.LIVEOS_PING_URL }}
         run: tools/release/package.sh "${GITHUB_REF_NAME#v}"
+      # The Live OS Launcher (plugins/launcher): a plugin for the stock MPC app that installs, starts,
+      # updates and removes Live OS from the MPC's screen. Built with the same feed address. Two zips:
+      # Akai's plugin folder (copy into "VST2 Plugins" from a USB stick) and Open MPC's per-build zip
+      # for its catalog and Plugin Manager, made with Open MPC's own tool at a fixed commit.
+      - name: Live OS Launcher
+        env:
+          LIVEOS_UPDATE_FEED: ${{ github.server_url }}/${{ github.repository }}/releases/latest/download/
+          OPEN_MPC_TOOLS: e39a878092b70cb3d421ca34633c266909738867
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          tools/release/launcher.sh "$V"
+          git init -q /tmp/open-mpc && git -C /tmp/open-mpc fetch -q --depth 1 https://github.com/open-mpc/mpc-vst-plugins "$OPEN_MPC_TOOLS" && git -C /tmp/open-mpc checkout -q FETCH_HEAD
+          python3 /tmp/open-mpc/tools/sdk_release.py "dist/launcher/Live OS - VST - Live OS Launcher" --version "$V" --id live-os-launcher --repo "$GITHUB_REPOSITORY" --license GPL-3.0-or-later -o dist
+          python3 /tmp/open-mpc/tools/catalog_check.py "dist/Live-OS-Launcher-$V-mpc-aarch64.zip" --catalog
       # Over-the-air updates (docs/updates.md): update.json names this package with its sha256 and
       # the tag's message as release notes, signed with the repository secret LIVEOS_UPDATE_KEY.
       # Units only trust the public key built into them (crates/update/src/key.rs), so this step
@@ -77,7 +91,7 @@ jobs:
           feed=""
           [ ! -f dist/update.json.sig ] || feed="dist/update.json dist/update.json.sig"
           [ -s dist/notes.txt ] || echo "Draft: check before publishing." > dist/notes.txt
-          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz $feed --draft --title "Live OS ${GITHUB_REF_NAME#v}" --notes-file dist/notes.txt
+          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.zip $feed --draft --title "Live OS ${GITHUB_REF_NAME#v}" --notes-file dist/notes.txt
 
   # The Live OS Installer (installer/, docs/INSTALL.md): a window for Mac and Windows that installs
   # the latest signed release, added to the same draft release. Unsigned: macOS asks to confirm on

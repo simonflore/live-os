@@ -262,3 +262,36 @@ fn the_package_and_its_installer_carry_the_update_script() {
         }
     }
 }
+
+/// The Launcher plugin's path (from the stock app, Live OS not running): keeps the previous
+/// version, installs, starts and stops nothing.
+#[test]
+fn install_from_the_stock_app_keeps_the_previous_version_and_starts_nothing() {
+    let u = Unit::new("launcher-ok", "0.2.0", "good");
+    std::fs::remove_file(u.run.join("active")).unwrap();
+    let staged = u.stage("0.3.0", "good", INSTALL);
+    let (ok, out) = u.run(&["install", staged.to_str().unwrap()]);
+    assert!(ok, "{out}");
+    assert_eq!(u.live("VERSION"), "0.3.0\n");
+    assert_eq!(read(&u.root.join("update/previous/VERSION")), "0.2.0\n");
+    assert!(!u.root.join("update/installing").exists());
+    assert!(u.last().contains("result=ok"), "{}", u.last());
+    assert_eq!(read(&u.run.join("systemctl.log")), "", "nothing stopped or started");
+    assert!(!u.run.join("starts.log").exists());
+    u.player_data_kept();
+}
+
+#[test]
+fn install_from_the_stock_app_puts_the_previous_version_back_when_the_installer_stops() {
+    let u = Unit::new("launcher-fail", "0.2.0", "good");
+    let half = format!("{}\nexit 1\n", INSTALL.replace("cp \"$HERE/VERSION\" \"$LIVE/\"\n", ""));
+    let staged = u.stage("0.3.0", "good", &half);
+    let (ok, out) = u.run(&["install", staged.to_str().unwrap()]);
+    assert!(!ok, "{out}");
+    assert_eq!(u.live("VERSION"), "0.2.0\n");
+    assert_eq!(u.live("bin/lived"), "good 0.2.0\n", "the half-copied binaries are put back");
+    assert!(!u.root.join("update/installing").exists());
+    assert!(u.last().contains("result=failed"), "{}", u.last());
+    assert_eq!(read(&u.run.join("systemctl.log")), "");
+    u.player_data_kept();
+}

@@ -64,8 +64,9 @@ impl Cur<'_> {
         Ok(v)
     }
     fn take(&mut self, n: usize) -> Result<&[u8], Error> {
-        let s = self.b.get(self.i..self.i + n).ok_or(Error::Truncated)?;
-        self.i += n;
+        let end = self.i.checked_add(n).ok_or(Error::Truncated)?;
+        let s = self.b.get(self.i..end).ok_or(Error::Truncated)?;
+        self.i = end;
         Ok(s)
     }
     fn u16(&mut self) -> Result<u16, Error> {
@@ -99,7 +100,7 @@ pub fn parse(b: &[u8]) -> Result<Smf, Error> {
     if div & 0x8000 != 0 {
         return Err(Error::Smpte);
     }
-    c.i += hlen.saturating_sub(6);
+    c.take(hlen.saturating_sub(6))?;
     let mut smf = Smf { ppq: div.max(1), ..Default::default() };
     let mut cues: Vec<(u32, String)> = Vec::new();
     for t in 0..ntrk {
@@ -113,7 +114,7 @@ pub fn parse(b: &[u8]) -> Result<Smf, Error> {
             c.take(len)?;
         };
         let _ = id;
-        let end = (c.i + len).min(b.len());
+        let end = c.i.checked_add(len).filter(|&e| e <= b.len()).ok_or(Error::Truncated)?;
         let mut tc = Cur { b: &b[..end], i: c.i };
         c.i = end;
         let mut now = 0u32;
@@ -299,5 +300,31 @@ mod tests {
     fn rejects_what_is_not_midi() {
         assert_eq!(parse(b"RIFF....").unwrap_err(), Error::NotMidi);
         assert_eq!(parse(b"MThd\0\0\0\x06\0\0\0\x01\xe7\x28").unwrap_err(), Error::Smpte);
+    }
+
+    #[test]
+    fn rejects_malformed_huge_chunk_lengths() {
+        // Huge header length (u32::MAX) must return Truncated, not overflow or wrap.
+        let mut huge_hdr = b"MThd".to_vec();
+        huge_hdr.extend(u32::MAX.to_be_bytes());
+        huge_hdr.extend([0, 0, 0, 1, 0, 96]);
+        assert_eq!(parse(&huge_hdr).unwrap_err(), Error::Truncated);
+
+        // Huge unknown chunk length must return Truncated.
+        let mut huge_junk = b"MThd\0\0\0\x06\0\0\0\x01\x00\x60JUNK".to_vec();
+        huge_junk.extend(u32::MAX.to_be_bytes());
+        assert_eq!(parse(&huge_junk).unwrap_err(), Error::Truncated);
+
+        // Huge MTrk chunk length must return Truncated.
+        let mut huge_trk = b"MThd\0\0\0\x06\0\0\0\x01\x00\x60MTrk".to_vec();
+        huge_trk.extend(u32::MAX.to_be_bytes());
+        assert_eq!(parse(&huge_trk).unwrap_err(), Error::Truncated);
+
+        // Huge meta event length inside an MTrk must return Truncated.
+        let mut huge_meta = b"MThd\0\0\0\x06\0\0\0\x01\x00\x60MTrk".to_vec();
+        let trk = [0x00, 0xff, 0x03, 0xff, 0xff, 0xff, 0x7f];
+        huge_meta.extend((trk.len() as u32).to_be_bytes());
+        huge_meta.extend(trk);
+        assert_eq!(parse(&huge_meta).unwrap_err(), Error::Truncated);
     }
 }

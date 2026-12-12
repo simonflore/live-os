@@ -199,6 +199,9 @@ impl Engine {
 
     /// Sets the level the `i`th slot ramps to in the mix (1.0 = as the plugin plays). No allocation.
     pub fn set_slot_gain(&mut self, i: usize, gain: f32) {
+        if !gain.is_finite() {
+            return;
+        }
         if let Some(s) = self.slots.get_mut(i) {
             s.gain_target = gain.max(0.0);
         }
@@ -209,7 +212,9 @@ impl Engine {
     pub fn set_slot_sends(&mut self, i: usize, sends: [f32; FX_UNITS]) {
         if let Some(s) = self.slots.get_mut(i) {
             for (u, g) in sends.into_iter().enumerate() {
-                s.send_target[u] = g.max(0.0);
+                if g.is_finite() {
+                    s.send_target[u] = g.max(0.0);
+                }
             }
         }
     }
@@ -217,6 +222,9 @@ impl Engine {
     /// Sets the gain on the `i`th slot's sound before its level and sends (the expression
     /// pedal), ramped like the level. No allocation.
     pub fn set_slot_trim(&mut self, i: usize, trim: f32) {
+        if !trim.is_finite() {
+            return;
+        }
         if let Some(s) = self.slots.get_mut(i) {
             s.trim_target = trim.max(0.0);
         }
@@ -224,6 +232,9 @@ impl Engine {
 
     /// Sets how much of the `i`th slot goes to `bus` (a gain, 0 = none). No allocation.
     pub fn set_slot_send(&mut self, i: usize, bus: usize, gain: f32) {
+        if !gain.is_finite() {
+            return;
+        }
         if let Some(s) = self.slots.get_mut(i).filter(|_| bus < BUSES) {
             s.send_target[bus] = gain.max(0.0);
         }
@@ -273,11 +284,17 @@ impl Engine {
 
     /// Sets the master gain the mix ramps to (see `volume`). No allocation.
     pub fn set_volume(&mut self, gain: f32) {
+        if !gain.is_finite() {
+            return;
+        }
         self.gain_target = gain.max(0.0);
     }
 
     /// Sets the master gain at once, without a ramp: for set-up before any sound plays.
     pub fn set_volume_now(&mut self, gain: f32) {
+        if !gain.is_finite() {
+            return;
+        }
         self.set_volume(gain);
         self.gain = self.gain_target;
     }
@@ -298,6 +315,7 @@ impl Engine {
             l.fill(0.0);
             r.fill(0.0);
         }
+        let n = out_l.len().min(out_r.len()).min(self.block);
         let k = self.k;
         for s in &mut self.slots {
             let running = s.side.state() == HostState::Running;
@@ -322,7 +340,7 @@ impl Engine {
                 let mut peak = 0.0f32;
                 let mut pre_peak = 0.0f32;
                 let step = 1.0 / volume::RAMP_FRAMES as f32;
-                for i in 0..out_l.len() {
+                for i in 0..n {
                     let d = s.gain_target - s.gain;
                     s.gain = if d.abs() <= step { s.gain_target } else { s.gain + step.copysign(d) };
                     // Sends take the sound before its level, so an insert (level 0, send 1) works;
@@ -372,7 +390,7 @@ impl Engine {
             s.n_events = 0;
         }
         let step = 1.0 / volume::RAMP_FRAMES as f32;
-        for i in 0..out_l.len() {
+        for i in 0..n {
             let d = self.gain_target - self.gain;
             self.gain = if d.abs() <= step { self.gain_target } else { self.gain + step.copysign(d) };
             out_l[i] *= self.gain;
@@ -391,4 +409,26 @@ impl Engine {
 /// finite sample and NaN for a NaN or an infinity, and a NaN anywhere makes the sum NaN.
 fn finite(b: &[f32]) -> bool {
     b.iter().fold(0.0f32, |a, &x| a + (x - x)).is_finite()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_finite_volume_is_ignored_and_mismatched_render_slices_do_not_panic() {
+        let mut e = Engine::new(64);
+        e.set_volume_now(0.5);
+        assert_eq!(e.volume(), 0.5);
+        e.set_volume(f32::NAN);
+        e.set_volume(f32::INFINITY);
+        e.set_volume_now(f32::NAN);
+        e.set_volume_now(f32::NEG_INFINITY);
+        assert_eq!(e.volume(), 0.5);
+
+        // Oversized and mismatched output slices must not panic.
+        let (mut l, mut r) = (vec![1.0; 128], vec![1.0; 32]);
+        e.render(&mut l, &mut r);
+        assert!(l.iter().chain(&r).all(|v| v.is_finite()));
+    }
 }

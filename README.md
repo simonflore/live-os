@@ -5,6 +5,8 @@ unit's own operating system: setlists, sounds per song part, gapless switching b
 mixer and the hardware controls, built for playing on stage rather than producing. It installs only into
 `/storage/mpc-live-os` and runs from memory, so a reboot always brings back the stock app.
 
+![The Perform page: the song, its parts, the setlist and the sounds playing now](docs/screenshot.png)
+
 Status: early test release, open to anyone who wants to try it. Tested on the MPC Key 37 G2 only.
 
 ## Install

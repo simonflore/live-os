@@ -296,3 +296,57 @@ fn on_the_grid_the_lane_sits_where_it_would_in_the_record() {
     let ev = run(&mut a, 0, 20, 1000, grid);
     assert_eq!(notes(&ev)[..3], [67, 71, 60]);
 }
+
+#[test]
+fn late_press_after_a_previous_step_still_obeys_catch_window() {
+    let mut a = arp(|_| {});
+    // Play step 0 at beat 0.0 so `last_step` becomes `Some(0)`.
+    let grid = |t: i64| Clock { grid: Some(t as f64 / 24000.0), ..free(120.0) };
+    press(&mut a, &[60]);
+    let ev1 = run(&mut a, 0, 2, 1000, grid);
+    assert_eq!(ons(&ev1)[0], (0, 60));
+    release(&mut a, &[60]);
+    // Advance silently past step 1 (beat 0.25 = sample 6000) to 60 ms after step 1 (sample 8880).
+    let _ = run(&mut a, 2000, 6, 1000, grid); // to 8000
+    let _ = run(&mut a, 8000, 1, 880, grid); // to 8880 (beat 0.25 + 60 ms)
+    // Press a fresh chord 60 ms late (> CATCH_S): must NOT fire step 1, must wait for step 2 (sample 12000).
+    press(&mut a, &[64]);
+    let ev2 = run(&mut a, 8880, 10, 1000, grid);
+    assert_eq!(ons(&ev2)[0], (12000, 64), "must wait for next grid step when > CATCH_S late after prior step: {ev2:?}");
+}
+
+#[test]
+fn dense_ratchet_chord_never_leaves_unpaired_notes_when_queue_fills() {
+    // 16 held notes * 4 ratchets = 64 note pairs (128 events) per step; over many dense steps
+    // in one large block, queue capacity is hit and every note-on must still get a note-off.
+    let mut a = arp(|s| {
+        s.mode = Mode::Chord;
+        s.rate = Rate::ThirtySecond;
+        s.lane = vec![Step { ratchet: 4, long: true, ..Step::default() }];
+    });
+    for k in 48..64u8 {
+        a.note_on(0, k, 100, &mut |_, _| {});
+    }
+    let mut ev = run(&mut a, 0, 4, 24000, |_| free(240.0));
+    a.panic(&mut |o, m| ev.push((96000 + o as i64, m)));
+    assert!(balanced(&ev), "every emitted note-on must have a matching note-off");
+}
+
+#[test]
+fn same_pitch_on_different_channels_pairs_offs_per_channel() {
+    let mut a = arp(|s| {
+        s.mode = Mode::Chord;
+        s.gate = 0.8;
+    });
+    a.note_on(0, 60, 100, &mut |_, _| {});
+    a.note_on(1, 60, 100, &mut |_, _| {});
+    let mut ev = run(&mut a, 0, 12, 1000, |_| free(120.0));
+    a.panic(&mut |o, m| ev.push((12000 + o as i64, m)));
+    // Check note-on / note-off balance PER CHANNEL (not only across all channels).
+    for ch in 0..2u8 {
+        let on_cnt = ev.iter().filter(|(_, m)| m[0] == (0x90 | ch) && m[1] == 60 && m[2] > 0).count();
+        let off_cnt = ev.iter().filter(|(_, m)| m[0] == (0x80 | ch) && m[1] == 60).count();
+        assert!(on_cnt >= 2, "channel {ch} should have played notes: {ev:?}");
+        assert_eq!(on_cnt, off_cnt, "channel {ch} unbalanced ons/offs: {ev:?}");
+    }
+}

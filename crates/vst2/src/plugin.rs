@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Gigmeister
 use crate::abi::{
-    opcodes::*, AEffect, PluginMain, VstPinProperties, VstSpeakerArrangement,
+    opcodes::*, AEffect, PluginMain, VstPinProperties, VstSpeakerArrangement, VstTimeInfo,
     MAGIC, MAX_EFFECT_NAME_LEN, MAX_PARAM_STR_LEN, MAX_PROG_NAME_LEN, MAX_PRODUCT_STR_LEN, MAX_VENDOR_STR_LEN,
     SPEAKER_ARR_EMPTY, SPEAKER_ARR_MONO, SPEAKER_ARR_STEREO,
 };
-use crate::host::{host_callback, HostState};
+use crate::host::{advance_time, host_callback, initial_time, HostState};
 use crate::{MidiEvent, PluginError, PluginState, MAX_EVENTS};
 use crate::abi::flags;
 use crate::abi::{VstEvent, VstEvents, VstMidiEvent, MIDI_TYPE};
@@ -14,7 +14,8 @@ use std::ffi::CString;
 use std::os::raw::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// The working directory is process-wide: loads that change it take this lock.
 static CWD_LOCK: Mutex<()> = Mutex::new(());
@@ -29,12 +30,60 @@ pub struct PluginInfo {
     pub unique_id: i32,
 }
 
-/// One loaded plugin instance. The library stays loaded for as long as the effect lives.
-pub struct Plugin {
+/// Shared lifetime owner of a loaded plugin instance. Both `Plugin` and every `Ctl` hold an
+/// `Arc<PluginInner>`, so the effect, its `HostState`, and its dynamic library stay alive until
+/// every handle is dropped.
+struct PluginInner {
     effect: *mut AEffect,
-    path: std::sync::Arc<PathBuf>,
-    host: Box<HostState>,
-    processing: bool,
+    /// Heap-allocated via `Box::into_raw` and stored in `AEffect.resvd1`; never aliased by `&mut`.
+    host: *mut HostState,
+    path: PathBuf,
+    processing: AtomicBool,
+    // Dropped last: the effect's code lives in it.
+    _lib: Library,
+}
+
+// Safety: `PluginInner` owns the plugin instance across threads per the VST2 contract (control
+// calls on `Ctl` alongside `process` on `Plugin`), and `HostState` is Sync.
+unsafe impl Send for PluginInner {}
+unsafe impl Sync for PluginInner {}
+
+impl PluginInner {
+    fn host(&self) -> &HostState {
+        unsafe { &*self.host }
+    }
+
+    fn dispatch(&self, opcode: i32, index: i32, value: isize, p: *mut c_void, opt: f32) -> isize {
+        let e = self.effect;
+        unsafe { ((*e).dispatcher.unwrap())(e, opcode, index, value, p, opt) }
+    }
+}
+
+impl Drop for PluginInner {
+    fn drop(&mut self) {
+        if !self.effect.is_null() {
+            if self.processing.swap(false, Ordering::AcqRel) {
+                self.dispatch(EFF_STOP_PROCESS, 0, 0, ptr::null_mut(), 0.0);
+                self.dispatch(EFF_MAINS_CHANGED, 0, 0, ptr::null_mut(), 0.0);
+            }
+            self.dispatch(EFF_CLOSE, 0, 0, ptr::null_mut(), 0.0);
+            self.effect = ptr::null_mut();
+        }
+        if !self.host.is_null() {
+            unsafe {
+                drop(Box::from_raw(self.host));
+            }
+            self.host = ptr::null_mut();
+        }
+    }
+}
+
+/// One loaded plugin instance. The library stays loaded for as long as the effect (or any `Ctl`)
+/// lives.
+pub struct Plugin {
+    inner: Arc<PluginInner>,
+    /// Canonical transport time owned exclusively by `&mut Plugin`, published to `HostState`.
+    time: VstTimeInfo,
     max_block: usize,
     /// Preallocated in `open_like_mpc`: MIDI events, the VstEvents block (header words plus
     /// MAX_EVENTS pointers), silent extra channels and the channel pointer arrays.
@@ -43,8 +92,6 @@ pub struct Plugin {
     scratch: Vec<Vec<f32>>,
     in_ptrs: Vec<*mut f32>,
     out_ptrs: Vec<*mut f32>,
-    // Dropped last: the effect's code lives in it.
-    _lib: Library,
 }
 
 /// Runs `f` with the working directory set to `dir`, restoring it afterwards.
@@ -89,20 +136,24 @@ impl Plugin {
         if e.object.is_null() || e.dispatcher.is_none() {
             return Err(PluginError::NullEffect);
         }
-        let mut host = Box::new(HostState::new(44100.0, 128));
-        e.resvd1 = &mut *host as *mut HostState as isize;
-        Ok(Plugin {
+        let host = Box::into_raw(Box::new(HostState::new(44100.0, 128)));
+        e.resvd1 = host as isize;
+        let inner = Arc::new(PluginInner {
             effect,
-            path: std::sync::Arc::new(path.to_path_buf()),
             host,
-            processing: false,
+            path: path.to_path_buf(),
+            processing: AtomicBool::new(false),
+            _lib: lib,
+        });
+        Ok(Plugin {
+            inner,
+            time: initial_time(44100.0),
             max_block: 0,
             midi: Vec::new(),
             events: Vec::new(),
             scratch: Vec::new(),
             in_ptrs: Vec::new(),
             out_ptrs: Vec::new(),
-            _lib: lib,
         })
     }
 
@@ -111,23 +162,23 @@ impl Plugin {
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.inner.path
     }
 
     /// A handle for control calls from another thread while this instance processes (`Ctl`).
-    /// It must not be used after the `Plugin` is dropped.
+    /// Keeps the underlying plugin and library alive until dropped.
     pub fn ctl(&self) -> Ctl {
-        Ctl { effect: self.effect, path: self.path.clone() }
+        Ctl { inner: self.inner.clone() }
     }
 
     /// The raw effect, for test introspection.
     #[doc(hidden)]
     pub fn effect_ptr(&self) -> *mut AEffect {
-        self.effect
+        self.inner.effect
     }
 
     pub(crate) fn dispatch(&self, opcode: i32, index: i32, value: isize, p: *mut c_void, opt: f32) -> isize {
-        self.ctl().dispatch(opcode, index, value, p, opt)
+        self.inner.dispatch(opcode, index, value, p, opt)
     }
 
     fn can_do(&self, what: &str) -> isize {
@@ -147,9 +198,12 @@ impl Plugin {
     }
 
     fn set_rate_and_block(&mut self, sample_rate: f32, max_block: i32) {
-        self.host.sample_rate = sample_rate;
-        self.host.block_size = max_block;
-        self.host.time.sampleRate = sample_rate as f64;
+        if !sample_rate.is_finite() || sample_rate <= 0.0 || max_block <= 0 {
+            return;
+        }
+        self.inner.host().set_rate_and_block(sample_rate, max_block);
+        self.time.sampleRate = sample_rate as f64;
+        unsafe { self.inner.host().publish_time(self.time) };
         self.dispatch(EFF_SET_SAMPLE_RATE, 0, 0, ptr::null_mut(), sample_rate);
         self.dispatch(EFF_SET_BLOCK_SIZE, 0, max_block as isize, ptr::null_mut(), 0.0);
     }
@@ -162,6 +216,12 @@ impl Plugin {
         max_block: i32,
         state: Option<&PluginState>,
     ) -> Result<(), PluginError> {
+        if max_block <= 0 {
+            return Err(PluginError::InvalidConfig(format!("max_block must be positive, got {max_block}")));
+        }
+        if !sample_rate.is_finite() || sample_rate <= 0.0 {
+            return Err(PluginError::InvalidConfig(format!("sample_rate must be finite and positive, got {sample_rate}")));
+        }
         let info = self.info();
         // 2. Sample rate and block size, then open.
         self.set_rate_and_block(sample_rate, max_block);
@@ -202,7 +262,7 @@ impl Plugin {
         self.can_do("receiveVstMidiEvent");
         self.can_do("sendVstMidiEvent");
         self.can_do("MPE");
-        let _latency = unsafe { (*self.effect).initialDelay };
+        let _latency = unsafe { (*self.inner.effect).initialDelay };
         self.get_string(EFF_GET_EFFECT_NAME, 0, MAX_EFFECT_NAME_LEN);
         // 6. Saved state.
         if let Some(st) = state {
@@ -221,7 +281,10 @@ impl Plugin {
 
     /// Tells the plugin the tempo, BPM (20..=300): what it reads from the host's time info.
     pub fn set_tempo(&mut self, bpm: f64) {
-        self.host.set_tempo(bpm);
+        if bpm.is_finite() {
+            self.time.tempo = bpm.clamp(20.0, 300.0);
+            unsafe { self.inner.host().publish_time(self.time) };
+        }
     }
 
     /// The whole sound: the current program, the bank chunk if the plugin has one, and every
@@ -282,7 +345,7 @@ impl Plugin {
         self.set_rate_and_block(sample_rate, max_block);
         self.dispatch(EFF_MAINS_CHANGED, 0, 1, ptr::null_mut(), 0.0);
         self.dispatch(EFF_START_PROCESS, 0, 0, ptr::null_mut(), 0.0);
-        self.processing = true;
+        self.inner.processing.store(true, Ordering::Release);
         // The MPC's quirk: parameter 0 goes to 1.0 or 0.0, whichever differs, and straight back.
         if info.num_params > 0 {
             let v = self.get_parameter(0);
@@ -304,8 +367,9 @@ impl Plugin {
     }
 
     /// One block: `effProcessEvents` (always, even empty), then `processReplacing` with
-    /// `out_l.len()` frames. Outputs beyond two go to silent scratch buffers. Inputs are
-    /// processed in place like the MPC does: they point at the (cleared) outputs. No allocation.
+    /// `out_l.len().min(out_r.len()).min(max_block)` frames. Outputs beyond two go to silent
+    /// scratch buffers. Inputs are processed in place like the MPC does: they point at the
+    /// (cleared) outputs. No allocation.
     pub fn process(&mut self, events: &[MidiEvent], out_l: &mut [f32], out_r: &mut [f32]) {
         out_l.fill(0.0);
         out_r.fill(0.0);
@@ -315,9 +379,10 @@ impl Plugin {
     /// `process` with audio in: `l` and `r` hold the input and get the output, processed in
     /// place (the inputs point at them), as an effect on the MPC is. No allocation.
     pub fn process_in_place(&mut self, events: &[MidiEvent], out_l: &mut [f32], out_r: &mut [f32]) {
-        let frames = out_l.len();
-        debug_assert_eq!(frames, out_r.len(), "channel lengths differ");
-        debug_assert!(frames <= self.max_block, "more frames than the announced block size");
+        let frames = out_l.len().min(out_r.len()).min(self.max_block);
+        if frames == 0 {
+            return;
+        }
         let n = events.len().min(MAX_EVENTS);
         for (slot, ev) in self.midi.iter_mut().zip(&events[..n]) {
             *slot = VstMidiEvent {
@@ -361,13 +426,14 @@ impl Plugin {
                 b.as_mut_ptr()
             };
         }
-        let e = self.effect;
+        let e = self.inner.effect;
         unsafe {
             if let Some(f) = (*e).processReplacing {
                 f(e, self.in_ptrs.as_mut_ptr(), self.out_ptrs.as_mut_ptr(), frames as i32);
             }
         }
-        self.host.advance(frames as u32);
+        advance_time(&mut self.time, frames as u32);
+        unsafe { self.inner.host().publish_time(self.time) };
     }
 
     pub fn set_program(&mut self, index: i32) {
@@ -396,11 +462,11 @@ impl Plugin {
 /// The control calls of one instance, for a thread other than its audio thread: names, values,
 /// programs, the state, vendor queries. VST2 lets a host make these calls (the editor's,
 /// automation's, a preset load's) while `process` runs on the audio thread, and a plugin made
-/// for DAWs expects it. Get one with `Plugin::ctl`; it must not outlive its `Plugin`.
+/// for DAWs expects it. Get one with `Plugin::ctl`; it shares ownership of the plugin and
+/// library, so it remains valid even if the `Plugin` handle is dropped first.
 #[derive(Clone)]
 pub struct Ctl {
-    effect: *mut AEffect,
-    path: std::sync::Arc<PathBuf>,
+    inner: Arc<PluginInner>,
 }
 
 // The plugin owns its thread safety towards these calls (the VST2 contract above).
@@ -409,7 +475,7 @@ unsafe impl Sync for Ctl {}
 
 impl Ctl {
     pub fn info(&self) -> PluginInfo {
-        let e = unsafe { &*self.effect };
+        let e = unsafe { &*self.inner.effect };
         PluginInfo {
             num_inputs: e.numInputs,
             num_outputs: e.numOutputs,
@@ -421,8 +487,7 @@ impl Ctl {
     }
 
     pub(crate) fn dispatch(&self, opcode: i32, index: i32, value: isize, p: *mut c_void, opt: f32) -> isize {
-        let e = self.effect;
-        unsafe { ((*e).dispatcher.unwrap())(e, opcode, index, value, p, opt) }
+        self.inner.dispatch(opcode, index, value, p, opt)
     }
 
     pub fn query(&self, question: &str) -> Option<String> {
@@ -510,12 +575,12 @@ impl Ctl {
     }
 
     pub fn get_parameter(&self, index: i32) -> f32 {
-        let e = self.effect;
+        let e = self.inner.effect;
         unsafe { (*e).getParameter.map_or(0.0, |f| f(e, index)) }
     }
 
     pub fn set_parameter(&self, index: i32, value: f32) {
-        let e = self.effect;
+        let e = self.inner.effect;
         unsafe {
             if let Some(f) = (*e).setParameter {
                 f(e, index, value)
@@ -532,7 +597,7 @@ impl Ctl {
         if !n.is_empty() {
             return n;
         }
-        self.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+        self.inner.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
     }
 }
 
@@ -545,19 +610,4 @@ fn stereo_arrangement(channels: i32) -> Box<VstSpeakerArrangement> {
     };
     a.numChannels = channels;
     a
-}
-
-impl Drop for Plugin {
-    fn drop(&mut self) {
-        if self.effect.is_null() {
-            return;
-        }
-        if self.processing {
-            self.dispatch(EFF_STOP_PROCESS, 0, 0, ptr::null_mut(), 0.0);
-            self.dispatch(EFF_MAINS_CHANGED, 0, 0, ptr::null_mut(), 0.0);
-            self.processing = false;
-        }
-        self.dispatch(EFF_CLOSE, 0, 0, ptr::null_mut(), 0.0);
-        self.effect = ptr::null_mut();
-    }
 }

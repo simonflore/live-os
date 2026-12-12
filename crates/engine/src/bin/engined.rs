@@ -561,6 +561,15 @@ fn run(args: Args) -> Result<u8, String> {
     }
     let base = args.base_dir.clone().unwrap_or_else(|| default_base_root().join(format!("engined-{}", std::process::id())));
     std::fs::create_dir_all(&base).map_err(|e| format!("cannot create {}: {e}", base.display()))?;
+    struct DirGuard(Option<PathBuf>);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                let _ = std::fs::remove_dir_all(p);
+            }
+        }
+    }
+    let _base_guard = DirGuard(own_dir.then(|| base.clone()));
     // Surface ports first: a missing one fails the run before any host starts.
     let midi_ports: Vec<(String, MidiIn)> =
         args.midi_in.iter().map(|d| MidiIn::open(d).map(|m| (d.clone(), m))).collect::<Result<_, _>>()?;
@@ -674,7 +683,7 @@ fn run(args: Args) -> Result<u8, String> {
     );
     let current = Arc::new(AtomicU64::new(0));
     let t_start = Instant::now() + Duration::from_millis(50);
-    let fault_thread = {
+    let fault_thread = (!faults.is_empty()).then(|| {
         let (faults, mgr, stop, current, slots) = (faults.clone(), mgr.clone(), stop.clone(), current.clone(), slots.clone());
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
@@ -700,7 +709,7 @@ fn run(args: Args) -> Result<u8, String> {
                 std::thread::sleep(Duration::from_millis(1));
             }
         })
-    };
+    });
 
     // Last, once everything the loop touches is allocated: mlockall then covers it all.
     let rt_status = args.rt.then(|| {
@@ -715,7 +724,9 @@ fn run(args: Args) -> Result<u8, String> {
             Ok(p) => Some(p),
             Err(e) => {
                 stop.store(true, Ordering::Relaxed);
-                let _ = fault_thread.join();
+                if let Some(t) = fault_thread {
+                    let _ = t.join();
+                }
                 let _ = ticker.join();
                 return Err(e);
             }
@@ -890,7 +901,9 @@ fn run(args: Args) -> Result<u8, String> {
     drop(playback);
 
     stop.store(true, Ordering::Relaxed);
-    let _ = fault_thread.join();
+    if let Some(t) = fault_thread {
+        let _ = t.join();
+    }
     let _ = ticker.join();
     if let Some(e) = write_error {
         return Err(format!("codec: {e}"));
@@ -955,9 +968,7 @@ fn run(args: Args) -> Result<u8, String> {
     }
     drop(engine);
     drop(mgr); // kills and reaps every host
-    if own_dir {
-        let _ = std::fs::remove_dir_all(&base);
-    }
+    drop(_base_guard);
     Ok(exit_code)
 }
 

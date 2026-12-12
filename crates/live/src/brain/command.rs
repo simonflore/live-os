@@ -8,6 +8,14 @@ impl Brain {
     /// A command from the screen.
     pub fn command(&mut self, c: Cmd, h: &mut dyn Hosts, o: &mut dyn Out) {
         self.changed = true;
+        // Browsing waits for rest (`rest`); anything else first loads what was picked, so it acts
+        // on the preset shown. Ending trying drops a pick, as it puts the step back anyway.
+        match c {
+            Cmd::Program { .. } | Cmd::SetProgram { .. } | Cmd::TryPresets { .. } | Cmd::TryMove { .. } | Cmd::TryLetter { .. } => {}
+            Cmd::Presets | Cmd::Library | Cmd::Wheel { .. } | Cmd::EngineStats { .. } => {}
+            Cmd::TryEnd if self.rest.is_some_and(|(r, _)| r == rest::Rested::Try) => self.rest = None,
+            _ => self.load_picked(h, o),
+        }
         match c {
             Cmd::Presets => {
                 if let Some(s) = self.sel_slot() {
@@ -58,7 +66,7 @@ impl Brain {
             Cmd::PlayFx { on } => self.set_play_fx(on, h, o),
             Cmd::SetPlugin { plugin } => self.set_plugin(&plugin, h, o),
             Cmd::Program { delta } => self.step_program(delta, h, o),
-            Cmd::SetProgram { index } => self.set_program(index, h, o),
+            Cmd::SetProgram { index } => self.pick_program(index, h, o),
             Cmd::Page { delta } => self.turn_page(delta, h, o),
             Cmd::Panel { tab } => self.open_panel(tab, h, o),
             Cmd::PanelSet { param, value } => self.panel_set(param, value, h, o),
@@ -389,7 +397,7 @@ impl Brain {
             Cmd::TryPresets { kind, from, letter } => self.try_presets(&kind, from, letter, h, o),
             Cmd::TryMove { delta } => self.try_move(delta, h, o),
             Cmd::TryLetter { delta } => self.try_letter(delta, h, o),
-            Cmd::TryKeep => self.try_keep(),
+            Cmd::TryKeep => self.try_keep(h, o),
             Cmd::TryEnd => self.try_end(h, o),
             Cmd::SavePreset { .. } | Cmd::UpdatePreset { .. } | Cmd::DeletePreset { .. } if self.save_mode == SaveMode::Locked => {
                 self.message = LOCKED.into();

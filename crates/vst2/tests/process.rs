@@ -44,3 +44,20 @@ fn events_sent_even_when_empty() {
     // testplug logs processReplacing as -1.
     assert_eq!(ops, [EFF_PROCESS_EVENTS, -1].repeat(3));
 }
+
+#[test]
+fn oversized_and_mismatched_buffers_are_clamped_safely() {
+    let mut p = opened_testplug(); // max_block = 128
+    p.process(&[MidiEvent { delta_frames: 0, data: [0x90, 69, 100] }], &mut [0.0; 64], &mut [0.0; 64]);
+    let (mut l, mut r) = (vec![0.0f32; 256], vec![0.0f32; 200]);
+    p.process(&[], &mut l, &mut r);
+    // Clamped to max_block (128): audio written in first 128 frames, trailing frames remain silent.
+    assert!(l[..128].iter().any(|s| s.abs() > 0.01));
+    assert!(l[128..].iter().all(|&s| s == 0.0));
+    assert!(r[128..].iter().all(|&s| s == 0.0));
+
+    // Mismatched lengths smaller than max_block clamp to min(out_l.len(), out_r.len()).
+    let (mut l2, mut r2) = (vec![0.0f32; 80], vec![0.0f32; 32]);
+    p.process(&[], &mut l2, &mut r2);
+    assert!(l2[32..].iter().all(|&s| s == 0.0));
+}

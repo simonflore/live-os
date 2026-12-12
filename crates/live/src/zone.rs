@@ -187,21 +187,45 @@ pub struct Zones {
     sent: Vec<[[u8; 128]; 16]>,
     /// Per slot: the last note it played plus one (0 none), for a scale lock's ties.
     last: Vec<u8>,
+    /// Per slot: channels (bit `ch`) where CC 64 > 0 was sent and has not yet been released.
+    sustain: Vec<u16>,
 }
 
 impl Zones {
     pub fn new(slots: usize) -> Zones {
-        Zones { zones: vec![Zone::default(); slots], sent: vec![[[0; 128]; 16]; slots], last: vec![0; slots] }
+        Zones { zones: vec![Zone::default(); slots], sent: vec![[[0; 128]; 16]; slots], last: vec![0; slots], sustain: vec![0; slots] }
     }
 
     pub fn set(&mut self, slot: usize, zone: Zone) {
         self.zones[slot] = zone;
     }
 
+    /// Sets `slot`'s zone and emits CC 64 = 0 on any channel where sustain was held that the new
+    /// zone would no longer release (sustain turned off, or port/channel changed).
+    pub fn set_releasing(&mut self, slot: usize, zone: Zone, out: &mut impl FnMut([u8; 3])) {
+        let old = self.zones[slot];
+        self.zones[slot] = zone;
+        let held = self.sustain[slot];
+        if held == 0 {
+            return;
+        }
+        for ch in 0..16u8 {
+            if held & (1 << ch) == 0 {
+                continue;
+            }
+            let release = !zone.sustain || zone.port != old.port || (zone.channel != 0 && ch + 1 != zone.channel);
+            if release {
+                self.sustain[slot] &= !(1 << ch);
+                out([0xB0 | ch, 64, 0]);
+            }
+        }
+    }
+
     /// Forgets what `slot` holds (it was silenced or given another plugin).
     pub fn forget(&mut self, slot: usize) {
         self.sent[slot] = [[0; 128]; 16];
         self.last[slot] = 0;
+        self.sustain[slot] = 0;
     }
 
     /// Silences `slot` whatever channel its notes came in on: forgets what it holds and calls
@@ -251,12 +275,22 @@ impl Zones {
             }
             return Some([d[0], sent - 1, d[2]]);
         }
+        if kind == 0xB0 && d[1] == 64 && d[2] == 0 && self.sustain[slot] & (1 << ch) != 0 {
+            self.sustain[slot] &= !(1 << ch);
+            return Some(d);
+        }
         let last = self.last[slot].checked_sub(1);
         let out = self.zones[slot].apply_after(d, last)?;
         if kind == 0x90 {
             self.sent[slot][ch][key] = out[1] + 1;
             // The note as the lock picked it, before the transpose: what a tie compares with.
             self.last[slot] = (out[1] as i16 - self.zones[slot].transpose as i16).clamp(0, 127) as u8 + 1;
+        } else if kind == 0xB0 && d[1] == 64 {
+            if d[2] > 0 {
+                self.sustain[slot] |= 1 << ch;
+            } else {
+                self.sustain[slot] &= !(1 << ch);
+            }
         }
         Some(out)
     }
@@ -511,6 +545,16 @@ impl KeysDown {
         self.bits != before
     }
 
+    /// Clears all held keys (on Panic, PortRoles, or KeybedAs changes); true if any were lit.
+    pub fn clear(&mut self) -> bool {
+        if self.bits == [0, 0] {
+            return false;
+        }
+        self.count = [0; 128];
+        self.bits = [0; 2];
+        true
+    }
+
     /// The held notes as two 64-bit words (notes 0-63, 64-127).
     pub fn bits(&self) -> [u64; 2] {
         self.bits
@@ -524,7 +568,7 @@ pub fn notes_of(bits: [u64; 2]) -> Vec<u8> {
 
 #[cfg(test)]
 mod keys_down_tests {
-    use super::{notes_of, KeysDown};
+    use super::{notes_of, KeysDown, Zone, Zones, PORT_DIN, PORT_KEYS};
 
     #[test]
     fn a_key_lights_while_held_and_goes_out_on_note_off_or_zero_velocity() {
@@ -558,5 +602,53 @@ mod keys_down_tests {
         assert_eq!(notes_of(k.bits()), vec![0, 127]);
         assert!(k.note([0xB0, 123, 0]));
         assert!(notes_of(k.bits()).is_empty());
+    }
+
+    #[test]
+    fn clear_drops_all_held_keys_and_reports_change() {
+        let mut k = KeysDown::default();
+        assert!(!k.clear());
+        k.note([0x90, 60, 100]);
+        k.note([0x91, 60, 100]);
+        assert!(k.clear());
+        assert_eq!(k.bits(), [0, 0]);
+        assert!(!k.clear());
+    }
+
+    #[test]
+    fn zone_change_releases_held_sustain_when_sustain_turns_off_or_port_or_channel_changes() {
+        let mut z = Zones::new(2);
+        // Hold sustain on channel 0 from PORT_KEYS.
+        assert_eq!(z.apply_from(0, [0xB0, 64, 127], PORT_KEYS), Some([0xB0, 64, 127]));
+        // Disabling sustain emits CC 64 = 0 immediately.
+        let mut out = Vec::new();
+        z.set_releasing(0, Zone { sustain: false, ..Zone::default() }, &mut |m| out.push(m));
+        assert_eq!(out, vec![[0xB0, 64, 0]]);
+        // Changing zone again does not re-emit CC 64 = 0.
+        out.clear();
+        z.set_releasing(0, Zone { sustain: true, ..Zone::default() }, &mut |m| out.push(m));
+        assert!(out.is_empty());
+
+        // Hold sustain on channel 2 from PORT_DIN, then change channel -> releases channel 2.
+        z.set(1, Zone { channel: 3, port: Some(PORT_DIN), ..Zone::default() });
+        assert_eq!(z.apply_from(1, [0xB2, 64, 127], PORT_DIN), Some([0xB2, 64, 127]));
+        z.set_releasing(1, Zone { channel: 4, port: Some(PORT_DIN), ..Zone::default() }, &mut |m| out.push(m));
+        assert_eq!(out, vec![[0xB2, 64, 0]]);
+
+        // Hold sustain on channel 3 from PORT_DIN, then change port -> releases channel 3.
+        out.clear();
+        assert_eq!(z.apply_from(1, [0xB3, 64, 64], PORT_DIN), Some([0xB3, 64, 64]));
+        z.set_releasing(1, Zone { channel: 4, port: Some(PORT_KEYS), ..Zone::default() }, &mut |m| out.push(m));
+        assert_eq!(out, vec![[0xB3, 64, 0]]);
+
+        // Changing lo/hi without changing sustain/port/channel keeps sustain held.
+        out.clear();
+        assert_eq!(z.apply_from(1, [0xB3, 64, 127], PORT_KEYS), Some([0xB3, 64, 127]));
+        z.set_releasing(1, Zone { lo: 60, hi: 72, channel: 4, port: Some(PORT_KEYS), ..Zone::default() }, &mut |m| out.push(m));
+        assert!(out.is_empty());
+        // Normal pedal release still clears it.
+        assert_eq!(z.apply_from(1, [0xB3, 64, 0], PORT_KEYS), Some([0xB3, 64, 0]));
+        z.set_releasing(1, Zone { sustain: false, channel: 4, port: Some(PORT_KEYS), ..Zone::default() }, &mut |m| out.push(m));
+        assert!(out.is_empty());
     }
 }

@@ -158,6 +158,14 @@ fn plural(n: usize, one: &str) -> String {
     }
 }
 
+fn is_single_name(f: &str) -> bool {
+    if f.is_empty() || f.contains('/') || f.contains('\\') || f.contains('\0') {
+        return false;
+    }
+    let mut comps = Path::new(f).components();
+    matches!((comps.next(), comps.next()), (Some(std::path::Component::Normal(_)), None))
+}
+
 impl Source for Local {
     fn name(&self) -> &str {
         "the MPC"
@@ -171,6 +179,9 @@ impl Source for Local {
             return Ok(self.all_songs());
         }
         if let Some(f) = wanted.strip_prefix("local:") {
+            if !is_single_name(f) {
+                return Err(format!("invalid local set name: {f}").into());
+            }
             return Cache::new(self.dir().join(f)).load().map_err(|e| format!("{f}: {e}").into());
         }
         if let Some(id) = wanted.strip_prefix("song:") {
@@ -181,11 +192,15 @@ impl Source for Local {
             return Ok(set);
         }
         if let Some(p) = wanted.strip_prefix("drive:") {
-            let p = Path::new(p);
-            let mut set = FileSource::new(p).read().map_err(|e| e.to_string())?;
+            let canon = std::fs::canonicalize(Path::new(p)).map_err(|e| format!("{p}: {e}"))?;
+            let allowed = self.drives.iter().filter_map(|d| std::fs::canonicalize(d).ok()).any(|d| canon != d && canon.starts_with(&d));
+            if !allowed {
+                return Err(format!("{p}: not on a connected drive").into());
+            }
+            let mut set = FileSource::new(&canon).read().map_err(|e| e.to_string())?;
             // A text without a title is called after its file.
             if set.name.is_empty() || set.name == "Setlist" {
-                set.name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                set.name = canon.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
             }
             let name = set.name.clone();
             return self.save_set(&set, &name).map_err(|e| e.to_string().into());
@@ -310,5 +325,36 @@ mod tests {
         assert_eq!(file_name("Sat 20/12: wedding?"), "Sat 20-12- wedding-");
         assert_eq!(file_name("../.."), "-..");
         assert_eq!(file_name("  "), "Set");
+    }
+
+    #[test]
+    fn fetch_rejects_local_traversal_and_paths_outside_drives() {
+        let d = tmpdir("traversal");
+        let stick = d.join("stick");
+        std::fs::create_dir_all(stick.join(DRIVE_DIR)).unwrap();
+        let outside = d.join("outside.txt");
+        std::fs::write(&outside, "Secret Song\n").unwrap();
+        let cache = d.join("setlist.json");
+        let local = Local::new(&cache, vec![stick.clone()]);
+        local.save_set(&Set::empty("Real"), "Real").unwrap();
+
+        // local: traversal attempts must be rejected, even when target is valid JSON.
+        for bad in ["local:../setlist.json", "local:..", "local:.", "local:", "local:/etc/passwd", "local:sub/a.json", "local:..\\a.json"] {
+            assert!(local.fetch(Some(bad), None, "").is_err(), "accepted {bad:?}");
+        }
+
+        // drive: paths outside connected drives (including /etc/passwd and .. escape) must be rejected.
+        assert!(local.fetch(Some("drive:/etc/passwd"), None, "").is_err());
+        assert!(local.fetch(Some(&format!("drive:{}", outside.display())), None, "").is_err());
+        let escaped = stick.join(DRIVE_DIR).join("../../outside.txt");
+        assert!(local.fetch(Some(&format!("drive:{}", escaped.display())), None, "").is_err());
+
+        // Symlink inside a drive pointing outside must also be rejected.
+        #[cfg(unix)]
+        {
+            let link = stick.join(DRIVE_DIR).join("Link.txt");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(local.fetch(Some(&format!("drive:{}", link.display())), None, "").is_err());
+        }
     }
 }

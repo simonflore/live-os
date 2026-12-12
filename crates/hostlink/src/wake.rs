@@ -71,6 +71,9 @@ impl Wake {
                 }
                 return;
             }
+            if pfd.revents & (libc::POLLERR | libc::POLLNVAL | libc::POLLHUP) != 0 {
+                return;
+            }
             let mut got = false;
             loop {
                 let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };

@@ -56,14 +56,25 @@ impl Brain {
         }
         self.used[s] = true;
         self.assign(h, s, plugin, state);
-        self.devices.push(plugin.to_string());
-        self.device_slot.push(s);
-        Ok((self.devices.len() - 1) as u8)
+        // A place a device let go of left (`prune`), else a new one: layers name devices by place.
+        let d = match self.devices.iter().position(String::is_empty) {
+            Some(d) => {
+                self.devices[d] = plugin.to_string();
+                self.device_slot[d] = s;
+                d
+            }
+            None => {
+                self.devices.push(plugin.to_string());
+                self.device_slot.push(s);
+                self.devices.len() - 1
+            }
+        };
+        Ok(d as u8)
     }
 
     /// Slot `s` is a running device.
     pub(super) fn is_device(&self, s: usize) -> bool {
-        self.used[s] && self.device_slot.contains(&s)
+        s != NO_SLOT && self.used[s] && self.device_slot.contains(&s)
     }
 
     /// A device for a new layer of `plugin` on a step whose layers are `taken`: the first one of

@@ -1,10 +1,36 @@
 # Installing Live OS
 
-Status: 2026-12-11. Live OS checks the MPC OS version before it starts. Rewritten for testers who have never used a terminal; updates over Wi-Fi and the Live OS Installer app added; no 15-minute timer on start.
+Status: 2026-12-12. Holding SHIFT while Live OS starts skips it once (not yet tried on the unit). The Live OS Launcher plugin added (install and start Seen on a Key 37 G2; AUTOSTART start hook Seen at power-on). Before: 2026-12-11. Live OS checks the MPC OS version before it starts. Rewritten for testers who have never used a terminal; updates over Wi-Fi and the Live OS Installer app added; no 15-minute timer on start.
 
 Live OS runs on an MPC Key 37 G2 in place of the normal MPC app. It is copied into the MPC's internal
 storage and runs from memory. Nothing on the MPC is replaced: restart the MPC and the normal MPC app is
 back, exactly as before.
+
+## Without a computer: Live OS Launcher
+
+From the version after 0.2.1 there is a plugin for the MPC app itself that installs and starts Live OS
+over the MPC's Wi-Fi. No Developer mode, no SSH, no computer.
+
+1. On the MPC: **Menu > Preferences > Enhancements (Beta)**. Turn on **Enable Enhancements** and
+   **External Plugin Support**.
+2. Get the plugin onto the MPC, one of two ways:
+   - With Open MPC's **Plugin Manager**: find **Live OS Launcher** and install it.
+   - With a USB stick or SD card: download `Live-OS-Launcher-<version>-mpc-sdk.zip` from the release
+     page and unzip it into a folder named `VST2 Plugins` at the top of the stick. Plug the stick into
+     the MPC.
+3. On any track, add the plugin instrument **External Plugins > Live OS > Live OS Launcher**.
+4. Press **INSTALL** and wait until it says Live OS is installed (Wi-Fi must be on).
+5. Save your project, then press **START** twice. The MPC app closes and Live OS starts.
+
+The same screen updates (**UPDATE**) and removes (**REMOVE**) Live OS. Restart the MPC to come back
+to the MPC app.
+
+To start Live OS every time the MPC is switched on, press **AUTOSTART** so it lights up. After
+power-on the MPC app starts, restarts itself once, and Live OS takes over (about 40 seconds in all).
+AUTOSTART adds a small start file in `/data/mpc-addins/liveos` and, if it is not there yet, Open MPC's
+Addin Restore; **REMOVE** takes both away again. To skip Live OS once at power-on, hold **SHIFT**
+for a second while it starts (in its first 15 seconds): the MPC app comes back. Press **AUTOSTART**
+again to stop starting Live OS at power-on.
 
 ## The easy way: Live OS Installer
 
@@ -91,7 +117,7 @@ You can close the terminal window: Live OS keeps running.
 Any of these works, at any time:
 
 - Hold **SHIFT + MENU** for 2 seconds.
-- Restart the MPC.
+- Restart the MPC (with AUTOSTART on, hold **SHIFT** for a second while Live OS starts).
 
 If Live OS crashes several times in a row, the normal MPC app comes back by itself. To play with just one
 safe sound (Basic Keys on the keys, nothing else), hold **SHIFT + STOP** for 2 seconds.

@@ -63,21 +63,36 @@ pub fn parse(b: &[u8]) -> Result<Audio, String> {
     let u32_at = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
     let mut i = 12;
     let mut fmt: Option<(u16, u16, u32, u16)> = None;
-    while i + 8 <= b.len() {
+    while i <= b.len().saturating_sub(8) {
         let id = &b[i..i + 4];
         let len = u32_at(i + 4) as usize;
         let body = i + 8;
-        let end = (body + len).min(b.len());
-        if id == b"fmt " && len >= 16 {
+        let end = body.checked_add(len).unwrap_or(b.len()).min(b.len());
+        if id == b"fmt " {
+            if len < 16 || end - body < 16 {
+                return Err("truncated WAV fmt chunk".into());
+            }
             let mut tag = u16_at(body);
-            if tag == 0xFFFE && len >= 26 {
+            if tag == 0xFFFE {
+                if len < 26 || end - body < 26 {
+                    return Err("truncated WAV fmt chunk".into());
+                }
                 tag = u16_at(body + 24); // WAVE_FORMAT_EXTENSIBLE: the sub-format's first two bytes
             }
             fmt = Some((tag, u16_at(body + 2), u32_at(body + 4), u16_at(body + 14)));
         } else if id == b"data" {
             let (tag, ch, rate, bits) = fmt.ok_or("WAV data before its format")?;
+            if rate == 0 {
+                return Err("WAV sample rate is 0".into());
+            }
+            let bytes = match (tag, bits) {
+                (1, 8) => 1,
+                (1, 16) => 2,
+                (1, 24) => 3,
+                (1, 32) | (3, 32) => 4,
+                _ => return Err(format!("WAV format {tag} at {bits} bits is not read here")),
+            };
             let ch = ch.max(1) as usize;
-            let bytes = (bits as usize).div_ceil(8);
             let data = &b[body..end];
             let frames = data.len() / (bytes * ch);
             let mut chans = vec![Vec::with_capacity(frames); ch];
@@ -91,14 +106,17 @@ pub fn parse(b: &[u8]) -> Result<Audio, String> {
                         (1, 24) => (i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8) as f32 / 8_388_608.0,
                         (1, 32) => i32::from_le_bytes([s[0], s[1], s[2], s[3]]) as f32 / 2_147_483_648.0,
                         (3, 32) => f32::from_le_bytes([s[0], s[1], s[2], s[3]]),
-                        _ => return Err(format!("WAV format {tag} at {bits} bits is not read here")),
+                        _ => unreachable!(),
                     };
                     chan.push(v);
                 }
             }
             return Ok(Audio { rate, chans });
         }
-        i = body + len + (len & 1);
+        let Some(next) = body.checked_add(len).and_then(|e| e.checked_add(len & 1)) else {
+            break;
+        };
+        i = next;
     }
     Err("WAV without data".into())
 }
@@ -111,6 +129,24 @@ mod tests {
         let d = std::env::temp_dir().join(format!("samples-wav-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         d.join("a.wav")
+    }
+
+    fn wav_with_fmt(tag: u16, ch: u16, rate: u32, bits: u16, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&ch.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&bits.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(data);
+        out
     }
 
     #[test]
@@ -129,5 +165,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rejects_truncated_fmt_chunk() {
+        // Declared len = 16, but only 10 bytes present.
+        let mut b = b"RIFF\x24\0\0\0WAVEfmt ".to_vec();
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&[0u8; 10]);
+        assert!(parse(&b).is_err());
+
+        // Extensible format (0xFFFE) declaring len = 40, but truncated at 20 bytes.
+        let mut ext = b"RIFF\x30\0\0\0WAVEfmt ".to_vec();
+        ext.extend_from_slice(&40u32.to_le_bytes());
+        ext.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        ext.extend_from_slice(&[0u8; 18]);
+        assert!(parse(&ext).is_err());
+    }
+
+    #[test]
+    fn rejects_zero_and_unsupported_bits() {
+        assert!(parse(&wav_with_fmt(1, 1, 44100, 0, &[])).is_err());
+        assert!(parse(&wav_with_fmt(1, 1, 44100, 0, &[0, 0, 0, 0])).is_err());
+        assert!(parse(&wav_with_fmt(1, 1, 44100, 12, &[])).is_err());
+    }
+
+    #[test]
+    fn rejects_zero_rate() {
+        assert!(parse(&wav_with_fmt(1, 1, 0, 16, &[0, 0])).is_err());
+    }
+
+    #[test]
+    fn handles_huge_chunk_length_without_panicking() {
+        // JUNK chunk with u32::MAX length before anything else.
+        let mut junk = b"RIFF\x24\0\0\0WAVEJUNK".to_vec();
+        junk.extend_from_slice(&u32::MAX.to_le_bytes());
+        junk.extend_from_slice(&[0u8; 16]);
+        assert!(parse(&junk).is_err());
+
+        // fmt chunk with u32::MAX length but truncated body.
+        let mut fmt = b"RIFF\x24\0\0\0WAVEfmt ".to_vec();
+        fmt.extend_from_slice(&u32::MAX.to_le_bytes());
+        fmt.extend_from_slice(&[0u8; 8]);
+        assert!(parse(&fmt).is_err());
     }
 }

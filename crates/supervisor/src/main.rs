@@ -232,7 +232,7 @@ fn run_engine(cfg: &Config, stock_cmd: &str, poweroff_cmd: &str, ui: &mut Option
             }
         };
         let action = policy.on_exit(exit, Instant::now());
-        if matches!(action, Action::Restart { .. } | Action::ToStock) && !matches!(exit, Exit::Code(policy::EXIT_SAFE_MODE) | Exit::Code(policy::EXIT_TO_STOCK)) {
+        if should_report_crash(action, exit) {
             report_crash(&cfg.argv(mode)[0], mode, exit, pid, hung, cfg.watchdog.as_ref().map(|w| w.0));
         }
         log(&format!("{} child exited ({exit:?}): {action:?}", name(mode)));
@@ -256,6 +256,22 @@ fn run_engine(cfg: &Config, stock_cmd: &str, poweroff_cmd: &str, ui: &mut Option
             }
         }
     }
+}
+
+/// Whether a child's exit is a crash that warrants a crash report: intentional exits (safe mode,
+/// stock app, setup-restore restart) are never reported as crashes.
+fn should_report_crash(action: Action, exit: Exit) -> bool {
+    matches!(action, Action::Restart { .. } | Action::ToStock)
+        && !matches!(exit, Exit::Code(policy::EXIT_SAFE_MODE) | Exit::Code(policy::EXIT_TO_STOCK) | Exit::Code(policy::EXIT_RESTART))
+}
+
+/// Startup timeout for normal mode's watchdog; `LIVEOS_WATCHDOG_STARTUP_MS` overrides it (tests).
+fn startup_limit(limit: Duration) -> Duration {
+    let base = match std::env::var("LIVEOS_WATCHDOG_STARTUP_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        Some(ms) => Duration::from_millis(ms),
+        None => supervisor::watchdog::STARTUP_LIMIT,
+    };
+    base.max(limit)
 }
 
 /// The engine died (or hung and was killed): a crash report, if the player said yes to them
@@ -309,26 +325,37 @@ fn wait(mut child: Child, mode: Mode, ui: &mut Option<Ui>, watchdog: Option<&(Du
     let mut hung = false;
     let spawned = Instant::now();
     let mut said_healthy = healthy_file().exists();
-    let mut dog = watchdog.map(|(limit, file)| (supervisor::watchdog::Watchdog::new(*limit), file));
+    let mut dog = watchdog.map(|(limit, file)| {
+        let w = match mode {
+            Mode::Normal => supervisor::watchdog::Watchdog::with_startup(*limit, startup_limit(*limit), spawned),
+            Mode::Safe => supervisor::watchdog::Watchdog::new(*limit),
+        };
+        (w, file)
+    });
     loop {
         if let Some(u) = ui.as_mut() {
             u.poll();
         }
-        if !said_healthy {
+        if let Some((dog, file)) = dog.as_mut() {
+            if !hung && dog.hung(std::fs::read_to_string(&**file).ok(), Instant::now()) {
+                // SIGKILL: a hung child may not answer SIGTERM, and its plugin hosts end with it
+                // (they exit when its end of their stdin pipe closes). The exit counts as a crash.
+                let limit = watchdog.map(|w| w.0).unwrap_or_default();
+                if dog.has_beaten() {
+                    log(&format!("the engine has not beaten for {:?}: killing it for a restart", limit));
+                } else {
+                    log(&format!("the engine has not beaten within startup {:?}: killing it for a restart", startup_limit(limit)));
+                }
+                let _ = child.kill();
+                let _ = std::fs::remove_file(&**file);
+                hung = true;
+            }
+        }
+        if !said_healthy && !hung && dog.as_ref().is_none_or(|(d, _)| d.has_beaten()) {
             let ui_up = ui.as_ref().and_then(|u| u.child.as_ref().map(|_| u.started.elapsed()));
             if healthy_now(mode, spawned.elapsed(), ui.is_some(), ui_up) {
                 mark_healthy();
                 said_healthy = true;
-            }
-        }
-        if let Some((dog, file)) = dog.as_mut() {
-            if dog.hung(std::fs::read_to_string(&**file).ok(), Instant::now()) {
-                // SIGKILL: a hung child may not answer SIGTERM, and its plugin hosts end with it
-                // (they exit when its end of their stdin pipe closes). The exit counts as a crash.
-                log(&format!("the engine has not beaten for {:?}: killing it for a restart", watchdog.map(|w| w.0).unwrap_or_default()));
-                let _ = child.kill();
-                let _ = std::fs::remove_file(&**file);
-                hung = true;
             }
         }
         if TERM.load(Ordering::SeqCst) {
@@ -415,5 +442,22 @@ mod tests {
         std::fs::write(&p, "0").unwrap();
         assert_eq!(super::no_panic_on_oom(&p), None, "already off: nothing to give back");
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn intentional_exit_codes_do_not_report_crashes() {
+        use super::should_report_crash;
+        use supervisor::policy::{self, Action, Exit, Mode};
+        use std::time::Duration;
+
+        let restart = Action::Restart { mode: Mode::Normal, after: Duration::ZERO };
+        assert!(!should_report_crash(restart, Exit::Code(policy::EXIT_RESTART)));
+        assert!(!should_report_crash(Action::Restart { mode: Mode::Safe, after: Duration::ZERO }, Exit::Code(policy::EXIT_SAFE_MODE)));
+        assert!(!should_report_crash(Action::ToStock, Exit::Code(policy::EXIT_TO_STOCK)));
+        assert!(!should_report_crash(Action::Stop, Exit::Code(policy::EXIT_STOPPED)));
+        assert!(!should_report_crash(Action::PowerOff, Exit::Code(policy::EXIT_POWER_OFF)));
+        assert!(should_report_crash(Action::Restart { mode: Mode::Normal, after: policy::RESTART_DELAY }, Exit::Code(1)));
+        assert!(should_report_crash(Action::Restart { mode: Mode::Normal, after: policy::RESTART_DELAY }, Exit::Signal(9)));
+        assert!(should_report_crash(Action::ToStock, Exit::Code(1)));
     }
 }

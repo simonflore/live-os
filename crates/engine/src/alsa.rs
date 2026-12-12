@@ -65,7 +65,13 @@ fn load() -> Result<Lib, String> {
     unsafe {
         let h = libc::dlopen(c"libasound.so.2".as_ptr(), libc::RTLD_NOW);
         if h.is_null() {
-            return Err(format!("dlopen libasound.so.2: {}", CStr::from_ptr(libc::dlerror()).to_string_lossy()));
+            let e = libc::dlerror();
+            let msg = if e.is_null() {
+                std::borrow::Cow::Borrowed("unknown error")
+            } else {
+                CStr::from_ptr(e).to_string_lossy()
+            };
+            return Err(format!("dlopen libasound.so.2: {msg}"));
         }
         macro_rules! sym {
             ($name:literal) => {{
@@ -113,7 +119,13 @@ fn load() -> Result<Lib, String> {
 }
 
 fn err(l: &Lib, what: &str, rc: c_int) -> String {
-    format!("{what}: {}", unsafe { CStr::from_ptr((l.strerror)(rc)) }.to_string_lossy())
+    let p = unsafe { (l.strerror)(rc) };
+    let msg = if p.is_null() {
+        std::borrow::Cow::Borrowed("unknown ALSA error")
+    } else {
+        unsafe { CStr::from_ptr(p) }.to_string_lossy()
+    };
+    format!("{what}: {msg}")
 }
 
 /// Blocking interleaved S32 stereo playback at 44.1 kHz: period = the engine's block, buffer =
@@ -146,7 +158,11 @@ impl Playback {
                 return Err(err(l, &format!("open {device}"), rc));
             }
             let mut hp = std::ptr::null_mut();
-            (l.hw_malloc)(&mut hp);
+            let rc = (l.hw_malloc)(&mut hp);
+            if rc < 0 || hp.is_null() {
+                (l.pcm_close)(pcm);
+                return Err(err(l, &format!("{device}: hw_params_malloc"), rc));
+            }
             let steps: [(&str, c_int); 7] = [
                 ("hw_params_any", (l.hw_any)(pcm, hp)),
                 ("access RW interleaved", (l.hw_set_access)(pcm, hp, SND_PCM_ACCESS_RW_INTERLEAVED)),
@@ -179,7 +195,9 @@ impl Playback {
             let s = std::mem::take(&mut self.silence);
             let r = self.write_raw(&s);
             self.silence = s;
-            r?;
+            if !r? {
+                return Err("prefill: underrun".to_string());
+            }
         }
         Ok(())
     }
@@ -189,11 +207,17 @@ impl Playback {
         let mut off = 0;
         while off < self.block {
             let n = unsafe { (l.writei)(self.pcm, frames[off * self.channels..].as_ptr() as *const c_void, (self.block - off) as c_ulong) };
+            if n == -(libc::EINTR as c_long) {
+                continue;
+            }
             if n == -EPIPE {
                 return Ok(false);
             }
             if n < 0 {
                 return Err(err(l, "write", n as c_int));
+            }
+            if n == 0 {
+                return Err("write: short write of 0 frames".to_string());
             }
             off += n as usize;
         }
@@ -203,7 +227,10 @@ impl Playback {
     /// Writes one period (channels × block interleaved samples). An underrun is counted, the device
     /// re-prepared and refilled with silence; the period is then written again.
     pub fn write(&mut self, frames: &[i32]) -> Result<(), String> {
-        debug_assert_eq!(frames.len(), self.block * self.channels);
+        let expected = self.block * self.channels;
+        if frames.len() != expected {
+            return Err(format!("playback write: got {} samples, expected {expected}", frames.len()));
+        }
         if self.write_raw(frames)? {
             return Ok(());
         }
@@ -214,7 +241,11 @@ impl Playback {
             return Err(err(l, "prepare after underrun", rc));
         }
         self.prefill()?;
-        self.write_raw(frames).map(|_| ())
+        if !self.write_raw(frames)? {
+            self.xruns += 1;
+            return Err("write: underrun persisted after prepare".to_string());
+        }
+        Ok(())
     }
 
     pub fn xruns(&self) -> u64 {
@@ -252,7 +283,11 @@ impl Capture {
                 return Err(err(l, &format!("open {device} for capture"), rc));
             }
             let mut hp = std::ptr::null_mut();
-            (l.hw_malloc)(&mut hp);
+            let rc = (l.hw_malloc)(&mut hp);
+            if rc < 0 || hp.is_null() {
+                (l.pcm_close)(pcm);
+                return Err(err(l, &format!("{device} capture: hw_params_malloc"), rc));
+            }
             let steps: [(&str, c_int); 7] = [
                 ("hw_params_any", (l.hw_any)(pcm, hp)),
                 ("access RW interleaved", (l.hw_set_access)(pcm, hp, SND_PCM_ACCESS_RW_INTERLEAVED)),
@@ -281,8 +316,20 @@ impl Capture {
     /// Reads one period into `frames` (interleaved, `block * 2`). Returns false and leaves
     /// silence when no whole period was there (not yet, or an overrun, which restarts capture).
     pub fn read(&mut self, frames: &mut [i32]) -> bool {
-        let Ok(l) = lib() else { return false };
-        let n = unsafe { (l.readi)(self.pcm, frames.as_mut_ptr() as *mut c_void, self.block as c_ulong) };
+        if frames.len() < self.block * 2 {
+            frames.fill(0);
+            return false;
+        }
+        let Ok(l) = lib() else {
+            frames.fill(0);
+            return false;
+        };
+        let n = loop {
+            let r = unsafe { (l.readi)(self.pcm, frames.as_mut_ptr() as *mut c_void, self.block as c_ulong) };
+            if r != -(libc::EINTR as c_long) {
+                break r;
+            }
+        };
         if n == self.block as c_long {
             return true;
         }
@@ -351,7 +398,11 @@ impl UsbCapture {
                 return Err(err(l, &format!("open {device} for capture"), rc));
             }
             let mut hp = std::ptr::null_mut();
-            (l.hw_malloc)(&mut hp);
+            let rc = (l.hw_malloc)(&mut hp);
+            if rc < 0 || hp.is_null() {
+                (l.pcm_close)(pcm);
+                return Err(err(l, &format!("{device} capture: hw_params_malloc"), rc));
+            }
             let fail = |what: &str, rc: c_int| {
                 (l.hw_free)(hp);
                 (l.pcm_close)(pcm);
@@ -419,12 +470,33 @@ impl UsbCapture {
     pub fn read(&mut self, wait_ms: i32, out: &mut Vec<f32>) -> Result<usize, UsbReadError> {
         let l = lib().map_err(UsbReadError::Gone)?;
         out.clear();
-        let rc = unsafe { (l.pcm_wait)(self.pcm, wait_ms) };
+        let rc = loop {
+            let r = unsafe { (l.pcm_wait)(self.pcm, wait_ms) };
+            if r != -libc::EINTR {
+                break r;
+            }
+        };
         if rc == 0 {
             return Err(UsbReadError::Timeout);
         }
+        if rc == -(EPIPE as c_int) {
+            self.xruns += 1;
+            unsafe {
+                (l.prepare)(self.pcm);
+                (l.start)(self.pcm);
+            }
+            return Ok(0);
+        }
+        if rc < 0 {
+            return Err(UsbReadError::Gone(err(l, "wait", rc)));
+        }
         let bytes = self.channels as usize * self.format.bytes();
-        let n = unsafe { (l.readi)(self.pcm, self.raw.as_mut_ptr() as *mut c_void, self.period as c_ulong) };
+        let n = loop {
+            let r = unsafe { (l.readi)(self.pcm, self.raw.as_mut_ptr() as *mut c_void, self.period as c_ulong) };
+            if r != -(libc::EINTR as c_long) {
+                break r;
+            }
+        };
         if n > 0 {
             crate::usbin::to_stereo(&self.raw[..n as usize * bytes], self.format, self.channels as usize, out);
             return Ok(n as usize);
@@ -473,11 +545,16 @@ impl MidiIn {
     /// Blocks until at least one byte arrives; returns how many were read.
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, String> {
         let l = lib()?;
-        let n = unsafe { (l.rawmidi_read)(self.h, buf.as_mut_ptr() as *mut c_void, buf.len()) };
-        if n < 0 {
-            return Err(err(l, "rawmidi read", n as c_int));
+        loop {
+            let n = unsafe { (l.rawmidi_read)(self.h, buf.as_mut_ptr() as *mut c_void, buf.len()) };
+            if n == -(libc::EINTR as isize) {
+                continue;
+            }
+            if n < 0 {
+                return Err(err(l, "rawmidi read", n as c_int));
+            }
+            return Ok(n as usize);
         }
-        Ok(n as usize)
     }
 }
 
@@ -514,14 +591,26 @@ impl MidiOut {
         let mut off = 0;
         while off < bytes.len() {
             let n = unsafe { (l.rawmidi_write)(self.h, bytes[off..].as_ptr() as *const c_void, bytes.len() - off) };
+            if n == -(libc::EINTR as isize) {
+                continue;
+            }
             if n < 0 {
                 return Err(err(l, "rawmidi write", n as c_int));
             }
+            if n == 0 {
+                return Err("rawmidi write: wrote 0 bytes".to_string());
+            }
             off += n as usize;
         }
-        let rc = unsafe { (l.rawmidi_drain)(self.h) };
-        if rc < 0 {
-            return Err(err(l, "rawmidi drain", rc));
+        loop {
+            let rc = unsafe { (l.rawmidi_drain)(self.h) };
+            if rc == -libc::EINTR {
+                continue;
+            }
+            if rc < 0 {
+                return Err(err(l, "rawmidi drain", rc));
+            }
+            break;
         }
         Ok(())
     }

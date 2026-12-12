@@ -148,6 +148,8 @@ public:
     void render(float* outL, float* outR, int from, int to, int wave, int octave, float detuneCents,
                 int unison, float sub, float noise)
     {
+        if (from >= to || outL == nullptr || outR == nullptr)
+            return;
         unison = unison < 1 ? 1 : (unison > kMaxUnison ? kMaxUnison : unison);
         float spreadL[kMaxUnison], spreadR[kMaxUnison];
         for (int u = 0; u < unison; ++u)
@@ -299,43 +301,63 @@ public:
     {
         const bool keysMode = pushParams();
         const int frames = ctx.numFrames;
+        if (frames <= 0)
+            return;
         if ((int)sideL_.size() < frames)
         {
             // Not expected (prepare gives the largest block); never allocate in the
             // audio thread, so play this block silent.
-            for (int c = 0; c < ctx.numOutputs; ++c)
-                for (int i = 0; i < frames; ++i) ctx.outputs[c][i] = 0.0f;
+            if (ctx.outputs != nullptr)
+            {
+                for (int c = 0; c < ctx.numOutputs; ++c)
+                {
+                    if (ctx.outputs[c] != nullptr)
+                        for (int i = 0; i < frames; ++i) ctx.outputs[c][i] = 0.0f;
+                }
+            }
             return;
         }
 
         const float* inL = (ctx.inputs != nullptr && ctx.numInputs > 0) ? ctx.inputs[0] : nullptr;
         const float* inR = (ctx.inputs != nullptr && ctx.numInputs > 1) ? ctx.inputs[1] : inL;
-        float* outL = (ctx.outputs != nullptr) ? ctx.outputs[0] : nullptr;
+        float* outL = (ctx.outputs != nullptr && ctx.numOutputs > 0) ? ctx.outputs[0] : nullptr;
         float* outR = (ctx.outputs != nullptr && ctx.numOutputs > 1) ? ctx.outputs[1] : nullptr;
 
-        // Render the carrier event by event, so notes start on their own frame.
-        const int wave = (int)std::lround(get(voxcoder::kWave));
-        const int octave = (int)std::lround(get(voxcoder::kOctave)) - 2;
-        const float detune = get(voxcoder::kDetune);
-        const int unison = 1 + (int)std::lround(get(voxcoder::kUnison));
-        const float sub = get(voxcoder::kSub) * 0.01f;
-        const float noise = get(voxcoder::kNoise) * 0.01f;
-        int pos = 0;
-        for (int e = 0; e < ctx.numMidiEvents; ++e)
-        {
-            const mpc::MidiEvent& ev = ctx.midi[e];
-            int at = ev.sampleOffset;
-            at = at < pos ? pos : (at > frames ? frames : at);
-            carrier_.render(sideL_.data(), sideR_.data(), pos, at, wave, octave, detune, unison, sub, noise);
-            pos = at;
-            handle(ev);
-        }
-        carrier_.render(sideL_.data(), sideR_.data(), pos, frames, wave, octave, detune, unison, sub, noise);
-
         if (keysMode)
+        {
+            // Render the carrier event by event, so notes start on their own frame.
+            const int wave = (int)std::lround(get(voxcoder::kWave));
+            const int octave = (int)std::lround(get(voxcoder::kOctave)) - 2;
+            const float detune = get(voxcoder::kDetune);
+            const int unison = 1 + (int)std::lround(get(voxcoder::kUnison));
+            const float sub = get(voxcoder::kSub) * 0.01f;
+            const float noise = get(voxcoder::kNoise) * 0.01f;
+            int pos = 0;
+            if (ctx.midi != nullptr)
+            {
+                for (int e = 0; e < ctx.numMidiEvents; ++e)
+                {
+                    const mpc::MidiEvent& ev = ctx.midi[e];
+                    int at = ev.sampleOffset;
+                    at = at < pos ? pos : (at > frames ? frames : at);
+                    carrier_.render(sideL_.data(), sideR_.data(), pos, at, wave, octave, detune, unison, sub, noise);
+                    pos = at;
+                    handle(ev);
+                }
+            }
+            carrier_.render(sideL_.data(), sideR_.data(), pos, frames, wave, octave, detune, unison, sub, noise);
             engine_.process(inL, inR, sideL_.data(), sideR_.data(), outL, outR, frames);
+        }
         else
+        {
+            // Keep MIDI note/pedal state coherent without wasting CPU rendering the unused carrier.
+            if (ctx.midi != nullptr)
+            {
+                for (int e = 0; e < ctx.numMidiEvents; ++e)
+                    handle(ctx.midi[e]);
+            }
             engine_.process(inL, inR, nullptr, nullptr, outL, outR, frames);
+        }
     }
 
     bool formatValue(int index, float plainValue, std::string& out) override

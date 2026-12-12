@@ -4,31 +4,30 @@
 
 use super::*;
 
-/// MIDI clock in (`sounds::TempoSource::MidiClock`): the tempo of the last beat of ticks on any
-/// input (f64 bits, 0 none) and when the last tick came (ms since `clock_epoch`).
-static CLOCK_IN_BPM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static CLOCK_IN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn clock_epoch() -> Instant {
-    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    *EPOCH.get_or_init(Instant::now)
-}
+/// How long without an incoming MIDI clock tick before `clock_in_bpm` reports None.
+const CLOCK_IN_STALE_NS: u64 = 500_000_000;
 
 /// A clock tick (0xF8) came in; the parser drops these, so the input threads look first.
-fn clock_in_tick(m: &mut live::beat::ClockMeter) {
-    let t = clock_epoch().elapsed();
-    if let Some(bpm) = m.tick(t.as_secs_f64()) {
-        CLOCK_IN_BPM.store(bpm.to_bits(), Ordering::Relaxed);
+fn clock_in_tick(m: &mut live::beat::ClockMeter, sh: &Shared) {
+    clock_in_tick_at(m, sh, rt::now_ns());
+}
+
+pub(super) fn clock_in_tick_at(m: &mut live::beat::ClockMeter, sh: &Shared, now_ns: u64) {
+    if let Some(bpm) = m.tick(now_ns as f64 * 1e-9) {
+        sh.clock_in_bpm.store(bpm.to_bits(), Ordering::Relaxed);
     }
-    CLOCK_IN_MS.store(t.as_millis() as u64, Ordering::Relaxed);
+    sh.clock_in_ns.store(now_ns, Ordering::Relaxed);
 }
 
 /// The tempo of the MIDI clock coming in, while ticks keep coming (within half a second).
-pub(super) fn clock_in_bpm() -> Option<f64> {
-    let bpm = f64::from_bits(CLOCK_IN_BPM.load(Ordering::Relaxed));
-    let last = CLOCK_IN_MS.load(Ordering::Relaxed);
-    let now = clock_epoch().elapsed().as_millis() as u64;
-    (bpm > 0.0 && last > 0 && now.saturating_sub(last) < 500).then_some(bpm)
+pub(super) fn clock_in_bpm(sh: &Shared) -> Option<f64> {
+    clock_in_bpm_at(sh, rt::now_ns())
+}
+
+pub(super) fn clock_in_bpm_at(sh: &Shared, now_ns: u64) -> Option<f64> {
+    let bpm = f64::from_bits(sh.clock_in_bpm.load(Ordering::Relaxed));
+    let last = sh.clock_in_ns.load(Ordering::Relaxed);
+    (bpm > 0.0 && last > 0 && now_ns.saturating_sub(last) < CLOCK_IN_STALE_NS).then_some(bpm)
 }
 
 /// Beats for the supervisor's watchdog: a new number in the file whenever the render loop has
@@ -113,15 +112,16 @@ pub(super) fn midi_thread(dev: String, mut port: MidiIn, ring: Arc<Ring<Event, 1
         let n = match port.read(&mut buf) {
             Ok(n) => n,
             Err(e) => {
-                // A USB hiccup: open the port again. If it stays gone, end lived, so the
-                // supervisor restarts it, instead of playing on with a dead keybed and pads.
+                // A USB hiccup: open the port again. If it stays gone, end lived gracefully so
+                // the brain saves edits and audio fades out before the supervisor restarts it.
                 eprintln!("lived: {dev}: {e}: opening it again");
                 parser = Parser::default();
                 match reopen(&dev, MIDI_REOPEN_FOR, MidiIn::open) {
                     Some(p) => port = p,
                     None => {
-                        eprintln!("lived: {dev}: gone for {MIDI_REOPEN_FOR:?}: exiting for a restart");
-                        std::process::exit(70);
+                        eprintln!("lived: {dev}: gone for {MIDI_REOPEN_FOR:?}: stopping for a restart");
+                        EXIT_REQUESTED.store(EXIT_MIDI_GONE, Ordering::Relaxed);
+                        return;
                     }
                 }
                 continue;
@@ -137,7 +137,7 @@ pub(super) fn midi_thread(dev: String, mut port: MidiIn, ring: Arc<Ring<Event, 1
 
 /// Reads MIDI IN on DIN. Not real-time: a footswitch press is not timing-critical to the
 /// period, and the render thread takes it through the Next lockout.
-pub(super) fn din_in_thread(dev: String, mut port: MidiIn, ring: Arc<Ring<[u8; 3], 256>>) {
+pub(super) fn din_in_thread(dev: String, mut port: MidiIn, ring: Arc<Ring<[u8; 3], 256>>, sh: &'static Shared) {
     let mut parser = Parser::default();
     let mut clock = live::beat::ClockMeter::default();
     let mut buf = [0u8; 256];
@@ -155,7 +155,7 @@ pub(super) fn din_in_thread(dev: String, mut port: MidiIn, ring: Arc<Ring<[u8; 3
         };
         for &b in &buf[..n] {
             if b == 0xF8 {
-                clock_in_tick(&mut clock);
+                clock_in_tick(&mut clock, sh);
             }
             if let Some(engine::midi::Parsed::Channel(m)) = parser.push(b) {
                 let m = m.0;
@@ -206,27 +206,36 @@ pub(super) fn surface_out_thread(dev: String, mut public: MidiOut, mut private: 
     }
 }
 
+/// Drains program changes before notes into `send`, coalescing continuous controllers in each ring.
+pub(super) fn drain_din(progs: &DinRing, keys: &DinRing, batch: &mut Vec<([u8; 3], u8)>, buf: &mut Vec<u8>, mut send: impl FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
+    for r in [progs, keys] {
+        batch.clear();
+        while let Some(m) = r.pop() {
+            batch.push(m);
+        }
+        live::din::coalesce(batch);
+        live::din::bytes(batch, buf);
+        if !buf.is_empty() {
+            send(buf)?;
+        }
+    }
+    Ok(())
+}
+
 /// The DIN port: the keybed (from the render loop) and program changes (from the brain).
-/// The DIN out: keys and programs as they come (polled each millisecond), clock bytes at
+/// The DIN out: program changes then keys as they come (polled each millisecond), clock bytes at
 /// their deadlines (the thread sleeps until the next one when it is sooner).
 pub(super) fn din_thread(dev: String, mut out: MidiOut, keys: Arc<DinRing>, progs: &'static DinRing, clock: Arc<ClockRing>) {
     let mut due: Option<(u8, u64)> = None;
     let (mut batch, mut buf) = (Vec::with_capacity(512), Vec::with_capacity(1536));
     loop {
-        // What queued up goes out in one write, each continuous controller at its latest value
+        // Program changes first, then keys, each continuous controller at its latest value
         // (`live::din`), so a wheel or aftertouch sweep never makes MIDI OUT lag the keys.
-        for r in [&*keys, progs] {
-            batch.clear();
-            while let Some(m) = r.pop() {
-                batch.push(m);
-            }
-            live::din::coalesce(&mut batch);
-            live::din::bytes(&batch, &mut buf);
-            if !buf.is_empty() {
-                if let Err(e) = out.send(&buf) {
-                    eprintln!("lived: {dev}: {e}");
-                }
-            }
+        if let Err(e) = drain_din(progs, &keys, &mut batch, &mut buf, |b| out.send(b)) {
+            eprintln!("lived: {dev}: {e}: opening it again");
+            out = reopen(&dev, Duration::MAX, MidiOut::open).expect("retries for ever");
+            while keys.pop().is_some() {}
+            due = None;
         }
         let poll = rt::now_ns() + 1_000_000;
         let mut wake = poll;
@@ -284,6 +293,7 @@ pub(super) struct PortThreads {
     /// Per port: its reader, its writer runs.
     pub(super) alive: Arc<[[AtomicBool; 2]; MAX_PORTS]>,
     pub(super) rt: bool,
+    pub(super) sh: &'static Shared,
 }
 
 /// Looks for USB MIDI devices every two seconds and opens the new ones. One that fails to open
@@ -301,8 +311,8 @@ pub(super) fn ports_thread(skip: Vec<u32>, t: PortThreads) {
                 match MidiIn::open(&f.dev) {
                     Ok(port) => {
                         t.alive[i][0].store(true, Ordering::Release);
-                        let (ring, alive, table, name, rt_on) = (t.ins[i].clone(), t.alive.clone(), t.table.clone(), f.name.clone(), t.rt);
-                        std::thread::spawn(move || port_in_thread(id, name, port, ring, alive, table, rt_on));
+                        let (ring, alive, table, name, rt_on, sh) = (t.ins[i].clone(), t.alive.clone(), t.table.clone(), f.name.clone(), t.rt, t.sh);
+                        std::thread::spawn(move || port_in_thread(id, name, port, ring, alive, table, rt_on, sh));
                     }
                     Err(e) => {
                         eprintln!("lived: {}: {e}", f.name);
@@ -459,7 +469,8 @@ pub(super) fn usb_out_thread(out: Arc<UsbOut>) {
 }
 
 /// A USB device's MIDI in, to the render loop as port `id`, until it is unplugged.
-pub(super) fn port_in_thread(id: u8, name: String, mut port: MidiIn, ring: Arc<Ring<[u8; 3], 256>>, alive: Arc<[[AtomicBool; 2]; MAX_PORTS]>, table: Arc<Mutex<PortTable>>, rt_on: bool) {
+#[allow(clippy::too_many_arguments)]
+pub(super) fn port_in_thread(id: u8, name: String, mut port: MidiIn, ring: Arc<Ring<[u8; 3], 256>>, alive: Arc<[[AtomicBool; 2]; MAX_PORTS]>, table: Arc<Mutex<PortTable>>, rt_on: bool, sh: &'static Shared) {
     if rt_on {
         rt::setup("lived-usbmidi", Some(MIDI_CPU), MIDI_PRIO);
     }
@@ -471,7 +482,7 @@ pub(super) fn port_in_thread(id: u8, name: String, mut port: MidiIn, ring: Arc<R
             Ok(n) => {
                 for &b in &buf[..n] {
                     if b == 0xF8 {
-                        clock_in_tick(&mut clock);
+                        clock_in_tick(&mut clock, sh);
                     }
                     if let Some(engine::midi::Parsed::Channel(m)) = parser.push(b) {
                         ring.push(m.0);

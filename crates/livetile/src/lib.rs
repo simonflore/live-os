@@ -7,13 +7,28 @@
 //! at the size the page host reports; touches arrive as datagrams (`enter`, `size W H`,
 //! `down/drag/up X Y`, `leave`), in page pixels.
 
+use std::sync::{Arc, OnceLock};
+
 use resvg::{tiny_skia, usvg};
 
 /// The layout's own size; frames are scaled from it to the page's size.
 pub const W: f32 = 1280.0;
 pub const H: f32 = 800.0;
+/// Maximum accepted page dimension (width or height) in pixels.
+pub const MAX_DIM: u32 = 2048;
+/// Maximum accepted pixel count per frame.
+pub const MAX_PIXELS: u64 = (MAX_DIM as u64) * (MAX_DIM as u64);
 
 const FONT: &[u8] = include_bytes!("../../ui/ui/fonts/Inter-VariableFont.ttf");
+
+fn fontdb() -> Arc<usvg::fontdb::Database> {
+    static DB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
+    Arc::clone(DB.get_or_init(|| {
+        let mut db = usvg::fontdb::Database::new();
+        db.load_font_data(FONT.to_vec());
+        Arc::new(db)
+    }))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Button {
@@ -44,10 +59,14 @@ pub fn parse(line: &str) -> Option<Msg> {
         "leave" => Msg::Leave,
         "size" => {
             let (w, h) = xy()?;
-            if !(1.0..=4096.0).contains(&w) || !(1.0..=4096.0).contains(&h) {
+            if !(1.0..=MAX_DIM as f32).contains(&w) || !(1.0..=MAX_DIM as f32).contains(&h) {
                 return None;
             }
-            Msg::Size(w as u32, h as u32)
+            let (w, h) = (w as u32, h as u32);
+            if (w as u64) * (h as u64) > MAX_PIXELS {
+                return None;
+            }
+            Msg::Size(w, h)
         }
         "down" => xy().map(|(x, y)| Msg::Down(x, y))?,
         "drag" => xy().map(|(x, y)| Msg::Drag(x, y))?,
@@ -150,8 +169,10 @@ pub fn render_icon_png() -> Result<Vec<u8>, String> {
 }
 
 fn render(svg: &str, size: (u32, u32), layout: (f32, f32)) -> Result<Vec<u8>, String> {
-    let mut opt = usvg::Options::default();
-    opt.fontdb_mut().load_font_data(FONT.to_vec());
+    if size.0 == 0 || size.1 == 0 || size.0 > MAX_DIM || size.1 > MAX_DIM || (size.0 as u64) * (size.1 as u64) > MAX_PIXELS {
+        return Err("bad frame size".into());
+    }
+    let opt = usvg::Options { fontdb: fontdb(), ..usvg::Options::default() };
     let tree = usvg::Tree::from_str(svg, &opt).map_err(|e| e.to_string())?;
     let mut pm = tiny_skia::Pixmap::new(size.0, size.1).ok_or("bad frame size")?;
     let t = tiny_skia::Transform::from_scale(size.0 as f32 / layout.0, size.1 as f32 / layout.1);
@@ -167,13 +188,23 @@ mod tests {
     fn parses_the_page_host_lines() {
         assert_eq!(parse("enter"), Some(Msg::Enter));
         assert_eq!(parse("size 1280 800\n"), Some(Msg::Size(1280, 800)));
+        assert_eq!(parse("size 2048 2048"), Some(Msg::Size(2048, 2048)));
         assert_eq!(parse("down 640 300"), Some(Msg::Down(640.0, 300.0)));
         assert_eq!(parse("drag 1 2"), Some(Msg::Drag(1.0, 2.0)));
         assert_eq!(parse("up 640.5 301"), Some(Msg::Up(640.5, 301.0)));
         assert_eq!(parse("leave"), Some(Msg::Leave));
-        for bad in ["", "size 0 800", "down 1", "up x y", "wiggle 1 2", "size 99999 1"] {
+        for bad in ["", "size 0 800", "down 1", "up x y", "wiggle 1 2", "size 99999 1", "size 4096 4096", "size 2049 800", "size 800 2049"] {
             assert_eq!(parse(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn render_rejects_oversized_dimensions_and_reuses_fontdb() {
+        let v = View { autostart: false, starting: false };
+        assert!(render_png(v, (0, 800)).is_err());
+        assert!(render_png(v, (4096, 4096)).is_err());
+        assert!(render_png(v, (2049, 800)).is_err());
+        assert!(Arc::ptr_eq(&fontdb(), &fontdb()));
     }
 
     #[test]

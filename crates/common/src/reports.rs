@@ -253,8 +253,8 @@ pub fn queue(root: &Path, r: &Report) -> Result<Result<PathBuf, Dropped>, std::i
             return Ok(Err(Dropped::Duplicate));
         }
         let since = r.at.saturating_sub(DAY);
-        let queued = waiting.iter().filter(|(_, w)| w.kind != Kind::Feedback && w.at >= since).count();
-        if queued + sent_crashes_since(root, since) >= MAX_CRASHES_PER_DAY {
+        let queued = waiting.iter().filter(|(_, w)| w.kind != Kind::Feedback && w.at >= since && w.at <= r.at).count();
+        if queued + sent_crashes_between(root, since, r.at) >= MAX_CRASHES_PER_DAY {
             return Ok(Err(Dropped::TooMany));
         }
     }
@@ -290,12 +290,12 @@ pub fn mark_sent(root: &Path, path: &Path, r: &Report) {
     let _ = write_atomic(&log, (lines[start..].join("\n") + "\n").as_bytes());
 }
 
-fn sent_crashes_since(root: &Path, since: u64) -> usize {
+fn sent_crashes_between(root: &Path, since: u64, until: u64) -> usize {
     std::fs::read_to_string(sent_log(root))
         .unwrap_or_default()
         .lines()
         .filter_map(|l| l.split_once(' '))
-        .filter(|(at, kind)| *kind != "feedback" && at.parse::<u64>().is_ok_and(|a| a >= since))
+        .filter(|(at, kind)| *kind != "feedback" && at.parse::<u64>().is_ok_and(|a| a >= since && a <= until))
         .count()
 }
 
@@ -307,7 +307,7 @@ pub fn panic_note(run: &Path, pid: u32) -> PathBuf {
 }
 
 pub fn leave_panic(run: &Path, pid: u32, r: &Report) {
-    let _ = std::fs::write(panic_note(run, pid), serde_json::to_string(r).unwrap_or_default());
+    let _ = write_atomic(&panic_note(run, pid), serde_json::to_string(r).unwrap_or_default().as_bytes());
 }
 
 /// The panic a child left before it died, if any (the note is removed).
@@ -556,17 +556,24 @@ pub fn send_pending(root: &Path, unit: &Unit, post: &mut dyn FnMut(&str, &str, &
 
 // ------------------------------------------------------------------ small things
 
+static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
+    let tmp = PathBuf::from(tmp_os);
     {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
     }
-    std::fs::rename(tmp, path)
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// `n` random bytes as hex, from the kernel.
@@ -811,5 +818,33 @@ mod tests {
     fn rfc3339_dates() {
         assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
         assert_eq!(rfc3339(1_796_893_399), "2026-12-10T09:03:19Z");
+    }
+
+    #[test]
+    fn pre_ntp_clock_skew_does_not_count_future_entries_against_daily_cap() {
+        let root = tmp("skew");
+        set_crashes(&root, true).unwrap();
+        // Fill the daily cap at a synced 2026 timestamp and mark them sent.
+        let future_ts = 1_797_000_000u64;
+        for i in 0..MAX_CRASHES_PER_DAY {
+            let mut r = crash(&format!("future-{i}"));
+            r.at = future_ts;
+            let p = queue(&root, &r).unwrap().unwrap();
+            mark_sent(&root, &p, &r);
+        }
+        // Now boot before NTP syncs (clock at 1970 + 100s): new crash must NOT be dropped.
+        let mut early = crash("early-boot");
+        early.at = 100;
+        assert!(queue(&root, &early).unwrap().is_ok(), "future-dated sent entries must not block pre-NTP crash");
+    }
+
+    #[test]
+    fn leave_panic_creates_missing_parent_dir_atomically() {
+        let run = bare("missing-run").join("nested/run");
+        assert!(!run.exists());
+        let p = Report::new(Kind::Panic, "lived", "boom");
+        leave_panic(&run, 123, &p);
+        let got = take_panic(&run, 123).expect("panic note written");
+        assert_eq!(got.what, "boom");
     }
 }

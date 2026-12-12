@@ -1,0 +1,8 @@
+ADDIN_ID=liveos
+ADDIN_NAME="Live OS start at power-on"
+ADDIN_SO=liveos_boot.so
+ADDIN_CONF=""
+ADDIN_FILES=""
+ADDIN_NETWORK=0
+ADDIN_DONE="Live OS starts at power-on when /storage/mpc-live-os/live/autostart exists. Undo: remove /data/mpc-addins/liveos"
+ADDIN_VERSION=0.1.0

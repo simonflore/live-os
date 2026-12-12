@@ -33,7 +33,13 @@ use ui::control::{self, Command};
 use ui::{Page, Source, Stage, KMS_ROTATION};
 
 const USAGE: &str = "usage: mpc-ui --help | --dry [OUTDIR] [--set PATH] [--cmd CMD]... [--frames N] | --send CMD [--sock PATH] | --probe | \
-[--set PATH] [--sock PATH] [--position PATH] [--touch DEV] [--seconds N]";
+[--set PATH] [--sock PATH] [--position PATH] [--touch DEV] [--seconds N] [--engine PATH] [--web-port N] [--inbox PATH]";
+
+const RUN_FLAGS: &[&str] = &["--set", "--sock", "--position", "--touch", "--seconds", "--engine", "--web-port", "--inbox"];
+
+fn known_run_flags(args: &[String]) -> bool {
+    args.iter().all(|a| !a.starts_with("--") || RUN_FLAGS.contains(&a.as_str()))
+}
 
 fn arg_after(args: &[String], flag: &str) -> Option<String> {
     args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned()
@@ -77,7 +83,7 @@ fn main() {
         Some("--probe") => probe(),
         Some("--send") => send(&args),
         Some("--sync-once") => sync_once(&args),
-        _ if args.iter().all(|a| !a.starts_with("--") || ["--set", "--sock", "--position", "--touch", "--seconds", "--engine"].contains(&a.as_str())) => run(&args),
+        _ if known_run_flags(&args) => run(&args),
         Some(other) => {
             eprintln!("unknown argument {other}\n{USAGE}");
             2
@@ -441,7 +447,12 @@ fn fetch_thumbs(app: &ui::App) {
             let got = rig::catalog::screenshot(&e, &dir).ok().and_then(|b| ui::thumbs::thumb(&b));
             let weak = weak.clone();
             let _ = slint::invoke_from_event_loop(move || {
-                let Some(t) = got else { return };
+                let Some(t) = got else {
+                    THUMBS_ASKED.with(|a| {
+                        a.borrow_mut().remove(&e.id);
+                    });
+                    return;
+                };
                 let img = slint::Image::from_rgba8(slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&t.rgba, t.w, t.h));
                 THUMBS.with(|m| {
                     let mut m = m.borrow_mut();
@@ -608,10 +619,14 @@ fn store_remove(app: &ui::App, id: &str, confirmed: bool) -> Result<(), String> 
     Ok(())
 }
 
+fn api_route(path: &str) -> &str {
+    path.split('?').next().unwrap_or("")
+}
+
 /// The web page's requests, answered on the UI thread (where the store lives).
 fn web_answer(weak: slint::Weak<ui::App>, req: ui::web::Request) -> ui::web::Response {
     use ui::web::Response;
-    match (req.method.as_str(), req.path.split('?').next().unwrap_or("")) {
+    match (req.method.as_str(), api_route(&req.path)) {
         ("GET", "/") => Response::page(),
         ("GET", "/api/store") | ("POST", "/api/install") | ("POST", "/api/remove") => {
             if req.method == "POST" && !req.may_change() {
@@ -620,7 +635,7 @@ fn web_answer(weak: slint::Weak<ui::App>, req: ui::web::Request) -> ui::web::Res
             let (tx, rx) = std::sync::mpsc::channel();
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(a) = weak.upgrade() else { return };
-                let result = match req.path.as_str() {
+                let result = match api_route(&req.path) {
                     "/api/install" => req.id().ok_or("no id".to_string()).and_then(|id| store_get(&a, &id)),
                     "/api/remove" => req.id().ok_or("no id".to_string()).and_then(|id| store_remove(&a, &id, true)),
                     _ => {
@@ -988,6 +1003,7 @@ fn run(args: &[String]) -> i32 {
         }
     };
     ui::help::wire(&app);
+    ui::wire_typed_cmds(&app);
     #[cfg(not(target_os = "linux"))]
     {
         use slint::ComponentHandle;
@@ -1434,6 +1450,23 @@ fn updates_hooks(app: &ui::App) {
     });
 }
 
+/// RAII guard for a single in-flight background Wi-Fi operation (scan, join, or forget) so rapid
+/// taps cannot spawn concurrent threads racing on connman's D-Bus agent path.
+struct BusyGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl BusyGuard {
+    fn try_acquire(flag: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok().map(|_| Self(flag.clone()))
+    }
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Wi-Fi: the list on open and on Scan (a scan takes a few seconds), joining and forgetting,
 /// the password's backspace, and the joined network's name every 30 s for Settings.
 fn wifi_hooks(app: &ui::App) {
@@ -1451,26 +1484,33 @@ fn wifi_hooks(app: &ui::App) {
             }
         });
     }
+    let busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let weak = app.as_weak();
+    let b = busy.clone();
     app.on_wifi_refresh(move || {
+        let Some(guard) = BusyGuard::try_acquire(&b) else { return };
         let weak = weak.clone();
         if let Some(a) = weak.upgrade() {
             a.set_wifi_status("Looking for networks…".into());
         }
         std::thread::spawn(move || {
+            let _guard = guard;
             let _ = ui::wifi::scan();
             std::thread::sleep(std::time::Duration::from_secs(3));
             list(weak, String::new());
         });
     });
     let weak = app.as_weak();
+    let b = busy.clone();
     app.on_wifi_join(move |path, pass| {
+        let Some(guard) = BusyGuard::try_acquire(&b) else { return };
         let weak = weak.clone();
         if let Some(a) = weak.upgrade() {
             a.set_wifi_status("Joining…".into());
         }
         let (path, pass) = (path.to_string(), pass.to_string());
         std::thread::spawn(move || {
+            let _guard = guard;
             let r = ui::wifi::connect(&path, (!pass.is_empty()).then_some(pass));
             list(weak, match r {
                 Ok(()) => "Connected".into(),
@@ -1479,10 +1519,13 @@ fn wifi_hooks(app: &ui::App) {
         });
     });
     let weak = app.as_weak();
+    let b = busy;
     app.on_wifi_forget(move |path| {
+        let Some(guard) = BusyGuard::try_acquire(&b) else { return };
         let weak = weak.clone();
         let path = path.to_string();
         std::thread::spawn(move || {
+            let _guard = guard;
             let r = ui::wifi::forget(&path);
             list(weak, match r {
                 Ok(()) => "Forgotten".into(),
@@ -1649,7 +1692,10 @@ fn setups_hooks(app: &ui::App, root: PathBuf) {
     let weak = app.as_weak();
     app.on_setups_restore(move |i| {
         let Some(a) = weak.upgrade() else { return };
-        let Some(row) = SETUP_ROWS.with(|r| r.borrow().get(i as usize).cloned()) else { return };
+        if a.get_setups_busy() {
+            return;
+        }
+        let Some(row) = usize::try_from(i).ok().and_then(|idx| SETUP_ROWS.with(|r| r.borrow().get(idx).cloned())) else { return };
         match setup::request(&root, &row.folder) {
             Ok(_) => {
                 a.set_setups_busy(true);
@@ -1682,3 +1728,66 @@ fn setups_hooks(app: &ui::App, root: PathBuf) {
         }
     });
 }
+
+#[cfg(test)]
+mod main_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    #[test]
+    fn cli_run_flags_accept_web_port_and_inbox() {
+        let ok: Vec<String> = ["--set", "/tmp/s", "--web-port", "8790", "--inbox", "/tmp/in", "--engine", "/tmp/e"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(known_run_flags(&ok));
+        let bad: Vec<String> = ["--web-port", "8790", "--unknown-flag"].into_iter().map(String::from).collect();
+        assert!(!known_run_flags(&bad));
+    }
+
+    #[test]
+    fn api_route_strips_query_string() {
+        assert_eq!(api_route("/api/install?x=1"), "/api/install");
+        assert_eq!(api_route("/api/remove?id=foo&bar=1"), "/api/remove");
+        assert_eq!(api_route("/api/store"), "/api/store");
+        assert_eq!(api_route("/"), "/");
+    }
+
+    #[test]
+    fn busy_guard_prevents_concurrent_ops_and_releases_on_drop() {
+        let busy = Arc::new(AtomicBool::new(false));
+        let first = BusyGuard::try_acquire(&busy);
+        assert!(first.is_some());
+        assert!(BusyGuard::try_acquire(&busy).is_none(), "second acquire must be blocked while busy");
+        drop(first);
+        assert!(BusyGuard::try_acquire(&busy).is_some(), "acquire must succeed again after drop");
+    }
+
+    #[test]
+    fn setups_restore_is_ignored_while_busy() {
+        ui::use_offscreen_platform();
+        let app = ui::App::new().unwrap();
+        let root = std::env::temp_dir().join(format!("ui-setups-busy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let fake_setup = root.join("backup-1");
+        std::fs::create_dir_all(&fake_setup).unwrap();
+        SETUP_ROWS.with(|r| {
+            *r.borrow_mut() = vec![ui::setups::Row {
+                name: "Backup".into(),
+                detail: String::new(),
+                place: String::new(),
+                warn: String::new(),
+                folder: fake_setup.clone(),
+            }];
+        });
+        setups_hooks(&app, root.clone());
+        app.set_setups_busy(true);
+        app.invoke_setups_restore(0);
+        assert!(!setup::pending(&root), "restore must not run while setups_busy is true");
+        SETUP_ROWS.with(|r| r.borrow_mut().clear());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+

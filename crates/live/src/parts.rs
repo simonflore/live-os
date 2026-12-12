@@ -393,7 +393,7 @@ fn play_window(data: &Parts, p: usize, s: &mut PartState, slot: u8, transpose: i
     while k * len < rb {
         let base = s.origin + k * len;
         // The first note at or after the window inside this pass.
-        let lo_t = ((ra - k * len).max(0.0) * per).ceil() as u32;
+        let lo_t = ((ra - k * len).max(0.0) * per).floor() as u32;
         let first = clip.notes.partition_point(|n| n.t < lo_t);
         for n in &clip.notes[first..] {
             let nb = base + n.t as f64 / per;
@@ -614,5 +614,23 @@ mod tests {
         assert_eq!(on(run(&mut pl, 1.5, 1.0)), vec![(0, 38), (1, 28)], "the drums' fill on beat 3, the bass as it was");
         pl.set_fill(false, 2.5);
         assert_eq!(on(run(&mut pl, 2.5, 1.0)), vec![(0, 36), (1, 28)]);
+    }
+
+    #[test]
+    fn float_ulp_rounding_on_integer_tick_boundary_does_not_skip_note() {
+        // With PPQN = 960, `(31.0 / 960.0) * 960.0 == 31.000000000000004` in IEEE-754 f64:
+        // `.ceil()` turned `lo_t` into 32 and skipped the note at tick 31 even though `nb == a`.
+        let t = 31u32;
+        let a = t as f64 / PPQN as f64;
+        assert!((a * PPQN as f64).ceil() as u32 > t, "precondition: ceil would skip tick {t}");
+        let note = Note { t, len: 48, key: 60, vel: 100, fill: false };
+        let mut pl = Player::new();
+        pl.set_data(Some(one_part(vec![note], 4)), 0);
+        pl.set_slots([0; MAX_PARTS]);
+        pl.play([0; MAX_PARTS], 0.0);
+        let mut got = Vec::new();
+        pl.render(BLOCK, a, SPB, true, &mut |slot, off, m| got.push((slot, off, m)));
+        let ons: Vec<u8> = got.into_iter().filter(|e| e.2[0] == 0x90).map(|e| e.2[1]).collect();
+        assert_eq!(ons, vec![60], "note on tick {t} must not be skipped by float ULP rounding");
     }
 }

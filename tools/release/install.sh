@@ -42,16 +42,36 @@ cp "$HERE"/live/live-start.sh "$HERE"/live/live-stop.sh "$HERE"/live/live-update
 cp "$HERE"/live/stock-check.sh "$HERE"/live/stock-firmware "$LIVE/"
 # Where crash reports and feedback go, if the package has it (docs/reporting.md).
 [ ! -f "$HERE/live/report.dsn" ] || cp "$HERE/live/report.dsn" "$LIVE/"
+install_dir() {
+    src="$1"
+    dst="$2"
+    parent="$(dirname "$dst")"
+    base="$(basename "$dst")"
+    tmp="$parent/.$base.new"
+    old="$parent/.$base.old"
+    rm -rf "$tmp" "$old"
+    if ! cp -R "$src" "$tmp"; then
+        rm -rf "$tmp"
+        return 1
+    fi
+    if [ -e "$dst" ]; then
+        mv "$dst" "$old"
+    fi
+    if ! mv "$tmp" "$dst"; then
+        [ ! -e "$old" ] || mv "$old" "$dst"
+        rm -rf "$tmp"
+        return 1
+    fi
+    rm -rf "$old"
+}
 cp "$HERE/uninstall.sh" "$HERE/VERSION" "$LIVE/"
-rm -rf "$LIVE/plugins/Basic Keys"
-cp -R "$HERE/plugins/Basic Keys" "$LIVE/plugins/"
+install_dir "$HERE/plugins/Basic Keys" "$LIVE/plugins/Basic Keys"
 # live.conf: the example the first time; an edited one stays.
 [ -f "$LIVE/live.conf" ] || cp "$LIVE/live.conf.example" "$LIVE/live.conf"
 # Basic Keys as an instrument to pick, next to the plugins installed for the stock app.
 if [ "$add_plugin" = 1 ]; then
     mkdir -p "/storage/VST2 Plugins"
-    rm -rf "/storage/VST2 Plugins/Live OS - VST - Basic Keys"
-    cp -R "$HERE/plugins/Basic Keys" "/storage/VST2 Plugins/Live OS - VST - Basic Keys"
+    install_dir "$HERE/plugins/Basic Keys" "/storage/VST2 Plugins/Live OS - VST - Basic Keys"
 fi
 "$LIVE/bin/superd" "$LIVE/live.conf" --check
 # Said now rather than at the first start: on an MPC OS Live OS was not tested on, it will not start.

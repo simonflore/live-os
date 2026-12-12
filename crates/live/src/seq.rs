@@ -99,6 +99,21 @@ pub fn wanted(name: &str, words: &[String]) -> bool {
     words.iter().any(|w| n.contains(&w.to_lowercase()))
 }
 
+/// Reconciles `joined` against the ports `seen` on this scan: drops ports that disappeared (so a
+/// reconnecting Bluetooth MIDI pedal re-subscribes even when BlueZ reuses its client/port id) and
+/// connects any newly seen port. Returns the newly joined ports.
+fn sync_joined<K: Copy + PartialEq>(joined: &mut Vec<K>, seen: &[K], mut connect: impl FnMut(K) -> bool) -> Vec<K> {
+    joined.retain(|k| seen.contains(k));
+    let mut added = Vec::new();
+    for &k in seen {
+        if !joined.contains(&k) && connect(k) {
+            joined.push(k);
+            added.push(k);
+        }
+    }
+    added
+}
+
 /// Runs forever: subscribes to matching clients and hands their messages to `out`.
 pub fn run(words: Vec<String>, mut out: impl FnMut([u8; 3])) {
     let Some(lib) = load() else {
@@ -128,6 +143,8 @@ pub fn run(words: Vec<String>, mut out: impl FnMut([u8; 3])) {
         loop {
             if scanned.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
                 scanned = Some(Instant::now());
+                let mut seen: Vec<(c_int, c_int)> = Vec::new();
+                let mut names: Vec<((c_int, c_int), String)> = Vec::new();
                 (lib.ci_set_client)(ci, -1);
                 while (lib.ci_next)(seq, ci) >= 0 {
                     let client = (lib.ci_client)(ci);
@@ -146,11 +163,15 @@ pub fn run(words: Vec<String>, mut out: impl FnMut([u8; 3])) {
                         if debug {
                             eprintln!("lived: sequencer port {client}:{p} caps {caps:#x}");
                         }
-                        if caps & (CAP_READ | CAP_SUBS_READ) == CAP_READ | CAP_SUBS_READ && !joined.contains(&(client, p)) && (lib.connect_from)(seq, port, client, p) >= 0 {
-                            joined.push((client, p));
-                            eprintln!("lived: pedals from {cname} ({client}:{p})");
+                        if caps & (CAP_READ | CAP_SUBS_READ) == CAP_READ | CAP_SUBS_READ {
+                            seen.push((client, p));
+                            names.push(((client, p), cname.clone()));
                         }
                     }
+                }
+                for (client, p) in sync_joined(&mut joined, &seen, |(c, p)| (lib.connect_from)(seq, port, c, p) >= 0) {
+                    let cname = names.iter().find(|&&(k, _)| k == (client, p)).map_or("", |(_, n)| n.as_str());
+                    eprintln!("lived: pedals from {cname} ({client}:{p})");
                 }
             }
             let mut ev: *mut u8 = std::ptr::null_mut();
@@ -196,5 +217,22 @@ mod tests {
         assert!(wanted("FootCtrl Bluetooth", &w));
         assert!(wanted("M-VAVE Chocolate Plus", &w));
         assert!(!wanted("MPC Key 37", &w));
+    }
+
+    #[test]
+    fn disconnected_pedal_resubscribes_when_reconnected_with_same_id() {
+        let mut joined = Vec::new();
+        let mut connects = 0u32;
+        assert_eq!(sync_joined(&mut joined, &[(128, 0)], |_| { connects += 1; true }), vec![(128, 0)]);
+        assert_eq!(connects, 1);
+        // Still connected: does not reconnect.
+        assert!(sync_joined(&mut joined, &[(128, 0)], |_| { connects += 1; true }).is_empty());
+        assert_eq!(connects, 1);
+        // Disconnected: pruned from joined.
+        assert!(sync_joined(&mut joined, &[], |_| { connects += 1; true }).is_empty());
+        assert!(joined.is_empty());
+        // Reconnected with the exact same (client, port): re-subscribes.
+        assert_eq!(sync_joined(&mut joined, &[(128, 0)], |_| { connects += 1; true }), vec![(128, 0)]);
+        assert_eq!(connects, 2);
     }
 }

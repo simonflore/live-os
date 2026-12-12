@@ -39,9 +39,11 @@ impl Delay {
 
     /// Adds the echoes of `in_*` to `out_*`, scaled by `level`.
     pub fn process(&mut self, in_l: &[f32], in_r: &[f32], level: f32, out_l: &mut [f32], out_r: &mut [f32]) {
+        let n = in_l.len().min(in_r.len()).min(out_l.len()).min(out_r.len());
+        let level = if level.is_finite() { level } else { 0.0 };
         let len = self.buf[0].len();
         let glide = 1.0 / (0.05 * self.rate); // about 50 ms to settle on a new time
-        for i in 0..in_l.len() {
+        for i in 0..n {
             self.time += (self.target - self.time) * glide.min(1.0);
             let pos = self.w as f32 + len as f32 - self.time;
             let (a, frac) = (pos.floor() as usize % len, pos.fract());
@@ -108,5 +110,17 @@ mod tests {
         d.process(&z, &z, 1.0, &mut tl, &mut tr);
         assert!(l.iter().chain(&r).chain(&tl).chain(&tr).all(|v| v.is_finite()), "no NaN or infinity leaves the delay");
         assert!(tl[n - 4410..].iter().chain(&tr[n - 4410..]).all(|v| v.abs() < 1e-4), "silent again after 4 s");
+    }
+
+    #[test]
+    fn mismatched_slices_do_not_panic() {
+        let mut d = Delay::new(44_100.0);
+        let in_l = [0.5; 32];
+        let in_r = [0.5; 16];
+        let mut out_l = [0.0; 8];
+        let mut out_r = [0.0; 24];
+        d.process(&in_l, &in_r, 1.0, &mut out_l, &mut out_r);
+        d.process(&in_l, &in_r, f32::NAN, &mut out_l, &mut out_r);
+        assert!(out_l.iter().chain(&out_r).all(|v| v.is_finite()));
     }
 }

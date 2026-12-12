@@ -111,12 +111,58 @@ fn draw(dir: &Path, view: View, size: (u32, u32)) -> Result<(), String> {
 
 /// The flag file is written whole and renamed into place, so a power cut leaves it or not.
 fn toggle(flag: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = flag.parent().filter(|p| !p.as_os_str().is_empty());
     if flag.exists() {
         log("start at power-on: off");
-        return std::fs::remove_file(flag);
+        std::fs::remove_file(flag)?;
+        if let Some(dir) = parent {
+            if let Ok(d) = std::fs::File::open(dir) {
+                let _ = d.sync_all();
+            }
+        }
+        return Ok(());
     }
     log("start at power-on: on");
-    let tmp = flag.with_extension("new");
-    std::fs::write(&tmp, "1\n")?;
-    std::fs::rename(&tmp, flag)
+    if let Some(dir) = parent {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut tmp_name = flag.as_os_str().to_os_string();
+    tmp_name.push(".new");
+    let tmp = PathBuf::from(tmp_name);
+    let res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(b"1\n")?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, flag)?;
+        if let Some(dir) = parent {
+            if let Ok(d) = std::fs::File::open(dir) {
+                let _ = d.sync_all();
+            }
+        }
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toggle_creates_missing_parent_and_toggles_cleanly() {
+        let base = std::env::temp_dir().join(format!("livetile-toggle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let flag = base.join("nested/dir/autostart");
+        toggle(&flag).unwrap();
+        assert_eq!(std::fs::read_to_string(&flag).unwrap(), "1\n");
+        assert!(!base.join("nested/dir/autostart.new").exists());
+        toggle(&flag).unwrap();
+        assert!(!flag.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

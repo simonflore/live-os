@@ -212,3 +212,56 @@ fn a_child_that_never_beats_is_not_killed_by_the_watchdog() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success() && !err.contains("has not beaten") && !stock.exists(), "{err}");
 }
+
+#[test]
+fn healthy_mark_waits_for_a_heartbeat_when_watchdog_is_enabled() {
+    // Stays up past LIVEOS_HEALTHY_AFTER_MS without beating: must NOT be marked healthy.
+    let d = dir("healthy-no-beat");
+    let run = d.join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    let conf = d.join("live.conf");
+    std::fs::write(
+        &conf,
+        format!("[watchdog]\n5\n{}\n[normal]\n/bin/sh\n-c\nsleep 0.9; exit 0\n[safe]\n/bin/sh\n-c\nexit 0\n", d.join("beat").display()),
+    )
+    .unwrap();
+    let out = superd(&conf, &d.join("stock")).env("LIVEOS_HEALTHY_AFTER_MS", "300").output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(!run.join("healthy").exists(), "healthy mark must wait for a heartbeat\n{err}");
+
+    // Once it beats and stays up past LIVEOS_HEALTHY_AFTER_MS, it IS marked healthy.
+    let d = dir("healthy-with-beat");
+    let run = d.join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    let conf = d.join("live.conf");
+    std::fs::write(
+        &conf,
+        format!(
+            "[watchdog]\n5\n{}\n[normal]\n/bin/sh\n-c\necho 1 > \"$LIVE_HEARTBEAT\"; sleep 0.9; exit 0\n[safe]\n/bin/sh\n-c\nexit 0\n",
+            d.join("beat").display()
+        ),
+    )
+    .unwrap();
+    let out = superd(&conf, &d.join("stock")).env("LIVEOS_HEALTHY_AFTER_MS", "300").output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(run.join("healthy").exists(), "a beating start must be marked healthy\n{err}");
+}
+
+#[test]
+fn a_child_that_hangs_at_startup_without_beating_is_killed() {
+    let d = dir("startup-hang");
+    let (stock, beat, runs) = (d.join("stock"), d.join("beat"), d.join("runs"));
+    let conf = d.join("live.conf");
+    let normal = format!("echo run >> '{}'; exec sleep 60", runs.display());
+    std::fs::write(&conf, format!("[watchdog]\n1\n{}\n[normal]\n/bin/sh\n-c\n{normal}\n[safe]\n/bin/sh\n-c\nexit 10\n", beat.display())).unwrap();
+    let t0 = Instant::now();
+    let out = superd(&conf, &stock).env("LIVEOS_WATCHDOG_STARTUP_MS", "1000").output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{:?}\n{err}", out.status);
+    assert!(err.contains("has not beaten"), "{err}");
+    assert_eq!(std::fs::read_to_string(&runs).unwrap().lines().count(), 3, "{err}");
+    assert!(stock.exists(), "{err}");
+    assert!(t0.elapsed() < Duration::from_secs(20), "took {:?}", t0.elapsed());
+}

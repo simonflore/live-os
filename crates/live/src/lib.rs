@@ -5,6 +5,7 @@ pub mod report;
 pub mod brain;
 pub mod arp;
 pub mod clock;
+pub mod combos;
 pub mod transport;
 pub mod beat;
 pub mod parts;

@@ -140,11 +140,19 @@ impl Layout {
         std::fs::read_to_string(self.dir().join("last")).ok().map(|t| Last::parse(&t)).filter(|l| !l.result.is_empty())
     }
 
-    /// The staged package's feed, when the package is there and is the version it names.
+    /// The staged package's feed, when the package is there, intact, and is the version it names.
     pub fn ready(&self) -> Option<Manifest> {
         let m: Manifest = serde_json::from_slice(&std::fs::read(self.ready_file()).ok()?).ok()?;
-        let v = std::fs::read_to_string(self.staged().join("VERSION")).ok()?;
-        (v.trim() == m.version && self.staged().join("install.sh").is_file()).then_some(m)
+        #[cfg(unix)]
+        {
+            crate::stage::verify(&self.staged(), &m).ok()?;
+            Some(m)
+        }
+        #[cfg(not(unix))]
+        {
+            let v = std::fs::read_to_string(self.staged().join("VERSION")).ok()?;
+            (v.trim() == m.version && self.staged().join("install.sh").is_file()).then_some(m)
+        }
     }
 
     /// The staged package, if it is still newer than what runs (else it is cleared).
@@ -159,9 +167,20 @@ impl Layout {
     }
 
     pub(crate) fn mark_ready(&self, m: &Manifest) -> std::io::Result<()> {
+        use std::io::Write;
         let tmp = self.dir().join(".ready.json.new");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(m).unwrap_or_default())?;
-        std::fs::rename(tmp, self.ready_file())
+        let body = serde_json::to_vec_pretty(m).unwrap_or_default();
+        let res = (|| -> std::io::Result<()> {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&body)?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, self.ready_file())
+        })();
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        res
     }
 
     pub fn clear_staged(&self) {
@@ -223,19 +242,40 @@ mod tests {
         assert!(l.auto());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_staged_package_counts_only_while_it_is_newer() {
         let l = tmp("ready");
         std::fs::write(l.root.join("live/VERSION"), "0.2.0\n").unwrap();
         assert_eq!(l.current(), "0.2.0");
-        let m = Manifest { format: 1, version: "0.3.0".into(), file: "f.tar.gz".into(), url: "https://x/f.tar.gz".into(), sha256: "00".repeat(32), size: 1, notes: String::new() };
-        std::fs::create_dir_all(l.staged()).unwrap();
-        std::fs::write(l.staged().join("VERSION"), "0.3.0\n").unwrap();
-        std::fs::write(l.staged().join("install.sh"), "").unwrap();
-        l.mark_ready(&m).unwrap();
+        let pkg = crate::stage::tests::package("0.3.0", &[]);
+        let m = crate::stage::tests::manifest("0.3.0", &pkg);
+        std::fs::create_dir_all(l.dir()).unwrap();
+        let p = l.dir().join("p.tar.gz");
+        std::fs::write(&p, &pkg).unwrap();
+        crate::stage::unpack(&p, &m, &l).unwrap();
         assert_eq!(l.pending(), Some(m.clone()));
         std::fs::write(l.root.join("live/VERSION"), "0.3.0\n").unwrap();
         assert_eq!(l.pending(), None, "installed meanwhile");
         assert!(!l.staged().exists(), "and cleared");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tampered_staged_package_is_refused_by_ready() {
+        let l = tmp("tampered");
+        std::fs::write(l.root.join("live/VERSION"), "0.2.0\n").unwrap();
+        let pkg = crate::stage::tests::package("0.3.0", &[]);
+        let m = crate::stage::tests::manifest("0.3.0", &pkg);
+        std::fs::create_dir_all(l.dir()).unwrap();
+        let p = l.dir().join("p.tar.gz");
+        std::fs::write(&p, &pkg).unwrap();
+        crate::stage::unpack(&p, &m, &l).unwrap();
+        assert_eq!(l.ready(), Some(m));
+
+        // Tamper with install.sh after staging: ready() must reject it.
+        std::fs::write(l.staged().join("install.sh"), "#!/bin/sh\necho pwned\n").unwrap();
+        assert_eq!(l.ready(), None);
+        assert_eq!(l.pending(), None);
     }
 }

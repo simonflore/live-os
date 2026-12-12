@@ -70,8 +70,9 @@ impl Brain {
     pub(super) fn refresh_pads(&mut self, force: bool, o: &mut dyn Out) {
         let pads = self.song_pads();
         let role = self.wanted_role(&pads);
-        if role != self.pad_role {
+        if !self.pad_role_sent || role != self.pad_role {
             self.pad_role = role;
+            self.pad_role_sent = true;
             o.render(ToRender::Pads(role.code()));
         }
         let want = (pads, role == PadRole::Chop);

@@ -92,9 +92,19 @@ pub fn install(r: &mut dyn Remote, file: &str, package: &[u8], out: &mut dyn FnM
     let dir = package_dir(file).ok_or_else(|| format!("{file} is not a Live OS package (live-os-<version>-aarch64.tar.gz)."))?;
     out(&format!("Copying {file} to the MPC ({} MB)…", package.len() / 1_000_000));
     // Moved into place only whole: a connection that drops mid-copy ends `cat` like a finished one.
-    let cmd = format!("cat > {UPLOAD}.part && [ \"$(wc -c < {UPLOAD}.part)\" -eq {} ] && mv {UPLOAD}.part {UPLOAD}", package.len());
-    let code = r.run(&cmd, Some(package), &mut |l| out(l))?;
+    let cmd = format!(
+        "cat > {UPLOAD}.part && [ \"$(wc -c < {UPLOAD}.part)\" -eq {} ] && mv {UPLOAD}.part {UPLOAD} || {{ rc=$?; rm -f {UPLOAD}.part; exit $rc; }}",
+        package.len()
+    );
+    let code = match r.run(&cmd, Some(package), &mut |l| out(l)) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = r.run(&format!("rm -f {UPLOAD}.part"), None, &mut |_| {});
+            return Err(e);
+        }
+    };
     if code != 0 {
+        let _ = r.run(&format!("rm -f {UPLOAD}.part"), None, &mut |_| {});
         return Err("Copying to the MPC failed or was cut short. Try again; if it fails again, is the MPC's storage full?".into());
     }
     out("Installing…");
@@ -224,5 +234,32 @@ mod tests {
         assert_eq!(install_label(Some(""), Some("0.2.0")), "Install Live OS 0.2.0");
         assert_eq!(install_label(None, None), "Install");
         assert_eq!(Unit::default().describe(), "Live OS is not installed yet");
+    }
+
+    #[test]
+    fn failed_upload_cleans_up_part_file() {
+        // Non-zero exit from upload command: both inline cleanup and fallback rm -f run.
+        let mut f = fake(vec![("cat >", vec![], 1), ("rm -f", vec![], 0)]);
+        assert!(install(&mut f, "live-os-0.2.0-aarch64.tar.gz", b"abc", &mut |_| {}).is_err());
+        assert!(f.asked[0].0.contains(&format!("rm -f {UPLOAD}.part")), "inline cleanup missing: {}", f.asked[0].0);
+        assert_eq!(f.asked.get(1).map(|(c, _)| c.as_str()), Some(format!("rm -f {UPLOAD}.part").as_str()));
+
+        // Transport error during upload: fallback rm -f still runs.
+        struct FailFirst {
+            asked: Vec<String>,
+        }
+        impl Remote for FailFirst {
+            fn run(&mut self, cmd: &str, _stdin: Option<&[u8]>, _out: &mut dyn FnMut(&str)) -> Result<i32, String> {
+                self.asked.push(cmd.to_string());
+                if self.asked.len() == 1 {
+                    Err("connection reset".into())
+                } else {
+                    Ok(0)
+                }
+            }
+        }
+        let mut ff = FailFirst { asked: Vec::new() };
+        assert_eq!(install(&mut ff, "live-os-0.2.0-aarch64.tar.gz", b"abc", &mut |_| {}).unwrap_err(), "connection reset");
+        assert_eq!(ff.asked.get(1).map(String::as_str), Some(format!("rm -f {UPLOAD}.part").as_str()));
     }
 }

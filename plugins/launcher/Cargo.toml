@@ -1,0 +1,22 @@
+[package]
+name = "launcher"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "GPL-3.0-or-later"
+description = "Live OS Launcher: a plugin for the stock MPC app that installs, starts, updates and removes Live OS"
+
+[lib]
+name = "liveos_launcher"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+vst2 = { path = "../../crates/vst2" }
+update = { path = "../../crates/update" }
+libc = "0.2"
+
+[dev-dependencies]
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+sha2 = "0.10"
+serde_json = "1"

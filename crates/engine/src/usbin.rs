@@ -101,6 +101,7 @@ impl UsbIn {
 
     /// Capture thread: a device is open at `rate`, handing `chunk` frames at a time.
     pub fn connect(&self, rate: u32, chunk: u32) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
         self.chunk.store(chunk, Ordering::Relaxed);
         self.rate.store(rate, Ordering::Relaxed);
         self.epoch.fetch_add(1, Ordering::Release);
@@ -108,7 +109,9 @@ impl UsbIn {
 
     /// Capture thread: the device is gone.
     pub fn disconnect(&self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
         self.rate.store(0, Ordering::Relaxed);
+        self.chunk.store(0, Ordering::Relaxed);
         self.epoch.fetch_add(1, Ordering::Release);
     }
 
@@ -119,7 +122,7 @@ impl UsbIn {
 
     /// A device is connected now.
     pub fn connected(&self) -> bool {
-        self.rate.load(Ordering::Relaxed) != 0
+        self.rate.load(Ordering::Acquire) != 0
     }
 
     pub fn ring_len(&self) -> usize {
@@ -165,14 +168,15 @@ const FADE_FRAMES: f32 = 256.0;
 
 impl Resampler {
     pub fn new(out_rate: u32) -> Resampler {
-        Resampler { out_rate: out_rate as f64, state: State::Off, epoch: u32::MAX, hist: [(0.0, 0.0); 4], frac: 0.0, avg: 0.0, integral: 0.0, corr: 0.0, fade: 0.0, underruns: 0 }
+        Resampler { out_rate: out_rate.max(1) as f64, state: State::Off, epoch: u32::MAX, hist: [(0.0, 0.0); 4], frac: 0.0, avg: 0.0, integral: 0.0, corr: 0.0, fade: 0.0, underruns: 0 }
     }
 
     /// The fill the loop keeps the ring at, in device frames: room for a device period and two
-    /// of ours, plus a margin. About 6 to 10 ms.
+    /// of ours, plus a margin. About 6 to 10 ms. Always clamped below `RING_FRAMES - 64` so a
+    /// large device period can never deadlock `State::Filling`.
     fn target(&self, rate: u32, chunk: u32, block: usize) -> usize {
         let ours = (2.0 * block as f64 * rate as f64 / self.out_rate).ceil() as usize;
-        (chunk as usize * 2 + ours + 64).max(256)
+        (chunk as usize).saturating_mul(2).saturating_add(ours).saturating_add(64).clamp(256, RING_FRAMES - 64)
     }
 
     fn restart(&mut self) {
@@ -185,9 +189,21 @@ impl Resampler {
     /// Fills `l` and `r` (one period). Returns true while a device is connected (its voice may be
     /// silent while the ring fills).
     pub fn pull(&mut self, src: &UsbIn, l: &mut [f32], r: &mut [f32]) -> bool {
-        let block = l.len();
+        let block = l.len().min(r.len());
         let epoch = src.epoch.load(Ordering::Acquire);
+        if epoch & 1 != 0 {
+            l.fill(0.0);
+            r.fill(0.0);
+            return self.state != State::Off;
+        }
         let rate = src.rate.load(Ordering::Relaxed);
+        let chunk = src.chunk.load(Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Acquire);
+        if src.epoch.load(Ordering::Relaxed) != epoch {
+            l.fill(0.0);
+            r.fill(0.0);
+            return self.state != State::Off;
+        }
         if epoch != self.epoch {
             self.epoch = epoch;
             src.ring.skip(usize::MAX);
@@ -205,7 +221,7 @@ impl Resampler {
             r.fill(0.0);
             return rate != 0;
         }
-        let target = self.target(rate, src.chunk.load(Ordering::Relaxed), block);
+        let target = self.target(rate, chunk, block);
         let len = src.ring.len();
         if self.state == State::Filling {
             l.fill(0.0);
@@ -219,7 +235,7 @@ impl Resampler {
             return true;
         }
         // Far too full (the render loop stalled, or the clocks are wildly apart): back to the target.
-        if len > target * 4 {
+        if len > target.saturating_mul(4) {
             src.ring.skip(len - target);
             self.avg = target as f64;
         }
@@ -512,5 +528,22 @@ mod tests {
         let big = vec![0.0f32; 2 * (RING_FRAMES + 100)];
         assert_eq!(src.push(&big), RING_FRAMES - 1);
         assert_eq!(src.push(&big), 0);
+    }
+
+    #[test]
+    fn large_usb_chunk_never_deadlocks_filling() {
+        let src = UsbIn::new();
+        // A USB period larger than half the ring would previously make target > RING_FRAMES - 1.
+        src.connect(48000, RING_FRAMES as u32);
+        let mut rs = Resampler::new(OUT);
+        let target = rs.target(48000, RING_FRAMES as u32, BLOCK);
+        assert!(target <= RING_FRAMES - 64, "target {target} exceeds ring capacity");
+        let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
+        // First pull observes the connect epoch and enters Filling.
+        assert!(rs.pull(&src, &mut l, &mut r));
+        let fill = vec![0.25f32; 2 * RING_FRAMES];
+        src.push(&fill);
+        assert!(rs.pull(&src, &mut l, &mut r));
+        assert!(rs.running(), "resampler entered Running instead of deadlocking in Filling");
     }
 }

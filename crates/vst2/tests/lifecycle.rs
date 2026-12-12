@@ -93,3 +93,24 @@ fn no_inputs_means_an_empty_input_arrangement() {
     unsafe { f(p.effect_ptr(), got.as_mut_ptr()) };
     assert_eq!(got, [vst2::abi::SPEAKER_ARR_EMPTY, 0, vst2::abi::SPEAKER_ARR_STEREO, 2]);
 }
+
+#[test]
+fn ctl_outlives_plugin_safely() {
+    let mut p = Plugin::load(&testplug_path()).unwrap();
+    p.open_like_mpc(44100.0, 128, None).unwrap();
+    let ctl = p.ctl();
+    drop(p);
+    assert_eq!(ctl.name(), "TestPlug");
+    assert_eq!(ctl.info().num_outputs, 2);
+    ctl.set_parameter(0, 0.25);
+    assert!((ctl.get_parameter(0) - 0.25).abs() < 1e-6);
+}
+
+#[test]
+fn rejects_non_positive_block_size_or_sample_rate() {
+    let mut p = Plugin::load(&testplug_path()).unwrap();
+    assert!(matches!(p.open_like_mpc(44100.0, 0, None), Err(PluginError::InvalidConfig(_))));
+    assert!(matches!(p.open_like_mpc(44100.0, -64, None), Err(PluginError::InvalidConfig(_))));
+    assert!(matches!(p.open_like_mpc(0.0, 128, None), Err(PluginError::InvalidConfig(_))));
+    assert!(matches!(p.open_like_mpc(f32::NAN, 128, None), Err(PluginError::InvalidConfig(_))));
+}

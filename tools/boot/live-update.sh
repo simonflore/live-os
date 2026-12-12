@@ -14,6 +14,9 @@
 # What happened goes to update/last (result=ok|failed|rolled-back|stock), for Settings to show.
 # mpc-ui runs a copy in /run, because install.sh replaces this file on /storage while it runs.
 # usage: live-update.sh apply STAGED_DIR      the update itself
+#        live-update.sh install STAGED_DIR    (the Launcher plugin, in the stock app, Live OS not
+#                                             running) steps 2 and 3 only, with the previous version
+#                                             put back when install.sh stops; starts nothing
 #        live-update.sh recover               (live-start.sh) an update cut short, by a power cut
 #                                             say: puts update/previous back; starts nothing
 # Tests move it with LIVEOS_ROOT, LIVEOS_RUN, LIVEOS_SYSTEMCTL, LIVEOS_UPDATE_WAIT and
@@ -159,8 +162,13 @@ apply() {
     "$SYSTEMCTL" stop mpc-live-net.timer 2>/dev/null || true
     stop_live
     if ! keep_previous; then
-        result failed "could not keep $from (is the storage full?); nothing changed"
-        start_live
+        if start_live && wait_healthy; then
+            result failed "could not keep $from (is the storage full?); nothing changed"
+        else
+            stop_live
+            result stock "could not keep $from (is the storage full?), and $from did not start again: the stock MPC app is back"
+            "$SYSTEMCTL" start acvs
+        fi
         exit 1
     fi
     echo "$from $to" > "$U/installing"
@@ -170,8 +178,13 @@ apply() {
         rm -rf "$staged"
         if put_back; then
             rm -f "$U/installing"
-            result failed "the installer of $to stopped; $from is still installed"
-            start_live
+            if start_live && wait_healthy; then
+                result failed "the installer of $to stopped; $from is still installed"
+            else
+                stop_live
+                result stock "the installer of $to stopped, and $from did not start again: the stock MPC app is back"
+                "$SYSTEMCTL" start acvs
+            fi
             exit 1
         fi
         roll_back "did not install"
@@ -185,6 +198,37 @@ apply() {
     rm -f "$U/ready.json"
     rm -rf "$staged"
     roll_back "did not start within $WAIT s"
+}
+
+# From the stock MPC app (plugins/launcher): Live OS is not running, and nothing is started or
+# stopped here. The installed version is kept first, so a power cut is undone by the next
+# live-start.sh (recover) and a failed install.sh by putting it back now.
+install() {
+    staged="$1"
+    from="$(cat "$LIVE/VERSION" 2>/dev/null || echo none)"
+    if [ ! -f "$staged/install.sh" ] || [ ! -f "$staged/VERSION" ]; then
+        result failed "no package in $staged"
+        exit 1
+    fi
+    to="$(cat "$staged/VERSION")"
+    log "installing $to over $from"
+    if ! keep_previous; then
+        result failed "could not keep $from (is the storage full?); nothing changed"
+        exit 1
+    fi
+    echo "$from $to" > "$U/installing"
+    if (cd "$staged" && sh ./install.sh); then
+        rm -f "$U/installing"
+        result ok "$to installed"
+        exit 0
+    fi
+    if put_back; then
+        rm -f "$U/installing"
+        result failed "the installer of $to stopped; $from is still installed"
+    else
+        result failed "the installer of $to stopped and $from could not be put back"
+    fi
+    exit 1
 }
 
 recover() {
@@ -201,6 +245,7 @@ recover() {
 
 case "${1:-}" in
     apply) apply "${2:?usage: live-update.sh apply STAGED_DIR}" ;;
+    install) install "${2:?usage: live-update.sh install STAGED_DIR}" ;;
     recover) recover ;;
-    *) echo "usage: live-update.sh apply STAGED_DIR | recover" >&2; exit 2 ;;
+    *) echo "usage: live-update.sh apply STAGED_DIR | install STAGED_DIR | recover" >&2; exit 2 ;;
 esac

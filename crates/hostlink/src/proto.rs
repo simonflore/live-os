@@ -55,18 +55,42 @@ fn is_note_on(e: &MidiEvent) -> bool {
     e.data[0] & 0xF0 == 0x90 && e.data[2] != 0
 }
 
+#[inline]
+fn pack_event(e: MidiEvent) -> u64 {
+    let d = (e.delta_frames as u32) as u64;
+    let m = u32::from_le_bytes([e.data[0], e.data[1], e.data[2], 0]) as u64;
+    d | (m << 32)
+}
+
+#[inline]
+fn unpack_event(v: u64) -> MidiEvent {
+    let delta_frames = (v as u32) as i32;
+    let b = ((v >> 32) as u32).to_le_bytes();
+    MidiEvent { delta_frames, data: [b[0], b[1], b[2]] }
+}
+
 /// The engine's end. `post` and `collect` never block and never allocate.
 pub struct EngineSide {
     region: Arc<Region>,
     wake: Wake,
     scratch: [MidiEvent; MAX_EVENTS],
+    old_buf: [MidiEvent; MAX_EVENTS],
+    other_buf: [MidiEvent; MAX_EVENTS],
     /// Marks the old job's events that cancel out as note-on/note-off pairs.
     dropped: [bool; MAX_EVENTS],
 }
 
 impl EngineSide {
     pub fn new(region: Arc<Region>, wake: Wake) -> EngineSide {
-        EngineSide { region, wake, scratch: [MidiEvent { delta_frames: 0, data: [0; 3] }; MAX_EVENTS], dropped: [false; MAX_EVENTS] }
+        let zero = MidiEvent { delta_frames: 0, data: [0; 3] };
+        EngineSide {
+            region,
+            wake,
+            scratch: [zero; MAX_EVENTS],
+            old_buf: [zero; MAX_EVENTS],
+            other_buf: [zero; MAX_EVENTS],
+            dropped: [false; MAX_EVENTS],
+        }
     }
 
     pub fn state(&self) -> HostState {
@@ -107,8 +131,11 @@ impl EngineSide {
         let mut others_room: usize;
         if let (true, Some((_, false))) = (carry, decode_in(prev)) {
             // Only the engine writes the events, so reading our own old input is safe.
-            let old_n = (unsafe { *slot.n_events.get() } as usize).min(MAX_EVENTS);
-            let old = unsafe { &(&*slot.events.get())[..old_n] };
+            let old_n = (slot.n_events.load(Ordering::Relaxed) as usize).min(MAX_EVENTS);
+            for i in 0..old_n {
+                self.old_buf[i] = unpack_event(slot.events[i].load(Ordering::Relaxed));
+            }
+            let old = &self.old_buf[..old_n];
             // A note-on paired with a later note-off of the same note in the old job is dropped
             // with it: delivered offs-first they would arrive off-then-on and stick. Each note-on
             // takes the first free matching note-off after it, so no unpaired note-off is ever
@@ -128,13 +155,17 @@ impl EngineSide {
             // it. The opposite case, a carried note-off landing after a newer note-on of the same
             // note in job k-1, may cut that newer note short; a short note beats a stuck one.
             let other = &self.region.shared().jobs[((k + 1) % 2) as usize];
-            let released: &[MidiEvent] = match decode_in(other.in_seq.load(Ordering::Acquire)) {
+            let rel_n = match decode_in(other.in_seq.load(Ordering::Acquire)) {
                 Some((j, _)) if k > 0 && j == k - 1 => {
-                    let m = (unsafe { *other.n_events.get() } as usize).min(MAX_EVENTS);
-                    unsafe { &(&*other.events.get())[..m] }
+                    let m = (other.n_events.load(Ordering::Relaxed) as usize).min(MAX_EVENTS);
+                    for i in 0..m {
+                        self.other_buf[i] = unpack_event(other.events[i].load(Ordering::Relaxed));
+                    }
+                    m
                 }
-                _ => &[],
+                _ => 0,
             };
+            let released = &self.other_buf[..rel_n];
             let released_later = |e: &MidiEvent| released.iter().any(|x| is_note_off(x) && same_note(x, e));
             let carried_offs = (0..old_n).filter(|&i| !dropped[i] && is_note_off(&old[i])).count();
             others_room = MAX_EVENTS.saturating_sub(carried_offs + new_offs);
@@ -169,20 +200,22 @@ impl EngineSide {
             self.scratch[n] = *e;
             n += 1;
         }
-        unsafe {
-            (&mut *slot.events.get())[..n].copy_from_slice(&self.scratch[..n]);
-            *slot.n_events.get() = n as u32;
-            let frames = match input {
-                Some((l, r)) => {
-                    let f = l.len().min(r.len()).min(MAX_BLOCK);
-                    (&mut *slot.in_left.get())[..f].copy_from_slice(&l[..f]);
-                    (&mut *slot.in_right.get())[..f].copy_from_slice(&r[..f]);
-                    f
-                }
-                None => 0,
-            };
-            *slot.in_frames.get() = frames as u32;
+        for i in 0..n {
+            slot.events[i].store(pack_event(self.scratch[i]), Ordering::Relaxed);
         }
+        slot.n_events.store(n as u32, Ordering::Relaxed);
+        let frames = match input {
+            Some((l, r)) => {
+                let f = l.len().min(r.len()).min(MAX_BLOCK);
+                for i in 0..f {
+                    slot.in_left[i].store(l[i].to_bits(), Ordering::Relaxed);
+                    slot.in_right[i].store(r[i].to_bits(), Ordering::Relaxed);
+                }
+                f
+            }
+            None => 0,
+        };
+        slot.in_frames.store(frames as u32, Ordering::Relaxed);
         slot.in_seq.store(k, Ordering::Release);
         self.wake.notify();
     }
@@ -211,14 +244,15 @@ impl EngineSide {
         if slot.out_seq.load(Ordering::Acquire) != k {
             return None;
         }
-        let (slot_gen, process_ns) = unsafe { (std::ptr::read_volatile(slot.generation.get()), std::ptr::read_volatile(slot.process_ns.get())) };
+        let slot_gen = slot.generation.load(Ordering::Relaxed);
+        let process_ns = slot.process_ns.load(Ordering::Relaxed);
         if slot_gen != generation {
             return None;
         }
         let n = l.len().min(r.len()).min(MAX_BLOCK);
-        unsafe {
-            std::ptr::copy_nonoverlapping(slot.left.get() as *const f32, l.as_mut_ptr(), n);
-            std::ptr::copy_nonoverlapping(slot.right.get() as *const f32, r.as_mut_ptr(), n);
+        for i in 0..n {
+            l[i] = f32::from_bits(slot.left[i].load(Ordering::Relaxed));
+            r[i] = f32::from_bits(slot.right[i].load(Ordering::Relaxed));
         }
         fence(Ordering::Acquire);
         if slot.out_seq.load(Ordering::Relaxed) != k {
@@ -253,7 +287,10 @@ impl HostSide {
     /// Marks the host busy with a control request (or done with it), so the manager's stall
     /// rule leaves it alone meanwhile. See `SlotShared::ctl_busy`.
     pub fn set_ctl_busy(&self, busy: bool) {
-        self.region.shared().ctl_busy.store(busy as u32, Ordering::Release);
+        let shared = self.region.shared();
+        if shared.generation.load(Ordering::Acquire) == self.generation {
+            shared.ctl_busy.store(busy as u32, Ordering::Release);
+        }
     }
 
     /// Waits for and takes the lowest posted job after the last one taken, so a late host
@@ -286,22 +323,19 @@ impl HostSide {
             };
             let slot = &shared.jobs[i];
             out.clear();
-            unsafe {
-                let n = (std::ptr::read_volatile(slot.n_events.get()) as usize).min(MAX_EVENTS);
-                let src = slot.events.get() as *const MidiEvent;
-                for e in 0..n {
-                    out.push(std::ptr::read_volatile(src.add(e)));
-                }
+            let n = (slot.n_events.load(Ordering::Relaxed) as usize).min(MAX_EVENTS);
+            for e in 0..n {
+                out.push(unpack_event(slot.events[e].load(Ordering::Relaxed)));
             }
             let mut frames = 0;
             if let Some((l, r)) = input.as_mut() {
-                unsafe {
-                    frames = (std::ptr::read_volatile(slot.in_frames.get()) as usize).min(MAX_BLOCK).min(l.len()).min(r.len());
-                    std::ptr::copy_nonoverlapping(slot.in_left.get() as *const f32, l.as_mut_ptr(), frames);
-                    std::ptr::copy_nonoverlapping(slot.in_right.get() as *const f32, r.as_mut_ptr(), frames);
+                frames = (slot.in_frames.load(Ordering::Relaxed) as usize).min(MAX_BLOCK).min(l.len()).min(r.len());
+                for f in 0..frames {
+                    l[f] = f32::from_bits(slot.in_left[f].load(Ordering::Relaxed));
+                    r[f] = f32::from_bits(slot.in_right[f].load(Ordering::Relaxed));
                 }
             }
-            // Release: our reads above happen before any rewrite by the engine, whose swap
+            // Release: our atomic reads above happen before any rewrite by the engine, whose swap
             // must see this value. Failure means the engine is rewriting the slot: it carries
             // these events into the new job, so drop the copy and look again.
             if slot.in_seq.compare_exchange(j, j | SEQ_TAKEN, Ordering::AcqRel, Ordering::Acquire).is_ok() {
@@ -320,14 +354,26 @@ impl HostSide {
         let slot = &shared.jobs[(k % 2) as usize];
         let ours = k | SEQ_TAKEN;
         if slot.in_seq.load(Ordering::Acquire) == ours {
+            // Mark output as being written before touching payload so collect() never sees a
+            // torn block.
+            slot.out_seq.store(SEQ_WRITING, Ordering::Release);
+            let engine_block = (shared.max_block.load(Ordering::Relaxed) as usize).min(MAX_BLOCK);
             let nl = l.len().min(MAX_BLOCK);
             let nr = r.len().min(MAX_BLOCK);
-            unsafe {
-                std::ptr::copy_nonoverlapping(l.as_ptr(), slot.left.get() as *mut f32, nl);
-                std::ptr::copy_nonoverlapping(r.as_ptr(), slot.right.get() as *mut f32, nr);
-                std::ptr::write_volatile(slot.process_ns.get(), process_ns);
-                std::ptr::write_volatile(slot.generation.get(), self.generation);
+            for i in 0..nl {
+                slot.left[i].store(l[i].to_bits(), Ordering::Relaxed);
             }
+            for i in nl..engine_block {
+                slot.left[i].store(0, Ordering::Relaxed);
+            }
+            for i in 0..nr {
+                slot.right[i].store(r[i].to_bits(), Ordering::Relaxed);
+            }
+            for i in nr..engine_block {
+                slot.right[i].store(0, Ordering::Relaxed);
+            }
+            slot.process_ns.store(process_ns, Ordering::Relaxed);
+            slot.generation.store(self.generation, Ordering::Relaxed);
             if slot.in_seq.load(Ordering::Acquire) == ours {
                 slot.out_seq.store(k, Ordering::Release);
             }
@@ -608,5 +654,35 @@ mod tests {
         assert_eq!(s.ns_head.load(Ordering::Acquire), 1);
         assert_eq!(s.ns[0].load(Ordering::Acquire), 777);
         assert_eq!(s.taken_seq.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn short_publish_zeroes_trailing_frames_and_stale_generation_cannot_set_ctl_busy() {
+        let (mut engine, mut host, region) = pair();
+        let mut ev = Vec::new();
+        // First publish full 64 frames of 1.0 into slot 0.
+        engine.post(0, &[]);
+        assert_eq!(host.next_job(&mut ev), 0);
+        host.publish(0, &[1.0; 64], &[1.0; 64], 10);
+        engine.post(1, &[]);
+        assert_eq!(host.next_job(&mut ev), 1);
+        host.publish(1, &[0.0; 64], &[0.0; 64], 10);
+        // Next publish into slot 0 only provides 16 frames: frames 16..64 must be zeroed.
+        engine.post(2, &[]);
+        assert_eq!(host.next_job(&mut ev), 2);
+        host.publish(2, &[0.5; 16], &[0.25; 16], 20);
+        let (mut l, mut r) = ([9.0f32; 64], [9.0f32; 64]);
+        assert_eq!(engine.collect(2, &mut l, &mut r), Collected::Ready { process_ns: 20 });
+        assert_eq!(&l[..16], &[0.5; 16]);
+        assert_eq!(&l[16..], &[0.0; 48]);
+        assert_eq!(&r[..16], &[0.25; 16]);
+        assert_eq!(&r[16..], &[0.0; 48]);
+
+        // Stale host generation cannot clobber ctl_busy.
+        host.set_ctl_busy(true);
+        assert_eq!(region.shared().ctl_busy.load(Ordering::Acquire), 1);
+        region.shared().generation.fetch_add(1, Ordering::AcqRel);
+        host.set_ctl_busy(false);
+        assert_eq!(region.shared().ctl_busy.load(Ordering::Acquire), 1);
     }
 }

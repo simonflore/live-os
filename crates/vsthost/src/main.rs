@@ -8,13 +8,13 @@
 //! (`slot-3.shm` -> `slot-3.fifo`). The spec is a JSON `hostlink::spec::HostSpec`. The host exits
 //! when its stdin reaches EOF (the manager holds the write end, so a dead manager takes it too).
 //! Exit codes: 0 stdin closed, 2 load failure (state stays `Starting`), 64 bad usage.
+use std::collections::VecDeque;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::exit;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use hostlink::spec::HostSpec;
 use hostlink::{HostSide, HostState, Region, Wake};
@@ -22,6 +22,13 @@ use vst2::{MidiEvent, Plugin, MAX_EVENTS};
 
 const USAGE: &str = "usage: vsthost --region <slot-N.shm> --spec <spec.json>\n\
     the wake FIFO is the region path with .shm replaced by .fifo";
+
+/// Maximum concurrent control socket connections.
+const MAX_CTL_CONNS: usize = 16;
+/// Maximum bytes accepted for a single JSON-line control request (8 MiB).
+const MAX_CTL_LINE: u64 = 8 * 1024 * 1024;
+/// Read/write timeout on a control socket connection.
+const CTL_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn args() -> (PathBuf, PathBuf) {
     let (mut region, mut spec) = (None, None);
@@ -58,7 +65,9 @@ fn main() {
         let mut stdin = std::io::stdin();
         loop {
             match stdin.read(&mut buf) {
-                Ok(0) | Err(_) => unsafe { libc::_exit(0) },
+                Ok(0) => unsafe { libc::_exit(0) },
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => unsafe { libc::_exit(0) },
                 Ok(_) => {}
             }
         }
@@ -106,7 +115,7 @@ fn main() {
     let inbox: Arc<Mutex<VecDeque<Job>>> = Arc::new(Mutex::new(VecDeque::new()));
     if current() {
         let ctl = plugin.ctl();
-        let jobs = spawn_worker(ctl, region.clone(), audio.clone(), on_audio.then(|| inbox.clone()));
+        let jobs = spawn_worker(ctl, region.clone(), generation, audio.clone(), on_audio.then(|| inbox.clone()));
         spawn_ctl(hostlink::ctl::path_for(&region_path), jobs);
     }
     if let Some(rt) = spec.rt {
@@ -164,10 +173,10 @@ fn main() {
 struct Audio {
     /// A tempo to hand the plugin before the next block (f64 bits); 0: none.
     tempo: AtomicU64,
-    /// Fade the output out (a sound is about to be loaded) and keep it silent until cleared.
-    mute: AtomicBool,
-    /// The output has faded all the way out: the control thread may load the sound now.
-    silent: AtomicBool,
+    /// 0 = unmuted; non-zero = unique mute epoch for the current sound load.
+    mute_epoch: AtomicU64,
+    /// Latest mute epoch for which the audio thread has completed fading out to silence.
+    silent_epoch: AtomicU64,
 }
 
 /// The audio thread's side of the fade around a sound load: one block down, one block up, so
@@ -184,12 +193,13 @@ impl Default for Fade {
 
 impl Fade {
     fn apply(&mut self, a: &Audio, l: &mut [f32], r: &mut [f32]) {
-        let target = if a.mute.load(Ordering::Acquire) { 0.0 } else { 1.0 };
+        let epoch = a.mute_epoch.load(Ordering::Acquire);
+        let target = if epoch != 0 { 0.0 } else { 1.0 };
         if self.gain == target {
             if target == 0.0 {
                 l.fill(0.0);
                 r.fill(0.0);
-                a.silent.store(true, Ordering::Release);
+                a.silent_epoch.store(epoch, Ordering::Release);
             }
             return;
         }
@@ -201,19 +211,29 @@ impl Fade {
             r[i] *= g;
         }
         self.gain = target;
-        a.silent.store(target == 0.0, Ordering::Release);
+        if target == 0.0 {
+            a.silent_epoch.store(epoch, Ordering::Release);
+        }
     }
 }
 
 /// How long a sound load waits for the fade-out: a host that gets no jobs (the engine paused)
 /// never fades, and the load goes ahead anyway.
-const FADE_WAIT: std::time::Duration = std::time::Duration::from_millis(30);
+const FADE_WAIT: Duration = Duration::from_millis(30);
 
 /// The control thread: runs the requests one at a time, beside the audio thread (or hands
 /// them to it, `on_audio`). Returns where the connections send their requests.
-fn spawn_worker(ctl: vst2::Ctl, region: Arc<Region>, audio: Arc<Audio>, on_audio: Option<Arc<Mutex<VecDeque<Job>>>>) -> std::sync::mpsc::Sender<Job> {
+fn spawn_worker(
+    ctl: vst2::Ctl,
+    region: Arc<Region>,
+    generation: u32,
+    audio: Arc<Audio>,
+    on_audio: Option<Arc<Mutex<VecDeque<Job>>>>,
+) -> std::sync::mpsc::Sender<Job> {
     let (tx, rx) = std::sync::mpsc::channel::<Job>();
     std::thread::spawn(move || {
+        let mut next_epoch = 0u64;
+        let is_current = || region.shared().generation.load(Ordering::Acquire) == generation;
         for (req, answer) in rx {
             if let Some(inbox) = &on_audio {
                 inbox.lock().unwrap().push_back((req, answer));
@@ -229,18 +249,23 @@ fn spawn_worker(ctl: vst2::Ctl, region: Arc<Region>, audio: Arc<Audio>, on_audio
                 req => {
                     let load = hostlink::ctl::loads_a_sound(&req);
                     if load {
-                        audio.mute.store(true, Ordering::Release);
+                        next_epoch = next_epoch.wrapping_add(1).max(1);
+                        audio.mute_epoch.store(next_epoch, Ordering::Release);
                         let t = Instant::now();
-                        while !audio.silent.load(Ordering::Acquire) && t.elapsed() < FADE_WAIT {
-                            std::thread::sleep(std::time::Duration::from_micros(500));
+                        while audio.silent_epoch.load(Ordering::Acquire) != next_epoch && t.elapsed() < FADE_WAIT {
+                            std::thread::sleep(Duration::from_micros(500));
                         }
                     }
                     // The plugin may hold its audio thread on its own lock meanwhile: no hang.
-                    region.shared().ctl_busy.store(1, Ordering::Release);
+                    if is_current() {
+                        region.shared().ctl_busy.store(1, Ordering::Release);
+                    }
                     let resp = hostlink::ctl::serve_ctl(&ctl, req);
-                    region.shared().ctl_busy.store(0, Ordering::Release);
+                    if is_current() {
+                        region.shared().ctl_busy.store(0, Ordering::Release);
+                    }
                     if load {
-                        audio.mute.store(false, Ordering::Release);
+                        audio.mute_epoch.store(0, Ordering::Release);
                     }
                     resp
                 }
@@ -253,7 +278,16 @@ fn spawn_worker(ctl: vst2::Ctl, region: Arc<Region>, audio: Arc<Audio>, on_audio
 
 type Job = (hostlink::ctl::Req, std::sync::mpsc::SyncSender<hostlink::ctl::Resp>);
 
-/// Listens on the control socket; one thread per connection, one request at a time.
+struct ConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Listens on the control socket; one thread per connection (capped at `MAX_CTL_CONNS`),
+/// one request at a time.
 fn spawn_ctl(path: PathBuf, jobs: std::sync::mpsc::Sender<Job>) {
     let _ = std::fs::remove_file(&path);
     let listener = match std::os::unix::net::UnixListener::bind(&path) {
@@ -263,22 +297,55 @@ fn spawn_ctl(path: PathBuf, jobs: std::sync::mpsc::Sender<Job>) {
             return;
         }
     };
+    let active = Arc::new(AtomicUsize::new(0));
     std::thread::spawn(move || {
         for conn in listener.incoming().flatten() {
+            // Reserve a connection slot; reject excess connections instead of spawning unbounded threads.
+            let mut cur = active.load(Ordering::Acquire);
+            let reserved = loop {
+                if cur >= MAX_CTL_CONNS {
+                    break false;
+                }
+                match active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => break true,
+                    Err(v) => cur = v,
+                }
+            };
+            if !reserved {
+                drop(conn);
+                continue;
+            }
+            let guard = ConnGuard(active.clone());
             let jobs = jobs.clone();
             std::thread::spawn(move || {
+                let _guard = guard;
                 use std::io::{BufRead, Write};
+                let _ = conn.set_read_timeout(Some(CTL_IO_TIMEOUT));
+                let _ = conn.set_write_timeout(Some(CTL_IO_TIMEOUT));
                 let mut w = match conn.try_clone() {
                     Ok(w) => w,
                     Err(_) => return,
                 };
-                for line in std::io::BufReader::new(conn).lines() {
-                    let Ok(line) = line else { return };
+                let mut reader = std::io::BufReader::new(conn);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    let n = match (&mut reader).take(MAX_CTL_LINE + 1).read_line(&mut line) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    if n as u64 > MAX_CTL_LINE || (!line.ends_with('\n') && n as u64 == MAX_CTL_LINE) {
+                        let resp = hostlink::ctl::Resp::Error { message: "request too large".into() };
+                        let mut out = serde_json::to_string(&resp).unwrap_or_default();
+                        out.push('\n');
+                        let _ = w.write_all(out.as_bytes());
+                        return;
+                    }
                     let resp = match serde_json::from_str::<hostlink::ctl::Req>(&line) {
                         Ok(req) => {
                             let (tx, rx) = std::sync::mpsc::sync_channel(1);
                             let _ = jobs.send((req, tx));
-                            rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap_or(hostlink::ctl::Resp::Error {
+                            rx.recv_timeout(CTL_IO_TIMEOUT).unwrap_or(hostlink::ctl::Resp::Error {
                                 message: "the host did not answer in time".into(),
                             })
                         }
@@ -293,4 +360,34 @@ fn spawn_ctl(path: PathBuf, jobs: std::sync::mpsc::Sender<Job>) {
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn back_to_back_mute_epochs_never_observe_stale_silent() {
+        let audio = Audio::default();
+        let mut fade = Fade::default();
+        let (mut l, mut r) = (vec![1.0; 16], vec![1.0; 16]);
+
+        // Load 1 requests mute with epoch 1.
+        audio.mute_epoch.store(1, Ordering::Release);
+        assert_ne!(audio.silent_epoch.load(Ordering::Acquire), 1);
+        fade.apply(&audio, &mut l, &mut r);
+        assert_eq!(audio.silent_epoch.load(Ordering::Acquire), 1);
+        assert_eq!(l[15], 0.0);
+
+        // Load 1 unmutes, and immediately Load 2 requests mute with epoch 2 BEFORE audio thread runs.
+        audio.mute_epoch.store(0, Ordering::Release);
+        audio.mute_epoch.store(2, Ordering::Release);
+        // Load 2 MUST NOT observe stale silent_epoch == 1 as ready.
+        assert_ne!(audio.silent_epoch.load(Ordering::Acquire), 2);
+        l.fill(1.0);
+        r.fill(1.0);
+        fade.apply(&audio, &mut l, &mut r);
+        assert_eq!(audio.silent_epoch.load(Ordering::Acquire), 2);
+        assert!(l.iter().all(|&x| x == 0.0));
+    }
 }

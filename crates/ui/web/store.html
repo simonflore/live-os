@@ -18,7 +18,7 @@ input{flex:1;min-width:160px}
 main{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:12px;padding:16px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden;display:flex;flex-direction:column}
 .card.installed{border-color:var(--green)}
-.shot{aspect-ratio:1280/628;background:#05080b center/cover no-repeat;cursor:pointer}
+.shot{display:block;width:100%;aspect-ratio:1280/628;background:#05080b;object-fit:cover}
 .body{padding:10px 12px;flex:1;display:flex;flex-direction:column;gap:4px}
 .name{font-weight:800;font-size:17px}
 .maker{color:var(--text2);font-size:12px;text-transform:uppercase;letter-spacing:.06em}
@@ -99,11 +99,12 @@ function card(p) {
     p.beta ? '<span class="badge beta">Beta</span>' : "",
   ].join("");
   const busy = data.busy;
+  const id = esc(p.id);
   let main = "";
   switch (p.state) {
-    case "get": main = `<button class="go" ${busy ? "disabled" : ""} onclick="act('install','${esc(p.id)}')">Install</button>`; break;
-    case "failed": main = `<button class="rm" ${busy ? "disabled" : ""} onclick="act('install','${esc(p.id)}')">Try again</button>`; break;
-    case "update": main = `<button class="go" ${busy ? "disabled" : ""} onclick="act('install','${esc(p.id)}')">Update</button>`; break;
+    case "get": main = `<button class="go" ${busy ? "disabled" : ""} data-act="install" data-id="${id}">Install</button>`; break;
+    case "failed": main = `<button class="rm" ${busy ? "disabled" : ""} data-act="install" data-id="${id}">Try again</button>`; break;
+    case "update": main = `<button class="go" ${busy ? "disabled" : ""} data-act="install" data-id="${id}">Update</button>`; break;
     case "installing": main = "<button disabled>Installing…</button>"; break;
     case "removing": main = "<button disabled>Removing…</button>"; break;
     default: main = "<button disabled>Installed</button>";
@@ -111,16 +112,17 @@ function card(p) {
   let rm = "";
   if (p.installed != null && p.state !== "removing" && p.state !== "installing") {
     rm = confirmRemove.has(p.id)
-      ? `<button class="rm" ${busy ? "disabled" : ""} onclick="act('remove','${esc(p.id)}')">Sure? Remove</button>`
-      : `<button class="rm" onclick="confirmRemove.add('${esc(p.id)}');render()">Remove</button>`;
+      ? `<button class="rm" ${busy ? "disabled" : ""} data-act="remove" data-id="${id}">Sure? Remove</button>`
+      : `<button class="rm" data-act="confirm" data-id="${id}">Remove</button>`;
   }
-  const shot = p.screenshot ? `style="background-image:url('${esc(p.screenshot)}')"` : "";
+  const safeShot = typeof p.screenshot === "string" && p.screenshot.startsWith("https://");
+  const shot = safeShot ? `<img class="shot" src="${esc(p.screenshot)}" loading="lazy" alt="">` : '<div class="shot"></div>';
   return `<div class="card ${p.installed != null ? "installed" : ""}">
-    <div class="shot" ${shot}></div>
+    ${shot}
     <div class="body">
       <div class="name">${esc(p.name)}</div>
       <div class="maker">${esc(p.author)}</div>
-      <div class="facts">${p.kind === "effect" ? "Effect" : "Instrument"} · ${ver} · ${mb} MB · ${p.downloads} downloads</div>
+      <div class="facts">${p.kind === "effect" ? "Effect" : "Instrument"} · ${ver} · ${mb} MB · ${Number(p.downloads) || 0} downloads</div>
       <div class="badges">${badges}</div>
       <div class="sum">${esc(p.summary)}</div>
       ${p.error ? `<div class="err">${esc(p.error)}</div>` : ""}
@@ -131,13 +133,31 @@ function card(p) {
 
 function render() {
   const installed = data.plugins.filter((p) => p.installed != null).length;
-  $("tabs").innerHTML = [["discover", "Discover"], ["installed", `Installed (${installed})`], ["updates", `Updates (${data.updates})`]]
-    .map(([k, l]) => `<button class="${tab === k ? "on" : ""}" onclick="tab='${k}';render()">${l}</button>`).join("");
+  $("tabs").innerHTML = [["discover", "Discover"], ["installed", `Installed (${installed})`], ["updates", `Updates (${Number(data.updates) || 0})`]]
+    .map(([k, l]) => `<button class="${tab === k ? "on" : ""}" data-tab="${k}">${l}</button>`).join("");
   const list = shown();
   $("status").textContent = data.loading ? "Fetching the catalog…" : (data.status || `${list.length} plugins for this MPC`);
   $("list").innerHTML = list.length ? list.map(card).join("") : '<div class="empty">Nothing here.</div>';
 }
 
+$("tabs").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-tab]");
+  if (!btn) return;
+  tab = btn.dataset.tab;
+  render();
+});
+$("list").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-act]");
+  if (!btn || btn.disabled) return;
+  const what = btn.dataset.act;
+  const id = btn.dataset.id ?? "";
+  if (what === "confirm") {
+    confirmRemove.add(id);
+    render();
+  } else if (what === "install" || what === "remove") {
+    act(what, id);
+  }
+});
 $("q").addEventListener("input", render);
 $("kind").addEventListener("change", render);
 load();

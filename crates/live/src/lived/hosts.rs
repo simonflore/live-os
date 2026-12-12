@@ -35,6 +35,48 @@ pub(super) fn gone(e: std::io::Error) -> ! {
     std::process::exit(0);
 }
 
+/// Tracks adopted slots whose host already holds the remembered state (`has`) vs slots where
+/// `KeptOtherSound`'s `SetState` failed (`mismatch`) so a subsequent `remember` never falsely
+/// treats the host as up-to-date.
+#[derive(Default)]
+pub(super) struct AdoptState {
+    has: HashMap<usize, PluginState>,
+    mismatch: std::collections::HashSet<usize>,
+}
+
+impl AdoptState {
+    pub(super) fn on_assign(&mut self, slot: usize) {
+        self.has.remove(&slot);
+        self.mismatch.remove(&slot);
+    }
+
+    pub(super) fn on_set_state_failed(&mut self, slot: usize) {
+        self.has.remove(&slot);
+        self.mismatch.insert(slot);
+    }
+
+    pub(super) fn on_set_state_ok(&mut self, slot: usize) {
+        self.mismatch.remove(&slot);
+    }
+
+    pub(super) fn on_remember(&mut self, slot: usize, adopting: bool, same: bool, state: &PluginState) {
+        if adopting && same && !self.mismatch.contains(&slot) {
+            self.has.insert(slot, state.clone());
+        } else {
+            self.has.remove(&slot);
+        }
+    }
+
+    pub(super) fn take_skip(&mut self, slot: usize, state: &PluginState) -> bool {
+        self.has.remove(&slot).is_some_and(|s| s == *state)
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.has.clear();
+        self.mismatch.clear();
+    }
+}
+
 /// The real plugin hosts: the engine's manager, asked over the link; what each slot is doing is
 /// read from the shared memory, and a host's control socket is spoken to directly.
 pub(super) struct RealHosts {
@@ -45,19 +87,21 @@ pub(super) struct RealHosts {
     /// This brain started beside a playing engine and is still asking for what it plays: a slot
     /// that runs exactly what is asked is kept.
     pub(super) adopting: bool,
-    /// While adopting: the slots whose host was to come back with the very sound just
-    /// remembered. It has that sound; setting it again would only cut what is playing.
-    pub(super) has: HashMap<usize, PluginState>,
+    /// While adopting: which slots already hold the remembered state vs failed their `SetState`.
+    pub(super) adopt: AdoptState,
 }
 
 impl RealHosts {
     fn assign_env(&mut self, slot: usize, plugin: &Path, state: &PluginState, env: Option<Vec<(String, String)>>) {
-        self.has.remove(&slot);
+        self.adopt.on_assign(slot);
         let told = self.link.borrow_mut().ask(&Ask::Assign { slot, plugin: plugin.to_path_buf(), state: state.clone(), env, adopt: self.adopting });
         if told == Tell::KeptOtherSound {
             // The host plays an edit the old brain never saved: give it the saved sound without
-            // restarting it, so what plays matches the screen and nothing is cut.
-            self.call(slot, Req::SetState { state: state.clone() });
+            // restarting it, so what plays matches the screen and nothing is cut. If that call
+            // fails, remember the mismatch so a later `remember` + `SetState` is not skipped.
+            if self.call(slot, Req::SetState { state: state.clone() }) != Some(Resp::Ok) {
+                self.adopt.on_set_state_failed(slot);
+            }
         }
     }
 
@@ -66,7 +110,7 @@ impl RealHosts {
         if self.adopting {
             self.link.borrow_mut().ask(&Ask::Adopted);
             self.adopting = false;
-            self.has.clear();
+            self.adopt.clear();
         }
     }
 }
@@ -79,7 +123,7 @@ impl Hosts for RealHosts {
         self.assign_env(slot, plugin, state, Some(env.to_vec()));
     }
     fn release(&mut self, slot: usize) {
-        self.has.remove(&slot);
+        self.adopt.on_assign(slot);
         self.link.borrow_mut().ask(&Ask::Release { slot });
     }
     fn status(&self, slot: usize) -> SlotStatus {
@@ -92,11 +136,7 @@ impl Hosts for RealHosts {
     }
     fn remember(&mut self, slot: usize, state: &PluginState) {
         let same = self.link.borrow_mut().ask(&Ask::Remember { slot, state: state.clone() }) == Tell::Same(true);
-        if self.adopting && same {
-            self.has.insert(slot, state.clone());
-        } else {
-            self.has.remove(&slot);
-        }
+        self.adopt.on_remember(slot, self.adopting, same, state);
     }
     fn rss_mb(&self, slot: usize) -> Option<u64> {
         let pid = self.sh.pid.get(slot).map(|p| p.load(Ordering::Relaxed)).filter(|&p| p != 0)?;
@@ -105,7 +145,7 @@ impl Hosts for RealHosts {
         Some(kb / 1024)
     }
     fn restart(&mut self, slot: usize) {
-        self.has.remove(&slot);
+        self.adopt.on_assign(slot);
         self.link.borrow_mut().ask(&Ask::Restart { slot });
     }
     fn engine_stats(&self) -> Option<live::brain::RawStats> {
@@ -141,9 +181,10 @@ impl Hosts for RealHosts {
         Some(kb / 1024)
     }
     fn call(&mut self, slot: usize, req: Req) -> Option<Resp> {
+        let is_set_state = matches!(req, Req::SetState { .. });
         if let Req::SetState { state } = &req {
-            if self.has.remove(&slot).is_some_and(|s| s == *state) {
-                return Some(Resp::Ok); // it plays this already (see `has`)
+            if self.adopt.take_skip(slot, state) {
+                return Some(Resp::Ok); // it plays this already (see `adopt`)
             }
         }
         let path = hostlink::ctl::path_for(&HostManager::slot_file(&self.base, SlotId(slot as u32), "shm"));
@@ -155,7 +196,12 @@ impl Hosts for RealHosts {
                 eprintln!("lived: slot {slot}: {message}");
                 None
             }
-            Ok(r) => Some(r),
+            Ok(r) => {
+                if is_set_state && r == Resp::Ok {
+                    self.adopt.on_set_state_ok(slot);
+                }
+                Some(r)
+            }
             Err(_) => None,
         }
     }

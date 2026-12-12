@@ -228,8 +228,8 @@ impl Brain {
             self.message = "This plugin has no presets to step through".into();
             return;
         }
-        let i = (program + delta).rem_euclid(num_programs);
-        self.set_program(i, h, o);
+        let i = (self.picked_program().unwrap_or(program) + delta).rem_euclid(num_programs);
+        self.pick_program(i, h, o);
     }
 
     pub(super) fn set_program(&mut self, index: i32, h: &mut dyn Hosts, o: &mut dyn Out) {

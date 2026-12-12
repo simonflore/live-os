@@ -29,6 +29,8 @@ pub struct Router {
     cc11: [Option<u8>; 16],
     /// Slots that have been current through `set_current`, for panic.
     known: u64,
+    /// Channels that have received notes or sustain since the last panic, for panic.
+    used_channels: u16,
 }
 
 impl Router {
@@ -58,6 +60,7 @@ impl Router {
             cc1: [None; 16],
             cc11: [None; 16],
             known: 0,
+            used_channels: 0,
         }
     }
 
@@ -81,6 +84,7 @@ impl Router {
         let cur = self.current();
         let to = match msg[0] & 0xF0 {
             0x90 if msg[2] > 0 => {
+                self.used_channels |= 1 << ch;
                 self.held[ch][n] |= cur;
                 cur
             }
@@ -89,21 +93,24 @@ impl Router {
                 if h == 0 { cur } else { h }
             }
             0xA0 => self.held[ch][n],
-            0xB0 if n == 64 => match (msg[2] >= 64, self.pedal_down[ch]) {
-                (true, false) => {
-                    self.pedal_down[ch] = true;
-                    self.sustained[ch] = cur;
-                    cur
+            0xB0 if n == 64 => {
+                self.used_channels |= 1 << ch;
+                match (msg[2] >= 64, self.pedal_down[ch]) {
+                    (true, false) => {
+                        self.pedal_down[ch] = true;
+                        self.sustained[ch] = cur;
+                        cur
+                    }
+                    (true, true) => self.sustained[ch],
+                    (false, down) => {
+                        self.pedal_down[ch] = false;
+                        let released = if down { std::mem::take(&mut self.sustained[ch]) } else { 0 };
+                        let to = released | cur | self.half[ch];
+                        self.half[ch] = if msg[2] > 0 { to } else { 0 };
+                        to
+                    }
                 }
-                (true, true) => self.sustained[ch],
-                (false, down) => {
-                    self.pedal_down[ch] = false;
-                    let released = if down { std::mem::take(&mut self.sustained[ch]) } else { 0 };
-                    let to = released | cur | self.half[ch];
-                    self.half[ch] = if msg[2] > 0 { to } else { 0 };
-                    to
-                }
-            },
+            }
             0xB0 | 0xD0 | 0xE0 => {
                 match (msg[0] & 0xF0, n) {
                     (0xE0, _) => self.bend[ch] = Some([msg[1], msg[2]]),
@@ -164,14 +171,30 @@ impl Router {
     }
 
     /// Panic (spec: "all notes off on every live sound, tails included"): sends sustain off, all
-    /// notes off and all sound off on channel 16 to every slot of any step, slot by slot, and
-    /// forgets held notes and the pedal. The step and the wheel and bend values are kept.
+    /// notes off and all sound off on every active/used channel (plus channel 16) to every slot
+    /// of any step, slot by slot, and forgets held notes and the pedal. The step and the wheel
+    /// and bend values are kept.
     pub fn panic(&mut self, out: &mut impl FnMut(usize, [u8; 3])) {
+        let mut channels = self.used_channels | (1 << 15);
+        for ch in 0..16 {
+            if self.pedal_down[ch]
+                || self.sustained[ch] != 0
+                || self.half[ch] != 0
+                || self.held[ch].iter().any(|&h| h != 0)
+            {
+                channels |= 1 << ch;
+            }
+        }
         let mut all = self.steps.iter().fold(self.known, |m, &s| m | s);
         while all != 0 {
             let s = all.trailing_zeros() as usize;
-            for m in [[0xBF, 64, 0], [0xBF, 123, 0], [0xBF, 120, 0]] {
-                out(s, m);
+            let mut chs = channels;
+            while chs != 0 {
+                let ch = chs.trailing_zeros() as u8;
+                for m in [[0xB0 | ch, 64, 0], [0xB0 | ch, 123, 0], [0xB0 | ch, 120, 0]] {
+                    out(s, m);
+                }
+                chs &= chs - 1;
             }
             all &= all - 1;
         }
@@ -179,6 +202,7 @@ impl Router {
         self.sustained = [0; 16];
         self.pedal_down = [false; 16];
         self.half = [0; 16];
+        self.used_channels = 0;
     }
 }
 
@@ -414,4 +438,28 @@ mod tests {
         assert_eq!(run(&mut r, [0xBF, 64, 0]), vec![(1, [0xBF, 64, 0]), (2, [0xBF, 64, 0])], "pedal forgotten");
     }
 
+    #[test]
+    fn panic_silences_all_active_channels() {
+        let mut r = Router::new(&[vec![0], vec![1]]);
+        // Held note on ch 0, released note (tail) on ch 2, pedal down on ch 5.
+        run(&mut r, [0x90, 60, 100]);
+        run(&mut r, [0x92, 64, 100]);
+        run(&mut r, [0x82, 64, 0]);
+        run(&mut r, [0xB5, 64, 127]);
+        let mut v = Vec::new();
+        r.panic(&mut |s, m| v.push((s, m)));
+        for s in 0..2 {
+            for ch in [0u8, 2, 5, 15] {
+                assert!(v.contains(&(s, [0xB0 | ch, 64, 0])), "slot {s} ch {ch} sustain off");
+                assert!(v.contains(&(s, [0xB0 | ch, 123, 0])), "slot {s} ch {ch} all notes off");
+                assert!(v.contains(&(s, [0xB0 | ch, 120, 0])), "slot {s} ch {ch} all sound off");
+            }
+        }
+        // Subsequent panic after nothing played only emits default channel 16.
+        let mut v2 = Vec::new();
+        r.panic(&mut |s, m| v2.push((s, m)));
+        let msgs = [[0xBF, 64, 0], [0xBF, 123, 0], [0xBF, 120, 0]];
+        let want: Sent = (0..2).flat_map(|s| msgs.iter().map(move |&m| (s, m))).collect();
+        assert_eq!(v2, want);
+    }
 }

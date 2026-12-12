@@ -62,6 +62,52 @@ pub struct Entry {
 /// The file an install leaves in the plugin folder: which catalog plugin and version it is.
 pub const MARKER: &str = ".openmpc.json";
 
+static ZIP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn valid_target(target: &str) -> bool {
+    if target.is_empty() || target.starts_with('.') || target.contains(['/', '\\', '\0']) {
+        return false;
+    }
+    let mut comps = Path::new(target).components();
+    matches!((comps.next(), comps.next()), (Some(Component::Normal(_)), None))
+}
+
+fn zip_limit(size: u64) -> Result<u64, String> {
+    if size > MAX_ZIP {
+        return Err("the package is larger than 1 GB".into());
+    }
+    Ok(if size == 0 { MAX_ZIP } else { size.saturating_add(1024).min(MAX_ZIP) })
+}
+
+fn resolve_https_redirect(base: &str, location: &str) -> Result<String, String> {
+    let loc = location.trim();
+    if loc.is_empty() {
+        return Err("redirect without location".into());
+    }
+    let next = if loc.starts_with("https://") {
+        loc.to_string()
+    } else if loc.starts_with("//") {
+        format!("https:{loc}")
+    } else if loc.starts_with('/') {
+        let rest = base.strip_prefix("https://").ok_or("not https")?;
+        let authority = rest.split(['/', '?', '#']).next().filter(|a| !a.is_empty()).ok_or("bad url")?;
+        format!("https://{authority}{loc}")
+    } else if loc.contains("://") || loc.split(['/', '?', '#']).next().is_some_and(|s| s.contains(':')) {
+        return Err("redirect refused: not https".into());
+    } else {
+        let no_q = base.split(['?', '#']).next().unwrap_or(base);
+        let prefix = match no_q.rfind('/') {
+            Some(i) if i >= "https://".len() => &no_q[..=i],
+            _ => return Err("bad url".into()),
+        };
+        format!("{prefix}{loc}")
+    };
+    if !next.starts_with("https://") {
+        return Err("redirect refused: not https".into());
+    }
+    Ok(next)
+}
+
 /// The plugins of a catalog that have a build for `arch`: each at its newest stable version (a
 /// beta when it has nothing else), most downloaded first. Addins are left out: they are not sounds.
 pub fn parse(catalog: &Value, arch: &str) -> Vec<Entry> {
@@ -73,13 +119,25 @@ pub fn parse(catalog: &Value, arch: &str) -> Vec<Entry> {
         if kind == "addin" || s(p, "id") == "plugin-manager-g2" || s(p, "name").contains("Plugin Manager") {
             continue;
         }
-        let versions: Vec<&Value> = p.get("versions").and_then(Value::as_array).into_iter().flatten().filter(|v| v.get("yanked").and_then(Value::as_bool) != Some(true)).filter(|v| v.pointer(&format!("/assets/{arch}/url")).is_some()).collect();
+        let versions: Vec<&Value> = p
+            .get("versions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|v| v.get("yanked").and_then(Value::as_bool) != Some(true))
+            .filter(|v| {
+                v.pointer(&format!("/assets/{arch}/url"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|u| u.starts_with("https://"))
+            })
+            .collect();
         let stable = versions.iter().find(|v| v.get("channel").and_then(Value::as_str).unwrap_or("stable") == "stable");
         let Some(v) = stable.or(versions.first()) else { continue };
         let asset = &v["assets"][arch];
+        let url = s(asset, "url");
         let folder = v.pointer("/manifest/folder").and_then(Value::as_str).unwrap_or("").to_string();
         let target = v.pointer("/vst2/folder").and_then(Value::as_str).map(str::to_string).or_else(|| folder.rsplit('/').next().map(str::to_string)).unwrap_or_default();
-        if folder.is_empty() || target.is_empty() || target.contains('/') || target.starts_with('.') {
+        if !url.starts_with("https://") || folder.is_empty() || !valid_target(&target) {
             continue;
         }
         out.push(Entry {
@@ -89,7 +147,7 @@ pub fn parse(catalog: &Value, arch: &str) -> Vec<Entry> {
             author: s(p, "author"),
             summary: s(p, "summary"),
             version: s(v, "version"),
-            url: s(asset, "url"),
+            url,
             sha256: s(asset, "sha256").to_lowercase(),
             size: asset.get("size").and_then(Value::as_u64).unwrap_or(0),
             folder,
@@ -124,6 +182,9 @@ pub fn search<'a>(entries: &'a [Entry], query: &str) -> Vec<&'a Entry> {
 /// The version of `e` installed in `plugins`: the one our install wrote down (`MARKER`), else the
 /// folder's own `plugin.json` version, else "" when it is there but says none. None: not installed.
 pub fn installed_version(e: &Entry, plugins: &Path) -> Option<String> {
+    if !valid_target(&e.target) {
+        return None;
+    }
     let dir = plugins.join(&e.target);
     if !dir.is_dir() {
         return None;
@@ -155,11 +216,10 @@ pub fn newer(a: &str, b: &str) -> bool {
 /// Removes an installed catalog plugin's folder from `plugins`. It is renamed out of the list
 /// first, so a removal that breaks off leaves no half plugin behind.
 pub fn remove(e: &Entry, plugins: &Path) -> Result<(), String> {
-    let name = Path::new(&e.target);
-    if e.target.is_empty() || name.components().count() != 1 || e.target.starts_with('.') {
+    if !valid_target(&e.target) {
         return Err("the catalog names a bad folder".into());
     }
-    let dir = plugins.join(name);
+    let dir = plugins.join(&e.target);
     if !dir.is_dir() {
         return Err("it is not installed".into());
     }
@@ -172,7 +232,7 @@ pub fn remove(e: &Entry, plugins: &Path) -> Result<(), String> {
 /// The bytes of `e`'s screenshot, from `cache` (a folder) or else downloaded into it. Ours: at
 /// most 6 MB; the file is named after the address, so a new picture is fetched again.
 pub fn screenshot(e: &Entry, cache: &Path) -> Result<Vec<u8>, String> {
-    if e.screenshot.is_empty() {
+    if !e.screenshot.starts_with("https://") {
         return Err("no screenshot".into());
     }
     let key = hex(&Sha256::digest(e.screenshot.as_bytes()));
@@ -189,18 +249,71 @@ pub fn screenshot(e: &Entry, cache: &Path) -> Result<Vec<u8>, String> {
     Ok(b)
 }
 
+fn get_response(url: &str) -> Result<ureq::Response, String> {
+    if !url.starts_with("https://") {
+        return Err("url must use https".into());
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(60))
+        .redirects(0)
+        .build();
+    let mut current = url.to_string();
+    for _ in 0..=8 {
+        if !current.starts_with("https://") {
+            return Err("url must use https".into());
+        }
+        let resp = agent.get(&current).call().map_err(|e| match e {
+            ureq::Error::Status(code, _) => format!("HTTP {code}"),
+            ureq::Error::Transport(t) => format!("no connection ({t})"),
+        })?;
+        if matches!(resp.status(), 301 | 302 | 303 | 307 | 308) {
+            let loc = resp.header("location").ok_or("redirect without location")?;
+            current = resolve_https_redirect(&current, loc)?;
+            continue;
+        }
+        if !resp.get_url().starts_with("https://") {
+            return Err("url must use https".into());
+        }
+        return Ok(resp);
+    }
+    Err("too many redirects".into())
+}
+
 fn get(url: &str, max: u64) -> Result<Vec<u8>, String> {
-    let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).timeout_read(Duration::from_secs(60)).redirects(8).build();
-    let resp = agent.get(url).call().map_err(|e| match e {
-        ureq::Error::Status(code, _) => format!("HTTP {code}"),
-        ureq::Error::Transport(t) => format!("no connection ({t})"),
-    })?;
+    let resp = get_response(url)?;
     let mut body = Vec::new();
-    resp.into_reader().take(max + 1).read_to_end(&mut body).map_err(|e| format!("download broke off ({e})"))?;
+    resp.into_reader().take(max.saturating_add(1)).read_to_end(&mut body).map_err(|e| format!("download broke off ({e})"))?;
     if body.len() as u64 > max {
         return Err("too large".into());
     }
     Ok(body)
+}
+
+fn stream_to_file_and_hash(mut reader: impl Read, path: &Path, max: u64) -> Result<String, String> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|err| format!("cannot write {} ({err})", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| format!("download broke off ({e})"))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max {
+            return Err("too large".into());
+        }
+        hasher.update(&buf[..n]);
+        file.write_all(&buf[..n]).map_err(|e| format!("cannot write {} ({e})", path.display()))?;
+    }
+    file.sync_all().map_err(|e| format!("cannot write {} ({e})", path.display()))?;
+    Ok(hex(&hasher.finalize()))
 }
 
 /// Fetches the catalog (the second address when the first fails).
@@ -216,9 +329,30 @@ pub fn fetch(arch: &str) -> Result<Vec<Entry>, String> {
 }
 
 /// Downloads and installs one plugin into `plugins` (`VST2 Plugins`). Returns its folder.
+/// Streams the zip to a temporary file on disk so large packages are never buffered whole in RAM.
 pub fn download_and_install(e: &Entry, plugins: &Path) -> Result<PathBuf, String> {
-    let zip = get(&e.url, MAX_ZIP.max(e.size + 1024))?;
-    install(&zip, e, plugins)
+    if !valid_target(&e.target) {
+        return Err("the catalog names a bad folder".into());
+    }
+    let max = zip_limit(e.size)?;
+    let resp = get_response(&e.url)?;
+    std::fs::create_dir_all(plugins).map_err(|err| format!("cannot write {} ({err})", plugins.display()))?;
+    let seq = ZIP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let zip_part = plugins.join(format!(".download-{}-{seq}.zip.part", std::process::id()));
+    let _ = std::fs::remove_file(&zip_part);
+    struct RemoveOnDrop(PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = RemoveOnDrop(zip_part.clone());
+    let got = stream_to_file_and_hash(resp.into_reader(), &zip_part, max)?;
+    if got != e.sha256 {
+        return Err(format!("the download does not match the catalog (sha256 {got})"));
+    }
+    let file = std::fs::File::open(&zip_part).map_err(|err| format!("not a zip ({err})"))?;
+    install_reader(std::io::BufReader::new(file), e, plugins)
 }
 
 fn hex(b: &[u8]) -> String {
@@ -246,7 +380,18 @@ pub fn install(zip: &[u8], e: &Entry, plugins: &Path) -> Result<PathBuf, String>
     if got != e.sha256 {
         return Err(format!("the download does not match the catalog (sha256 {got})"));
     }
-    let mut ar = zip::ZipArchive::new(std::io::Cursor::new(zip)).map_err(|err| format!("not a zip ({err})"))?;
+    install_reader(std::io::Cursor::new(zip), e, plugins)
+}
+
+fn install_reader<R: Read + std::io::Seek>(reader: R, e: &Entry, plugins: &Path) -> Result<PathBuf, String> {
+    install_reader_with_limit(reader, e, plugins, MAX_UNPACKED)
+}
+
+fn install_reader_with_limit<R: Read + std::io::Seek>(reader: R, e: &Entry, plugins: &Path, max_unpacked: u64) -> Result<PathBuf, String> {
+    if !valid_target(&e.target) {
+        return Err("the catalog names a bad folder".into());
+    }
+    let mut ar = zip::ZipArchive::new(reader).map_err(|err| format!("not a zip ({err})"))?;
     let folder = safe(&e.folder).filter(|f| f.components().count() > 0).ok_or("the catalog names a bad folder")?;
     let dest = plugins.join(&e.target);
     let part = plugins.join(format!(".{}.part", e.target));
@@ -276,15 +421,17 @@ pub fn install(zip: &[u8], e: &Entry, plugins: &Path) -> Result<PathBuf, String>
                 // A link: left out.
                 continue;
             }
-            total += f.size();
-            if total > MAX_UNPACKED {
-                return Err("the plugin unpacks to more than 2 GB".into());
-            }
+            let remaining = max_unpacked.saturating_sub(total);
             if let Some(d) = out.parent() {
                 std::fs::create_dir_all(d).map_err(|err| err.to_string())?;
             }
             let mut w = std::fs::File::create(&out).map_err(|err| format!("cannot write {} ({err})", out.display()))?;
-            std::io::copy(&mut f, &mut w).map_err(|err| format!("unpacking failed ({err})"))?;
+            let copied = std::io::copy(&mut (&mut f).take(remaining.saturating_add(1)), &mut w)
+                .map_err(|err| format!("unpacking failed ({err})"))?;
+            if copied > remaining {
+                return Err("the plugin unpacks to more than 2 GB".into());
+            }
+            total = total.saturating_add(copied);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -341,7 +488,16 @@ mod tests {
     }
 
     fn entry(zip: &[u8]) -> Entry {
-        Entry { id: "tr-6w6".into(), name: "6W6".into(), version: "1.3.1".into(), sha256: hex(&Sha256::digest(zip)), folder: "portable/Maker - VST - 6W6".into(), target: "Maker - VST - 6W6".into(), ..Default::default() }
+        Entry {
+            id: "tr-6w6".into(),
+            name: "6W6".into(),
+            version: "1.3.1".into(),
+            url: "https://example.invalid/6w6.zip".into(),
+            sha256: hex(&Sha256::digest(zip)),
+            folder: "portable/Maker - VST - 6W6".into(),
+            target: "Maker - VST - 6W6".into(),
+            ..Default::default()
+        }
     }
 
     fn dir(name: &str) -> PathBuf {
@@ -355,28 +511,73 @@ mod tests {
     fn the_catalog_gives_each_plugins_newest_build_for_this_arch() {
         let c = json!({"plugins": [
             {"id": "a", "name": "Alpha", "kind": "instrument", "downloads": 10, "verified_on": ["gen1", "gen2"], "screenshot": "https://x/a.png", "versions": [
-                {"version": "2.0", "channel": "beta", "assets": {"aarch64": {"url": "u2", "sha256": "AA", "size": 5}}, "manifest": {"folder": "portable/M - VST - Alpha"}},
-                {"version": "1.0", "channel": "stable", "assets": {"aarch64": {"url": "u1", "sha256": "BB", "size": 4}}, "manifest": {"folder": "portable/M - VST - Alpha"}, "vst2": {"folder": "M - VST - Alpha"}}
+                {"version": "2.0", "channel": "beta", "assets": {"aarch64": {"url": "https://x/u2", "sha256": "AA", "size": 5}}, "manifest": {"folder": "portable/M - VST - Alpha"}},
+                {"version": "1.0", "channel": "stable", "assets": {"aarch64": {"url": "https://x/u1", "sha256": "BB", "size": 4}}, "manifest": {"folder": "portable/M - VST - Alpha"}, "vst2": {"folder": "M - VST - Alpha"}}
             ]},
             {"id": "b", "name": "Beta", "kind": "effect", "downloads": 50, "versions": [
-                {"version": "1.0", "assets": {"armv7": {"url": "x"}}, "manifest": {"folder": "portable/B"}}
+                {"version": "1.0", "assets": {"armv7": {"url": "https://x/b"}}, "manifest": {"folder": "portable/B"}}
             ]},
             {"id": "c", "name": "Gamma", "kind": "effect", "downloads": 99, "versions": [
-                {"version": "3.0", "yanked": true, "assets": {"aarch64": {"url": "y"}}, "manifest": {"folder": "portable/C"}},
-                {"version": "2.9", "assets": {"aarch64": {"url": "z", "sha256": "cc"}}, "manifest": {"folder": "portable/M - VST - Gamma"}, "cpu": {"verdict": "FAIL"}}
+                {"version": "3.0", "yanked": true, "assets": {"aarch64": {"url": "https://x/y"}}, "manifest": {"folder": "portable/C"}},
+                {"version": "2.9", "assets": {"aarch64": {"url": "https://x/z", "sha256": "cc"}}, "manifest": {"folder": "portable/M - VST - Gamma"}, "cpu": {"verdict": "FAIL"}}
             ]},
-            {"id": "plugin-manager-g2", "name": "Open MPC Plugin Manager", "kind": "instrument", "versions": [{"version": "2.3", "assets": {"aarch64": {"url": "m"}}, "manifest": {"folder": "portable/PM"}}]},
-            {"id": "d", "name": "Tool", "kind": "addin", "versions": [{"version": "1", "assets": {"aarch64": {"url": "t"}}, "manifest": {"folder": "x/T"}}]}
+            {"id": "plugin-manager-g2", "name": "Open MPC Plugin Manager", "kind": "instrument", "versions": [{"version": "2.3", "assets": {"aarch64": {"url": "https://x/m"}}, "manifest": {"folder": "portable/PM"}}]},
+            {"id": "d", "name": "Tool", "kind": "addin", "versions": [{"version": "1", "assets": {"aarch64": {"url": "https://x/t"}}, "manifest": {"folder": "x/T"}}]}
         ]});
         let e = parse(&c, "aarch64");
         assert_eq!(e.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["c", "a"], "most downloaded first; no aarch64 build, addins and the plugin manager left out");
-        assert_eq!((e[1].version.as_str(), e[1].url.as_str(), e[1].sha256.as_str(), e[1].target.as_str()), ("1.0", "u1", "bb", "M - VST - Alpha"));
+        assert_eq!((e[1].version.as_str(), e[1].url.as_str(), e[1].sha256.as_str(), e[1].target.as_str()), ("1.0", "https://x/u1", "bb", "M - VST - Alpha"));
         assert_eq!((e[0].version.as_str(), e[0].target.as_str(), e[0].heavy), ("2.9", "M - VST - Gamma", true));
         assert_eq!((e[1].tested, e[1].beta, e[1].screenshot.as_str()), (true, false, "https://x/a.png"));
         assert_eq!((e[0].tested, e[0].cpu.as_str(), e[0].screenshot.as_str()), (false, "FAIL", ""));
         assert_eq!(search(&e, "alp").len(), 1);
         assert_eq!(search(&e, "effect gam").len(), 1);
         assert_eq!(search(&e, "").len(), 2);
+    }
+
+    #[test]
+    fn rejects_non_https_urls_and_downgrade_redirects() {
+        let c = json!({"plugins": [
+            {"id": "http-only", "name": "Plain", "kind": "instrument", "versions": [
+                {"version": "1.0", "assets": {"aarch64": {"url": "http://example.invalid/p.zip", "sha256": "aa"}}, "manifest": {"folder": "portable/Plain"}}
+            ]},
+            {"id": "mixed", "name": "Mixed", "kind": "instrument", "versions": [
+                {"version": "2.0", "assets": {"aarch64": {"url": "http://example.invalid/v2.zip", "sha256": "aa"}}, "manifest": {"folder": "portable/Mixed"}},
+                {"version": "1.0", "assets": {"aarch64": {"url": "https://example.invalid/v1.zip", "sha256": "bb"}}, "manifest": {"folder": "portable/Mixed"}}
+            ]}
+        ]});
+        let parsed = parse(&c, "aarch64");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!((parsed[0].id.as_str(), parsed[0].version.as_str()), ("mixed", "1.0"));
+
+        // Redirect resolution allows https and relative paths, refuses http/other schemes.
+        assert_eq!(resolve_https_redirect("https://a.example/x/y", "https://b.example/z").unwrap(), "https://b.example/z");
+        assert_eq!(resolve_https_redirect("https://a.example/x/y", "/z").unwrap(), "https://a.example/z");
+        assert_eq!(resolve_https_redirect("https://a.example/x/y", "//b.example/z").unwrap(), "https://b.example/z");
+        assert_eq!(resolve_https_redirect("https://a.example/x/y", "z.zip").unwrap(), "https://a.example/x/z.zip");
+        assert!(resolve_https_redirect("https://a.example/x/y", "http://b.example/z").is_err());
+        assert!(resolve_https_redirect("https://a.example/x/y", "file:///etc/passwd").is_err());
+        assert!(get_response("http://example.invalid/p.zip").is_err());
+    }
+
+    #[test]
+    fn zip_limit_caps_at_max_zip_and_rejects_oversized_or_overflow() {
+        assert_eq!(zip_limit(0).unwrap(), MAX_ZIP);
+        assert_eq!(zip_limit(5000).unwrap(), 6024);
+        assert_eq!(zip_limit(MAX_ZIP - 10).unwrap(), MAX_ZIP);
+        assert_eq!(zip_limit(MAX_ZIP).unwrap(), MAX_ZIP);
+        assert!(zip_limit(MAX_ZIP + 1).is_err());
+        assert!(zip_limit(u64::MAX).is_err());
+
+        let d = dir("oversized");
+        let e = Entry {
+            url: "https://example.invalid/huge.zip".into(),
+            size: u64::MAX,
+            target: "Maker - VST - Huge".into(),
+            ..Default::default()
+        };
+        assert!(download_and_install(&e, &d).is_err());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -435,12 +636,54 @@ mod tests {
         e.sha256 = "00".into();
         assert!(install(&zip, &e, &d).unwrap_err().contains("does not match"));
 
+        // Target path traversal must be refused inside install() as well as remove().
+        for bad_target in ["../escape", "a/b", "a\\b", ".", "..", ".hidden", ""] {
+            let mut bad_e = entry(&zip);
+            bad_e.target = bad_target.into();
+            assert!(install(&zip, &bad_e, &d).unwrap_err().contains("bad folder"), "target={bad_target:?}");
+        }
+
         let evil = package(&[("P-1/portable/Maker - VST - 6W6/../../../escape.so", b"x", 0o644)]);
         assert!(install(&evil, &entry(&evil), &d).unwrap_err().contains("leaves"));
 
         let empty = package(&[("P-1/other/y.so", b"x", 0o644)]);
         assert!(install(&empty, &entry(&empty), &d).unwrap_err().contains("has no"));
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn enforces_actual_unpacked_byte_limit_and_streaming_file_install() {
+        let d = dir("bomb");
+        let payload = vec![b'A'; 4096];
+        let zip = package(&[("P-1/portable/Maker - VST - 6W6/big.bin", &payload, 0o644)]);
+        let e = entry(&zip);
+
+        // Actual decompressed bytes exceed limit -> refused and temp dir cleaned up.
+        let err = install_reader_with_limit(std::io::Cursor::new(&zip), &e, &d, 1024).unwrap_err();
+        assert!(err.contains("2 GB"), "unexpected error: {err}");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
+
+        // Even if the zip headers lie about uncompressed size (set to 1 byte), actual bytes still trip the limit.
+        let mut forged = zip.clone();
+        // Patch uncompressed_size (u32 LE) in both local header (offset 22) and central directory (offset +24 from PK\x01\x02).
+        forged[22..26].copy_from_slice(&1u32.to_le_bytes());
+        if let Some(cd) = forged.windows(4).position(|w| w == b"PK\x01\x02") {
+            forged[cd + 24..cd + 28].copy_from_slice(&1u32.to_le_bytes());
+        }
+        let err = install_reader_with_limit(std::io::Cursor::new(&forged), &e, &d, 1024).unwrap_err();
+        assert!(err.contains("2 GB"), "forged header must still fail on actual decompressed bytes: {err}");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
+
+        // Streaming to a file enforces max byte cap and computes matching sha256.
+        let part = d.join(".stream.part");
+        assert!(stream_to_file_and_hash(&zip[..], &part, (zip.len() - 1) as u64).is_err());
+        let _ = std::fs::remove_file(&part);
+        let digest = stream_to_file_and_hash(&zip[..], &part, zip.len() as u64).unwrap();
+        assert_eq!(digest, e.sha256);
+        let f = std::fs::File::open(&part).unwrap();
+        let got = install_reader_with_limit(std::io::BufReader::new(f), &e, &d, 4096).unwrap();
+        assert_eq!(std::fs::read(got.join("big.bin")).unwrap().len(), 4096);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

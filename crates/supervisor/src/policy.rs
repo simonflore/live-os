@@ -15,8 +15,10 @@ pub const EXIT_POWER_OFF: i32 = 12;
 /// (`setup::resume`, 2026-12-10).
 pub const EXIT_RESTART: i32 = 13;
 
-/// A crash loop is a 3rd crash within this window (DIRECTION.md, Architecture).
-pub const LOOP_WINDOW: Duration = Duration::from_secs(30);
+/// A crash loop is a 3rd crash within this window. Wide enough to catch three consecutive
+/// missing-port exits (`START_WAIT` = 30 s, ~61 s span) and three startup hangs (`STARTUP_LIMIT` =
+/// 45 s, ~91 s span) without looping forever.
+pub const LOOP_WINDOW: Duration = Duration::from_secs(120);
 pub const LOOP_CRASHES: usize = 3;
 /// How long a child has to end after superd's SIGTERM before it is killed. Longer than lived
 /// gives its brain to write every song's edits on a stop (`SAVE_MAX`, 25 s), so a clean stop is
@@ -163,7 +165,7 @@ mod tests {
     }
 
     #[test]
-    fn third_restart_within_30_s_enters_safe_mode() {
+    fn third_restart_within_loop_window_enters_safe_mode() {
         let (mut p, t0) = (Policy::new(), Instant::now());
         p.on_exit(CRASH, t0);
         p.on_exit(CRASH, at(t0, 10.0));
@@ -172,11 +174,26 @@ mod tests {
     }
 
     #[test]
-    fn three_crashes_spread_over_31_s_stay_normal() {
+    fn three_start_wait_exits_and_startup_hangs_enter_safe_mode() {
+        // Three missing-port exits after 30 s START_WAIT + 0.5 s RESTART_DELAY (~61 s span).
+        let (mut p, t0) = (Policy::new(), Instant::now());
+        assert_eq!(p.on_exit(Exit::Code(1), at(t0, 30.0)), Action::Restart { mode: Mode::Normal, after: RESTART_DELAY });
+        assert_eq!(p.on_exit(Exit::Code(1), at(t0, 60.5)), Action::Restart { mode: Mode::Normal, after: RESTART_DELAY });
+        assert_eq!(p.on_exit(Exit::Code(1), at(t0, 91.0)), Action::Restart { mode: Mode::Safe, after: Duration::ZERO });
+
+        // Three startup hangs killed at 45 s + 0.5 s RESTART_DELAY (~91 s span).
+        let (mut p, t0) = (Policy::new(), Instant::now());
+        assert_eq!(p.on_exit(CRASH, at(t0, 45.0)), Action::Restart { mode: Mode::Normal, after: RESTART_DELAY });
+        assert_eq!(p.on_exit(CRASH, at(t0, 90.5)), Action::Restart { mode: Mode::Normal, after: RESTART_DELAY });
+        assert_eq!(p.on_exit(CRASH, at(t0, 136.0)), Action::Restart { mode: Mode::Safe, after: Duration::ZERO });
+    }
+
+    #[test]
+    fn three_crashes_spread_past_loop_window_stay_normal() {
         let (mut p, t0) = (Policy::new(), Instant::now());
         p.on_exit(CRASH, t0);
-        p.on_exit(CRASH, at(t0, 15.0));
-        assert_eq!(p.on_exit(CRASH, at(t0, 31.0)), Action::Restart { mode: Mode::Normal, after: RESTART_DELAY });
+        p.on_exit(CRASH, at(t0, 60.0));
+        assert_eq!(p.on_exit(CRASH, at(t0, 121.0)), Action::Restart { mode: Mode::Normal, after: RESTART_DELAY });
     }
 
     #[test]

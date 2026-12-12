@@ -668,11 +668,17 @@ impl Desk {
                             vec![a]
                         }
                     };
-                    self.message = match assigns.len() {
-                        1 => format!("On pad {}", pad_name(assigns[0].pad)),
-                        n => format!("On pads {}-{}", pad_name(assigns[0].pad), pad_name(assigns[n - 1].pad)),
-                    };
-                    fx.send = Some((assigns, song));
+                    match assigns.as_slice() {
+                        [] => self.message = "No pad in range".into(),
+                        [one] => {
+                            self.message = format!("On pad {}", pad_name(one.pad));
+                            fx.send = Some((assigns, song));
+                        }
+                        [first, .., last] => {
+                            self.message = format!("On pads {}-{}", pad_name(first.pad), pad_name(last.pad));
+                            fx.send = Some((assigns, song));
+                        }
+                    }
                 }
             }
             SampleOp::Delete { id } => {
@@ -1070,5 +1076,12 @@ mod damaged_tests {
         k.op(SampleOp::Zoom { delta: 1 });
         k.op(SampleOp::Zoom { delta: -1 });
         assert!(k.take_view(true).unwrap().edit.is_some());
+    }
+
+    #[test]
+    fn sending_pads_past_last_pad_does_not_panic() {
+        let mut k = damaged("pad-oob", 10000, None);
+        let fx = k.op(SampleOp::Send { dest: Dest::Pads, pad: rig::samples::PADS, song: false });
+        assert!(fx.send.is_none());
     }
 }

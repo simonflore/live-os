@@ -54,6 +54,7 @@ mod view;
 mod arp;
 mod play;
 mod trying;
+mod rest;
 mod parts;
 mod stats;
 mod harmony;
@@ -430,6 +431,8 @@ pub struct Brain {
     notes_songs: Vec<String>,
     /// The Play page's wheel: the preset it has turned to, loaded on a push (None: not browsing).
     browse: Option<i32>,
+    /// A preset picked while browsing, loaded once browsing rests (`rest`).
+    rest: Option<(rest::Rested, Instant)>,
     /// Presets being tried one by one on the current step (`trying`).
     trying: Option<trying::Trying>,
     /// The Play page's FX row is open: Q1-Q4 turn reverb and delay for the lit sounds.
@@ -502,6 +505,8 @@ pub struct Brain {
     /// show, then any a step needed more of. Device d runs on slot `device_slot[d]`, all night.
     devices: Vec<String>,
     device_slot: Vec<usize>,
+    /// The devices the song being loaded has taken so far: not yet in `loaded`, kept by `prune`.
+    claimed: HashSet<usize>,
     /// `Global::devices` as loaded (or the table's), written back unchanged.
     devices_cfg: Vec<String>,
     /// Which plugins are devices and which is the FX rack (`devices.json`).
@@ -624,8 +629,10 @@ pub struct Brain {
     scene_ii: bool,
     /// The sample screens' state (`crate::desk`).
     desk: crate::desk::Desk,
-    /// What the pads do now, and the pads last sent as a kit (with whether it was the chop kit).
+    /// What the pads do now, whether the render thread was told yet, and the pads last sent as a
+    /// kit (with whether it was the chop kit).
     pad_role: crate::pads::PadRole,
+    pad_role_sent: bool,
     kit_sent: Option<(Vec<rig::samples::PadAssign>, bool)>,
     /// MIDI devices, the aux keyboard and the MIDI out layers (`midi`).
     midi: midi::MidiState,
@@ -688,6 +695,7 @@ impl Brain {
             simple: global.simple,
             notes_songs: global.notes_songs.clone(),
             browse: None,
+            rest: None,
             trying: None,
             play_fx: false,
             fx_time_ticks: 0,
@@ -728,6 +736,7 @@ impl Brain {
             tidy_checked: None,
             devices: Vec::new(),
             device_slot: Vec::new(),
+            claimed: HashSet::new(),
             devices_cfg: global.devices.clone().unwrap_or_else(|| devtab.default_devices()),
             devtab,
             devtab_unreadable,
@@ -797,6 +806,7 @@ impl Brain {
             scene_ii: false,
             desk: crate::desk::Desk::new(samples::Library::beside(&sounds_dir), sounds_dir.with_file_name("inbox")),
             pad_role: crate::pads::PadRole::Steps,
+            pad_role_sent: false,
             kit_sent: None,
             midi: midi::MidiState::new(&global),
         }
@@ -818,6 +828,7 @@ impl Brain {
         o.render(ToRender::LineGain(db_to_gain(self.line_db)));
         o.render(ToRender::Limiter(self.limiter));
         o.render(ToRender::Eq(self.eq));
+        o.render(ToRender::KeybedOctave(self.keybed_oct));
         self.tell_port_roles(o);
         self.start_devices(h);
         self.start_racks(h, o);
@@ -933,7 +944,7 @@ impl Brain {
         self.rotary_fast = !self.rotary_fast;
         let want = if self.rotary_fast { "Fast" } else { "Slow" };
         let mut speeds: Vec<(usize, i32)> = Vec::new();
-        for &s in &self.device_slot.clone() {
+        for &s in self.device_slot.clone().iter().filter(|&&s| s != NO_SLOT) {
             if !self.rotary_param.contains_key(&s) {
                 let found = match h.call(s, Req::Params { first: 0, count: 4096 }) {
                     Some(Resp::Params { params }) => params.iter().find(|p| p.name == "Rotary Speed").map(|p| p.index),
@@ -1002,6 +1013,7 @@ impl Brain {
 
     /// Moves to `p`: songs loaded and let go around it, its step applied.
     pub fn go(&mut self, p: Position, h: &mut dyn Hosts, o: &mut dyn Out) {
+        self.load_picked(h, o); // a pick waiting lands where it was made
         let p = self.set.clamp_position(p);
         if p != self.pos {
             self.try_end(h, o); // the step trying borrowed is put back before leaving it
@@ -1109,7 +1121,10 @@ impl Brain {
                     let taken: Vec<Layer> = st.layers[..i].to_vec();
                     let state = st.layers[i].state.clone();
                     st.layers[i].device = match self.free_device(&plugin, &state, &taken, h) {
-                        Ok(d) => d,
+                        Ok(d) => {
+                            self.claimed.extend(d.map(usize::from));
+                            d
+                        }
                         Err(e) => {
                             self.message = e;
                             None
@@ -1125,6 +1140,7 @@ impl Brain {
             slots.insert(step.clone(), v);
         }
         self.loaded.insert(song.song_id.clone(), Loaded { sounds, slots, edited });
+        self.claimed.clear();
     }
 
     /// A song added during the gig (a Jam, a song from the library played next) that has no
@@ -1183,6 +1199,7 @@ impl Brain {
     /// share is copied first (the copy starts with the same sound). None when there is nothing
     /// to edit yet: no layer, or its own copy is still loading.
     fn edit_slot(&mut self, h: &mut dyn Hosts, o: &mut dyn Out) -> Option<usize> {
+        self.load_picked(h, o); // a knob turned before browsing rests edits the preset shown
         if self.editing_insert {
             return self.sel_slot();
         }

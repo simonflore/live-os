@@ -32,6 +32,12 @@ pub fn known_key(text: &str, host: &str) -> Option<String> {
     text.lines().find_map(|l| l.split_once(' ').filter(|(h, _)| *h == host).map(|(_, k)| k.trim().to_string()))
 }
 
+/// Appends `host fp\n` to `text`, inserting a newline first if `text` is non-empty and has none.
+pub fn append_known_key(text: &str, host: &str, fp: &str) -> String {
+    let sep = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
+    format!("{text}{sep}{host} {fp}\n")
+}
+
 impl client::Handler for Handler {
     type Error = russh::Error;
 
@@ -52,7 +58,7 @@ impl client::Handler for Handler {
                 if let Some(d) = self.known.parent() {
                     let _ = std::fs::create_dir_all(d);
                 }
-                let _ = std::fs::write(&self.known, format!("{text}{} {fp}\n", self.host));
+                let _ = std::fs::write(&self.known, append_known_key(&text, &self.host, &fp));
                 Ok(true)
             }
         }
@@ -186,6 +192,20 @@ mod tests {
         let t = "mpc-key-37.local SHA256:abc\n10.0.0.4 SHA256:def\n";
         assert_eq!(super::known_key(t, "10.0.0.4").as_deref(), Some("SHA256:def"));
         assert_eq!(super::known_key(t, "other"), None);
+    }
+
+    #[test]
+    fn append_known_key_separates_when_trailing_newline_is_missing() {
+        let without_nl = "mpc-key-37.local SHA256:abc";
+        let updated = super::append_known_key(without_nl, "10.0.0.4", "SHA256:def");
+        assert_eq!(updated, "mpc-key-37.local SHA256:abc\n10.0.0.4 SHA256:def\n");
+        assert_eq!(super::known_key(&updated, "mpc-key-37.local").as_deref(), Some("SHA256:abc"));
+        assert_eq!(super::known_key(&updated, "10.0.0.4").as_deref(), Some("SHA256:def"));
+
+        let with_nl = "mpc-key-37.local SHA256:abc\n";
+        assert_eq!(super::append_known_key(with_nl, "10.0.0.4", "SHA256:def"), "mpc-key-37.local SHA256:abc\n10.0.0.4 SHA256:def\n");
+
+        assert_eq!(super::append_known_key("", "mpc-key-37.local", "SHA256:abc"), "mpc-key-37.local SHA256:abc\n");
     }
 }
 

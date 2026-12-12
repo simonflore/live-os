@@ -151,10 +151,12 @@ impl Sampler {
             out = self.old.take();
         }
         for v in self.voices.iter_mut().filter(|v| v.on) {
+            let mode = self.kit.pads.get(v.pad as usize).map(|p| p.mode);
             v.old = true;
-            // A loop or a held pad of the old kit would never end by itself.
-            if v.looping || v.fade == 0 {
+            // A loop or a held pad of the old kit would never get its release/stop hit.
+            if v.looping || mode == Some(Mode::Hold) {
                 v.looping = false;
+                Self::fade_out(v, CUT_FRAMES);
             }
         }
         self.old = Some(std::mem::replace(&mut self.kit, new));
@@ -217,15 +219,16 @@ impl Sampler {
             None => self.voices.iter().enumerate().min_by_key(|(_, v)| v.age).map(|(i, _)| i).unwrap_or(0),
         };
         let vel = (velocity.min(127) as f32 / 127.0).powf(1.5);
+        let gain = if gain.is_finite() { gain } else { 0.0 };
         let g = gain * vel;
-        let pan = pan.clamp(-1.0, 1.0);
+        let pan = if pan.is_finite() { pan.clamp(-1.0, 1.0) } else { 0.0 };
         self.clock += 1;
         self.voices[slot] = Voice {
             on: true,
             old: false,
             pad: pad as u16,
             pos: 0.0,
-            speed: if speed > 0.0 { speed as f64 } else { 1.0 },
+            speed: if speed.is_finite() && speed > 0.0 { speed as f64 } else { 1.0 },
             gl: g * (1.0 - pan.max(0.0)),
             gr: g * (1.0 + pan.min(0.0)),
             fade: 0,
@@ -251,8 +254,8 @@ impl Sampler {
     /// multiplied by `master`.
     pub fn render(&mut self, out: (&mut [f32], &mut [f32]), send: [(&mut [f32], &mut [f32]); 2], master: f32) {
         let (ol, or) = out;
-        let n = ol.len().min(or.len());
         let [(r0l, r0r), (r1l, r1r)] = send;
+        let n = ol.len().min(or.len()).min(r0l.len()).min(r0r.len()).min(r1l.len()).min(r1r.len());
         let kit_now = (self.kit.gain, self.kit.sends);
         let kit_old = self.old.as_ref().map_or(kit_now, |k| (k.gain, k.sends));
         self.preview_at = None;
@@ -266,19 +269,27 @@ impl Sampler {
                 continue;
             };
             let len = buf.frames();
+            if len < 2 {
+                self.voices[vi].on = false;
+                continue;
+            }
+            let span = (len - 1) as f64;
             let (kg, ks) = if v.old { kit_old } else { kit_now };
             for f in 0..n {
-                let mut i = v.pos as usize;
-                if i + 1 >= len {
-                    if v.looping && len > 1 {
-                        v.pos -= (len - 1) as f64;
-                        i = v.pos as usize;
+                if !v.pos.is_finite() || v.pos < 0.0 {
+                    v.on = false;
+                    break;
+                }
+                if v.pos >= span {
+                    if v.looping {
+                        v.pos = v.pos.rem_euclid(span);
                     } else {
                         v.on = false;
                         break;
                     }
                 }
-                let t = (v.pos - i as f64) as f32;
+                let i = (v.pos as usize).min(len - 2);
+                let t = (v.pos - i as f64).clamp(0.0, 1.0) as f32;
                 let (a0, a1) = buf.frame(i);
                 let (b0, b1) = buf.frame(i + 1);
                 let (mut sl, mut sr) = (a0 + (b0 - a0) * t, a1 + (b1 - a1) * t);
@@ -414,5 +425,55 @@ mod tests {
         assert_eq!(s.voices.iter().filter(|v| v.on).count(), VOICES);
         assert!(s.voices.iter().any(|v| v.pad == 39));
         assert!(!s.voices.iter().any(|v| v.pad == 0 && v.fade == 0 && v.on && v.age == 1));
+    }
+
+    #[test]
+    fn high_speed_loop_and_non_finite_speed_never_panic() {
+        let mut s = Sampler::new();
+        let mut k = Kit::default();
+        // Very short buffer (3 frames) with speed >> len - 1 in Loop mode.
+        k.pads[0] = Pad {
+            buf: Some(std::sync::Arc::new(Buf::from_planar(&[vec![0.25, 0.5, 0.25]]))),
+            gain: 1.0,
+            speed: 10.0,
+            pan: 0.0,
+            mode: Mode::Loop,
+            choke: 0,
+        };
+        // Non-finite speed falls back to 1.0.
+        k.pads[1] = Pad {
+            buf: Some(std::sync::Arc::new(Buf::from_planar(&[vec![0.5; 100]]))),
+            gain: 1.0,
+            speed: f32::INFINITY,
+            pan: f32::NAN,
+            mode: Mode::OneShot,
+            choke: 0,
+        };
+        s.swap(Box::new(k));
+        s.hit(0, 127);
+        s.hit(1, 127);
+        // Mismatched output/send lengths must not panic.
+        let (mut l, mut r) = (vec![0.0; 64], vec![0.0; 32]);
+        let (mut a, mut b, mut c, mut d) = (vec![0.0; 16], vec![0.0; 64], vec![0.0; 64], vec![0.0; 8]);
+        s.render((&mut l, &mut r), [(&mut a, &mut b), (&mut c, &mut d)], 1.0);
+        assert!(l.iter().chain(&r).all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn swap_fades_out_old_hold_and_loop_voices_promptly() {
+        let mut s = Sampler::new();
+        s.swap(kit_with(&[
+            (0, vec![0.5; 100_000], Mode::Hold, 0),
+            (1, vec![0.25; 100_000], Mode::Loop, 0),
+        ]));
+        s.reap();
+        s.hit(0, 127);
+        s.hit(1, 127);
+        run(&mut s, 64);
+        assert!(s.swap(kit_with(&[])).is_none());
+        // Both Hold and Loop from the old kit should fade out within CUT_FRAMES (132).
+        let l = run(&mut s, 256).0;
+        assert_eq!(l[255], 0.0, "old Hold and Loop voices faded out");
+        assert!(s.reap().is_some(), "old kit reaped after fade-out");
     }
 }

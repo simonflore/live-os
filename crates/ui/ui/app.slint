@@ -654,6 +654,18 @@ export component App inherits Window {
     callback library-auto-pick();
     // A command for the engine, as its JSON line (rig::proto::Cmd).
     callback send(string);
+    // Typed commands whose string arguments come from runtime data (devices, samples, plugins),
+    // serialized in Rust (ui::wire_typed_cmds) so quotes or backslashes cannot break JSON.
+    callback send-midi-role(string, string);
+    callback send-midi-panic(string);
+    callback send-device-shape(string, string, int);
+    callback send-map-learn(string, string);
+    callback send-map-remove(string, int);
+    callback send-s4-pick(string);
+    callback send-s4-tab(string);
+    callback send-sample-source(string);
+    callback send-sample-edit(string);
+    callback send-sample-delete(string);
     callback choose-plugin(int, bool);
     callback page-shown(int);
     callback panel-set(int, float);
@@ -693,6 +705,9 @@ export component App inherits Window {
         root.samples-open = false;
         root.pedals-open = false;
         root.feedback-open = false;
+        root.updates-open = false;
+        root.upd-confirm = false;
+        root.help-open = false;
         root.fx-open = false;
         root.picker-open = false;
         root.picker-unit = -1;
@@ -703,6 +718,7 @@ export component App inherits Window {
         root.rename-open = false;
         root.touch-open = false;
         root.midi-open = false;
+        root.rig-dev = -1;
         root.wifi-open = false;
         root.wifi-pick = -1;
         if (!root.setups-busy) {
@@ -1832,8 +1848,8 @@ export component App inherits Window {
             x: lf.x;
             y: lf.y;
             width: 38px;
-            height: min(lf.height, root.layers.length * 80px + lf.viewport-y);
-            property <int> at: max(0, min(root.layers.length - 1, floor((self.pressed-y - lf.viewport-y) / 80px)));
+            height: min(lf.height, root.layers.length * 80px + lf.content-y);
+            property <int> at: max(0, min(root.layers.length - 1, floor((self.pressed-y - lf.content-y) / 80px)));
             mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none;
             moved => {
                 if (self.pressed) {
@@ -3363,7 +3379,7 @@ export component App inherits Window {
             width: 200px;
             label: "My presets ›";
             accent: Palette.amber;
-            clicked => { root.send("{\"cmd\":\"library\"}"); root.bank-tab = 1; root.bank-confirm = -1; root.picker-open = false; root.bank-open = true; }
+            clicked => { root.send("{\"cmd\":\"library\"}"); root.bank-tab = 1; root.bank-letter = ""; root.bank-page = 0; root.bank-confirm = -1; root.picker-open = false; root.bank-open = true; root.bank-refresh(); }
         }
         for p[i] in root.plugins: Pressable {
             x: 24px + Math.mod(i, 4) * 310px;
@@ -3929,7 +3945,7 @@ export component App inherits Window {
                     tone: Palette.edit;
                     enabled: d.present || r ? (j < 4 ? d.input : d.output) : false;
                     opacity: self.enabled ? 1 : 0.35;
-                    clicked => { root.send("{\"cmd\":\"midi_role\",\"device\":\"" + d.name + "\",\"role\":\"" + ["keys", "aux", "pedals", "controller", "sound", "clock"][j] + "\"}"); }
+                    clicked => { root.send-midi-role(d.name, ["keys", "aux", "pedals", "controller", "sound", "clock"][j]); }
                     Mono { y: 8px; width: parent.width; height: parent.height - 8px; horizontal-alignment: center; vertical-alignment: center; text: ["KEYS", "AUX", "PEDALS", "CTRL", "SOUND", "CLOCK"][j]; font-size: 13px; color: r ? Palette.text : Palette.muted; }
                 }
                 if d.output: Key {
@@ -3939,7 +3955,7 @@ export component App inherits Window {
                     height: Shape.floor;
                     enabled: d.present;
                     opacity: self.enabled ? 1 : 0.35;
-                    clicked => { root.send("{\"cmd\":\"midi_panic\",\"device\":\"" + d.name + "\"}"); }
+                    clicked => { root.send-midi-panic(d.name); }
                     Mono { y: 8px; width: parent.width; height: parent.height - 8px; horizontal-alignment: center; vertical-alignment: center; text: "PANIC"; font-size: 13px; color: Palette.act; }
                 }
             }
@@ -4009,7 +4025,7 @@ export component App inherits Window {
                     y: 190px;
                     width: 76px;
                     height: Shape.floor;
-                    clicked => { root.send("{\"cmd\":\"device_shape\",\"device\":\"" + d.name + "\",\"field\":\"transpose\",\"delta\":" + t + "}"); }
+                    clicked => { root.send-device-shape(d.name, "transpose", t); }
                     Mono { y: 6px; width: parent.width; height: parent.height - 6px; horizontal-alignment: center; vertical-alignment: center; text: ["OCT −", "−1", "+1", "OCT +"][j]; font-size: 13px; color: Palette.text; }
                 }
                 // Its size: the screen draws this keyboard for the sounds it plays.
@@ -4021,7 +4037,7 @@ export component App inherits Window {
                     height: Shape.floor;
                     on: d.size == n;
                     tone: Palette.edit;
-                    clicked => { root.send("{\"cmd\":\"device_shape\",\"device\":\"" + d.name + "\",\"field\":\"keys_set\",\"delta\":" + j + "}"); }
+                    clicked => { root.send-device-shape(d.name, "keys_set", j); }
                     Mono { y: 8px; width: parent.width; height: parent.height - 8px; horizontal-alignment: center; vertical-alignment: center; text: n == 0 ? "?" : n; font-size: 15px; color: d.size == n ? Palette.text : Palette.muted; }
                 }
                 Label { x: 24px; y: 314px; height: Shape.floor; vertical-alignment: center; text: "TOUCH"; }
@@ -4032,7 +4048,7 @@ export component App inherits Window {
                     height: Shape.floor;
                     on: d.touch == j;
                     tone: Palette.edit;
-                    clicked => { root.send("{\"cmd\":\"device_shape\",\"device\":\"" + d.name + "\",\"field\":\"touch_set\",\"delta\":" + j + "}"); }
+                    clicked => { root.send-device-shape(d.name, "touch_set", j); }
                     Mono { y: 8px; width: parent.width; height: parent.height - 8px; horizontal-alignment: center; vertical-alignment: center; text: t; font-size: 13px; color: d.touch == j ? Palette.text : Palette.muted; }
                 }
                 SectionLabel { x: 24px; y: 384px; width: 592px; text: "SUSTAIN PEDAL"; }
@@ -4043,7 +4059,7 @@ export component App inherits Window {
                     height: Shape.floor;
                     on: t.on;
                     tone: Palette.edit;
-                    clicked => { root.send("{\"cmd\":\"device_shape\",\"device\":\"" + d.name + "\",\"field\":\"" + t.f + "\"}"); }
+                    clicked => { root.send-device-shape(d.name, t.f, 0); }
                     Mono { y: 8px; width: parent.width; height: parent.height - 8px; horizontal-alignment: center; vertical-alignment: center; text: t.t; font-size: 13px; color: t.on ? Palette.text : Palette.muted; }
                 }
                 Text {
@@ -4071,7 +4087,7 @@ export component App inherits Window {
                     tone: Palette.edit;
                     enabled: d.clock;
                     opacity: self.enabled ? 1 : 0.35;
-                    clicked => { root.send("{\"cmd\":\"device_shape\",\"device\":\"" + d.name + "\",\"field\":\"transport\"}"); }
+                    clicked => { root.send-device-shape(d.name, "transport", 0); }
                     Mono { y: 8px; width: parent.width; height: parent.height - 8px; horizontal-alignment: center; vertical-alignment: center; text: "START / STOP"; font-size: 13px; color: d.transport ? Palette.text : Palette.muted; }
                 }
                 Text {
@@ -4105,7 +4121,7 @@ export component App inherits Window {
                     tone: Palette.edit;
                     enabled: d.present;
                     opacity: self.enabled ? 1 : 0.35;
-                    clicked => { root.send("{\"cmd\":\"map_learn\",\"device\":\"" + d.name + "\",\"target\":\"" + t.n + "\"}"); }
+                    clicked => { root.send-map-learn(d.name, t.n); }
                     Mono { y: 8px; width: parent.width; height: parent.height - 8px; horizontal-alignment: center; vertical-alignment: center; text: t.t; font-size: 13px; color: t.n == "panic" ? Palette.act : Palette.text; }
                 }
                 SectionLabel { x: 0; y: 446px; width: 616px; text: d.learning != "" ? "MOVE A CONTROL ON THE DEVICE…" : "LEARNED"; tone: d.learning != "" ? Palette.edit : Palette.label; }
@@ -4124,7 +4140,7 @@ export component App inherits Window {
                         y: 3px;
                         width: 120px;
                         height: Shape.floor;
-                        clicked => { root.send("{\"cmd\":\"map_remove\",\"device\":\"" + m.device + "\",\"row\":" + m.row + "}"); }
+                        clicked => { root.send-map-remove(m.device, m.row); }
                         Mono { y: 8px; width: parent.width; height: parent.height - 8px; horizontal-alignment: center; vertical-alignment: center; text: "REMOVE"; font-size: 13px; color: Palette.act; }
                     }
                 }
@@ -5482,7 +5498,7 @@ export component App inherits Window {
 
     // ---------------------------------------------------------------- edge swipes between pages
     // In from the right edge: the next page (Perform, Sound, Setlist); in from the left: back.
-    property <bool> edges-free: !root.engine-open && !root.library-open && !root.rename-open && !root.setups-open && !root.bank-open && !root.save-open && !root.mixer-open && !root.samples-open && !root.pedals-open && !root.fx-open && !root.picker-open && !root.presets-open && !root.touch-open;
+    out property <bool> edges-free: !root.engine-open && !root.library-open && !root.rename-open && !root.setups-open && !root.bank-open && !root.save-open && !root.mixer-open && !root.samples-open && !root.pedals-open && !root.fx-open && !root.picker-open && !root.presets-open && !root.touch-open && !root.updates-open && !root.feedback-open && !root.wifi-open && !root.midi-open && !root.store-open && !root.same-open && !root.help-open && !root.s4-open && !root.panel-open;
     if root.edges-free && !root.simple: Swipe {
         x: 0;
         y: 72px;
@@ -5533,8 +5549,8 @@ export component App inherits Window {
         set(p, v) => { root.panel-set(p, v); }
         reset(p) => { root.send("{\"cmd\":\"reset_param\",\"param\":" + p + "}"); }
         pick-cat(i) => { root.send("{\"cmd\":\"s4_cat\",\"index\":" + i + "}"); }
-        pick(id) => { root.send("{\"cmd\":\"s4_pick\",\"id\":\"" + id + "\"}"); }
-        tab-chosen(name) => { root.send("{\"cmd\":\"s4_tab\",\"tab\":\"" + name + "\"}"); }
+        pick(id) => { root.send-s4-pick(id); }
+        tab-chosen(name) => { root.send-s4-tab(name); }
         done => { root.send("{\"cmd\":\"panel\",\"tab\":null}"); }
     }
 
@@ -6118,6 +6134,9 @@ export component App inherits Window {
             drop-url: root.samples-drop;
             message: root.samples-message;
             send(line) => { root.send(line); }
+            sample-source(src) => { root.send-sample-source(src); }
+            sample-edit(id) => { root.send-sample-edit(id); }
+            sample-delete(id) => { root.send-sample-delete(id); }
         }
         Rectangle {
             x: (parent.width - 56px) / 2;

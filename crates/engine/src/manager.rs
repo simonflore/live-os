@@ -289,6 +289,7 @@ impl HostManager {
     pub fn assign(&mut self, slot: SlotId, spec: HostSpec) {
         if let Some(i) = self.index(slot) {
             self.slots[i].spec = spec;
+            self.slots[i].cpu = None;
             self.restart(slot);
         }
     }
@@ -334,6 +335,7 @@ impl HostManager {
             let m = &mut self.slots[i];
             kill_and_reap(&mut m.child);
             m.stopped = true;
+            m.cpu = None;
             let s = m.region.shared();
             s.generation.fetch_add(1, Ordering::AcqRel);
             s.misses_in_row.store(0, Ordering::Release);
@@ -574,12 +576,14 @@ impl HostManager {
     pub fn move_to(&mut self, slot: SlotId, cpu: usize) -> bool {
         let Some(old) = self.cpu(slot) else { return false };
         let Some(i) = self.index(slot) else { return false };
-        self.slots[i].cpu = Some(cpu);
         if old == cpu {
             return true;
         }
         let moved = self.pid(slot).is_some_and(|pid| common::rt::repin(pid, old, cpu));
-        self.note(i, &format!("moved from CPU {old} to CPU {cpu}{}", if moved { "" } else { " (for its next start)" }));
+        if moved {
+            self.slots[i].cpu = Some(cpu);
+        }
+        self.note(i, &format!("moved from CPU {old} to CPU {cpu}{}", if moved { "" } else { " (failed)" }));
         moved
     }
 
@@ -735,7 +739,8 @@ mod tests {
     }
 
     /// A host the balancer moved starts again on its new core, and the slot still counts as
-    /// running its spec (a brain starting again does not restart it).
+    /// running its spec (a brain starting again does not restart it). A failed `move_to` leaves
+    /// the tracked core unchanged, and `assign`/`release` clear the override.
     #[test]
     fn a_moved_host_keeps_its_core_across_a_restart() {
         let (mut m, dir) = manager("moved");
@@ -743,12 +748,23 @@ mod tests {
         let spec = HostSpec { plugin: PathBuf::from("/p/organ.so"), state: PluginState::default(), block: 64, rt: Some(hostlink::spec::RtSpec { cpu: Some(4), prio: 75 }) };
         m.assign(slot, spec.clone());
         assert_eq!(m.cpu(slot), Some(4));
-        m.move_to(slot, 6);
+        // Without a running child, repin fails and must not falsely update the tracked CPU.
+        assert!(!m.move_to(slot, 6));
+        assert_eq!(m.cpu(slot), Some(4));
+        // Once a move has succeeded, restart writes the new CPU while preserving the brain's spec.
+        m.slots[0].cpu = Some(6);
         assert_eq!(m.cpu(slot), Some(6));
         m.restart(slot);
         let written: HostSpec = serde_json::from_slice(&std::fs::read(HostManager::slot_file(&dir, slot, "json")).unwrap()).unwrap();
         assert_eq!(written.rt.unwrap().cpu, Some(6));
         assert_eq!(m.spec(slot), Some(&spec), "the slot's spec is the brain's, unchanged");
+        // Reassigning or releasing clears the moved CPU override.
+        m.assign(slot, spec.clone());
+        assert_eq!(m.cpu(slot), Some(4));
+        m.slots[0].cpu = Some(6);
+        m.release(slot);
+        assert_eq!(m.slots[0].cpu, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn push_ns(m: &HostManager, slot: SlotId, ns: u64) {

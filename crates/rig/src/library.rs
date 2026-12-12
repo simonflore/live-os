@@ -244,10 +244,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         let p = Preset { format: FORMAT, kind: Kind::Sound, name: "Pad".into(), notes: String::new(), tags: Vec::new(), from: String::new(), layers: vec![Layer::new("Pad")], scene_ii: false, fx: Default::default() };
         let f = save(&d, &p, false).unwrap();
-        // The new one cannot be written: a folder sits where its temporary file goes.
-        let mut tmp = f.file_name().unwrap().to_os_string();
-        tmp.push(format!(".tmp{}", std::process::id()));
-        std::fs::create_dir_all(f.with_file_name(tmp).join("in the way")).unwrap();
+        // The replace cannot be written: a folder (not empty) sits where the old one goes in the
+        // trash. Temporary names carry a counter since write_atomic got one, so the trash is the
+        // place a test can still block.
+        std::fs::create_dir_all(d.join("trash").join(Kind::Sound.folder()).join(f.file_name().unwrap()).join("in the way")).unwrap();
         let mut newer = p.clone();
         newer.layers[0].level_db = -6.0;
         assert!(save(&d, &newer, true).is_err());

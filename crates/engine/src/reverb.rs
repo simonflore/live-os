@@ -82,8 +82,10 @@ impl Reverb {
 
     /// Adds the wet sound of `in_*` (the summed sends) to `out_*`, scaled by `level`.
     pub fn process(&mut self, in_l: &[f32], in_r: &[f32], level: f32, out_l: &mut [f32], out_r: &mut [f32]) {
+        let n = in_l.len().min(in_r.len()).min(out_l.len()).min(out_r.len());
+        let level = if level.is_finite() { level } else { 0.0 };
         let (fb, damp) = (self.feedback, self.damp);
-        for i in 0..in_l.len() {
+        for i in 0..n {
             // `sane`: a NaN or an infinity on the sends would ring in the combs for good, and
             // reach the output even at level 0.
             let x = crate::mix::sane(in_l[i] + in_r[i]) * INPUT_GAIN;
@@ -155,5 +157,17 @@ mod tests {
         r.process(&z, &z, 1.0, &mut tl, &mut tr);
         assert!(l.iter().chain(&rr).chain(&tl).chain(&tr).all(|v| v.is_finite()), "no NaN or infinity leaves the reverb");
         assert!(tl[n - 4410..].iter().chain(&tr[n - 4410..]).all(|v| v.abs() < 1e-4), "silent again after 8 s");
+    }
+
+    #[test]
+    fn mismatched_slices_do_not_panic() {
+        let mut r = Reverb::new(44_100.0);
+        let in_l = [0.5; 32];
+        let in_r = [0.5; 12];
+        let mut out_l = [0.0; 8];
+        let mut out_r = [0.0; 24];
+        r.process(&in_l, &in_r, 1.0, &mut out_l, &mut out_r);
+        r.process(&in_l, &in_r, f32::NAN, &mut out_l, &mut out_r);
+        assert!(out_l.iter().chain(&out_r).all(|v| v.is_finite()));
     }
 }

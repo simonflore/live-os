@@ -94,6 +94,7 @@ fn worker(jobs: Receiver<Job>, news: Sender<News>, ctx: egui::Context) {
         let mut log = |l: &str| say(News::Log(l.to_string()));
         let result = match job {
             Job::Connect { host, password } => {
+                conn = None;
                 log(&format!("Connecting to {host}…"));
                 match ssh::Ssh::connect(&host, password.as_deref()) {
                     Ok(mut s) => match steps::probe(&mut s) {
@@ -149,6 +150,7 @@ struct App {
     jobs: Sender<Job>,
     news: Receiver<News>,
     host: String,
+    last_host: String,
     password: String,
     ask_password: bool,
     unit: Option<Unit>,
@@ -172,6 +174,7 @@ impl App {
             jobs,
             news,
             host: DEFAULT_HOST.into(),
+            last_host: DEFAULT_HOST.into(),
             password: String::new(),
             ask_password: false,
             unit: None,
@@ -235,7 +238,7 @@ impl eframe::App for App {
         self.take_news();
         // A package file dropped on the window.
         if let Some(p) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone())) {
-            match package::from_file(&p) {
+            match package::check_file(&p) {
                 Ok(_) => self.file = Some(p),
                 Err(e) => self.status = Err(e),
             }
@@ -255,7 +258,10 @@ impl eframe::App for App {
                 ui.label("On the MPC: Menu > Preferences > Enhancements, turn on Enable Enhancements and Developer Panel. Then hold SHIFT, press MENU and choose Developer. Your computer must be on the same Wi-Fi.");
                 ui.horizontal(|ui| {
                     ui.label("MPC address");
-                    ui.add_enabled(!self.busy, egui::TextEdit::singleline(&mut self.host).desired_width(190.0));
+                    if ui.add_enabled(!self.busy, egui::TextEdit::singleline(&mut self.host).desired_width(190.0)).changed() {
+                        self.ask_password = false;
+                        self.password.clear();
+                    }
                     if self.ask_password {
                         ui.label("Password");
                         ui.add_enabled(!self.busy, egui::TextEdit::singleline(&mut self.password).password(true).desired_width(110.0));
@@ -263,10 +269,16 @@ impl eframe::App for App {
                     let go = if connected { "Connect again" } else { "Connect" };
                     let clicked = if connected { ui.add_enabled(!self.busy, egui::Button::new(go)).clicked() } else { primary(ui, !self.busy && !self.host.trim().is_empty(), go) };
                     if clicked {
+                        let host = self.host.trim().to_string();
+                        if host != self.last_host {
+                            self.ask_password = false;
+                            self.password.clear();
+                            self.last_host = host.clone();
+                        }
                         let password = self.ask_password.then(|| self.password.clone());
                         self.unit = None;
                         self.latest = None;
-                        self.send(Job::Connect { host: self.host.trim().to_string(), password });
+                        self.send(Job::Connect { host, password });
                     }
                 });
                 match &self.unit {
@@ -341,11 +353,11 @@ impl eframe::App for App {
                                     self.confirm_remove = true;
                                 }
                             } else {
-                                if ui.button("Remove Live OS, keep my sounds").clicked() {
+                                if ui.add_enabled(!self.busy && installed, egui::Button::new("Remove Live OS, keep my sounds")).clicked() {
                                     self.confirm_remove = false;
                                     self.send(Job::Uninstall { all: false });
                                 }
-                                if ui.button("Remove everything").clicked() {
+                                if ui.add_enabled(!self.busy && installed, egui::Button::new("Remove everything")).clicked() {
                                     self.confirm_remove = false;
                                     self.send(Job::Uninstall { all: true });
                                 }

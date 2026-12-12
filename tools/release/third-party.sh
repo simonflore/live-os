@@ -8,6 +8,7 @@ set -eu
 cd "$(dirname "$0")/../.."
 OUT="${1:?usage: third-party.sh OUT [TARGET]}"
 TARGET="${2:-aarch64-unknown-linux-gnu}"
+trap 'rm -f "$OUT.meta.json"' EXIT
 cargo metadata --format-version 1 --locked --filter-platform "$TARGET" > "$OUT.meta.json"
 python3 - "$OUT.meta.json" "$OUT" <<'PY'
 import json, os, re, sys
@@ -53,4 +54,3 @@ if bad:
     print("third-party.sh: licences to check by hand:\n  " + "\n  ".join(bad), file=sys.stderr)
     sys.exit(1)
 PY
-rm -f "$OUT.meta.json"

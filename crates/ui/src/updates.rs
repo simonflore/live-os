@@ -65,9 +65,15 @@ pub fn why_off(current: &str, has_key: bool, has_feed: bool) -> Option<&'static 
     }
 }
 
+fn format_day_time(r: &str) -> String {
+    match (r.get(..10), r.get(11..16)) {
+        (Some(d), Some(t)) => format!("{d} {t} UTC"),
+        _ => r.to_string(),
+    }
+}
+
 fn day_time(secs: u64) -> String {
-    let r = common::reports::rfc3339(secs);
-    format!("{} {} UTC", &r[..10], &r[11..16])
+    format_day_time(&common::reports::rfc3339(secs))
 }
 
 /// The last update, as a line for Settings.
@@ -289,5 +295,15 @@ mod tests {
         std::fs::create_dir_all(d.join("live")).unwrap();
         assert_eq!(install(&d, &d.join("run")), Err("No update is downloaded.".into()));
         assert!(!d.join("run/live-update.sh").exists());
+    }
+
+    #[test]
+    fn malformed_timestamps_do_not_panic() {
+        assert_eq!(format_day_time("2026-12-10T09:03:19Z"), "2026-12-10 09:03 UTC");
+        assert_eq!(format_day_time(""), "");
+        assert_eq!(format_day_time("short"), "short");
+        assert_eq!(format_day_time("2026-12-10T09"), "2026-12-10T09");
+        // Multi-byte UTF-8 where byte indices 10 / 11 / 16 fall inside a char.
+        assert_eq!(format_day_time("éééééééééé"), "éééééééééé");
     }
 }

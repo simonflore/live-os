@@ -525,7 +525,7 @@ fn apply_chain(app: &App, v: &rig::proto::View) {
     let kinds: Vec<i32> = v.units.iter().map(|u| u.kind as i32).collect();
     app.set_fx_unit_kinds(keep(app.get_fx_unit_kinds(), kinds));
     let sel = v.units.get(v.section).filter(|u| u.kind != 0);
-    app.set_fx_unit_name(s(&sel.map(|u| TYPES[u.kind as usize].label.to_string()).unwrap_or_default()));
+    app.set_fx_unit_name(s(&sel.map(|u| TYPES[(u.kind as usize).min(TYPES.len() - 1)].label.to_string()).unwrap_or_default()));
     let types: Vec<usize> = v.units.iter().map(|u| u.kind as usize).collect();
     app.set_fx_free(rig::fxunits::free_unit(&types, &[]).map_or(-1, |u| u as i32));
     app.set_fx_unit(if sel.is_some() { v.section as i32 } else { -1 });
@@ -571,7 +571,10 @@ pub fn apply_sound(app: &App, v: Option<&rig::proto::View>) {
     let keys = sound::key_view(&v.layers, v.keybed_octave);
     app.set_key_count((keys.1 - keys.0) as i32 + 1);
     let k = v.keybed_octave as i32 * 12;
-    let (bed_lo, bed_hi) = ((sound::KEYBED_LO as i32 + k) as u8, (sound::KEYBED_HI as i32 + k) as u8);
+    let (bed_lo, bed_hi) = (
+        (sound::KEYBED_LO as i32 + k).clamp(0, 127) as u8,
+        (sound::KEYBED_HI as i32 + k).clamp(0, 127) as u8,
+    );
     app.set_keybed_from(sound::on_keys(bed_lo, keys));
     app.set_keybed_to(sound::on_keys(bed_hi, keys));
     app.set_keybed_text(s(&if v.keybed_octave == 0 { String::new() } else { format!("KEYS {} – {}", sound::note_name(bed_lo), sound::note_name(bed_hi)) }));
@@ -953,18 +956,51 @@ fn argb(c: u32) -> slint::Color {
     slint::Color::from_argb_u8((c >> 24) as u8, (c >> 16) as u8, (c >> 8) as u8, c as u8)
 }
 
+const MAX_SKIN_IMAGES: usize = 64;
+const MAX_PNG_DIM: u32 = 4096;
+const MAX_PNG_BYTES: usize = 64 * 1024 * 1024;
+
 fn skin_image(path: &std::path::Path) -> Option<slint::Image> {
-    IMAGES.with(|m| m.borrow_mut().entry(path.to_path_buf()).or_insert_with(|| load_png(path)).clone())
+    IMAGES.with(|m| {
+        let mut m = m.borrow_mut();
+        if let Some(img) = m.get(path) {
+            return img.clone();
+        }
+        if m.len() >= MAX_SKIN_IMAGES {
+            m.clear();
+        }
+        let img = load_png(path);
+        m.insert(path.to_path_buf(), img.clone());
+        img
+    })
 }
 
 /// A PNG of a skin as a Slint image (Slint's own loader is not built in: no image crate on the unit).
 pub fn load_png(path: &std::path::Path) -> Option<slint::Image> {
-    let mut dec = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).ok()?));
+    let mut limits = png::Limits::default();
+    limits.bytes = MAX_PNG_BYTES;
+    let mut dec = png::Decoder::new_with_limits(std::io::BufReader::new(std::fs::File::open(path).ok()?), limits);
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut r = dec.read_info().ok()?;
-    let mut buf = vec![0; r.output_buffer_size()?];
+    let (iw, ih) = (r.info().width, r.info().height);
+    if iw == 0 || ih == 0 || iw > MAX_PNG_DIM || ih > MAX_PNG_DIM {
+        return None;
+    }
+    let expected_info = (iw as usize).checked_mul(ih as usize)?.checked_mul(4)?;
+    if expected_info > MAX_PNG_BYTES {
+        return None;
+    }
+    let out_len = r.output_buffer_size()?;
+    if out_len > MAX_PNG_BYTES {
+        return None;
+    }
+    let mut buf = vec![0; out_len];
     let info = r.next_frame(&mut buf).ok()?;
     let (w, h) = (info.width, info.height);
+    if w == 0 || h == 0 || w > MAX_PNG_DIM || h > MAX_PNG_DIM {
+        return None;
+    }
+    let expected = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
     let px = &buf[..info.buffer_size()];
     let rgba: Vec<u8> = match info.color_type {
         png::ColorType::Rgba => px.to_vec(),
@@ -973,6 +1009,9 @@ pub fn load_png(path: &std::path::Path) -> Option<slint::Image> {
         png::ColorType::Grayscale => px.iter().flat_map(|&g| [g, g, g, 255]).collect(),
         png::ColorType::Indexed => return None, // EXPAND turns these into RGB(A)
     };
+    if rgba.len() != expected {
+        return None;
+    }
     let pb = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&rgba, w, h);
     Some(slint::Image::from_rgba8(pb))
 }
@@ -1550,6 +1589,56 @@ thread_local! {
     static EXTRA: RefCell<Option<Box<dyn Fn(&App)>>> = RefCell::new(None);
 }
 
+/// Wires the typed Slint command callbacks so runtime strings (MIDI device names, sample ids,
+/// plugin panel ids/tabs) are serialized as `rig::proto::Cmd` JSON and forwarded to `app.send`.
+pub fn wire_typed_cmds(app: &App) {
+    let emit = |weak: &slint::Weak<App>, cmd: &rig::proto::Cmd| {
+        if let (Some(a), Ok(json)) = (weak.upgrade(), serde_json::to_string(cmd)) {
+            a.invoke_send(json.into());
+        }
+    };
+    let w = app.as_weak();
+    app.on_send_midi_role(move |device, role| {
+        emit(&w, &rig::proto::Cmd::MidiRole { device: device.into(), role: role.into() });
+    });
+    let w = app.as_weak();
+    app.on_send_midi_panic(move |device| {
+        emit(&w, &rig::proto::Cmd::MidiPanic { device: device.into() });
+    });
+    let w = app.as_weak();
+    app.on_send_device_shape(move |device, field, delta| {
+        emit(&w, &rig::proto::Cmd::DeviceShape { device: device.into(), field: field.into(), delta });
+    });
+    let w = app.as_weak();
+    app.on_send_map_learn(move |device, target| {
+        emit(&w, &rig::proto::Cmd::MapLearn { device: device.into(), target: target.into() });
+    });
+    let w = app.as_weak();
+    app.on_send_map_remove(move |device, row| {
+        emit(&w, &rig::proto::Cmd::MapRemove { device: device.into(), row: row.max(0) as usize });
+    });
+    let w = app.as_weak();
+    app.on_send_s4_pick(move |id| {
+        emit(&w, &rig::proto::Cmd::S4Pick { id: id.into() });
+    });
+    let w = app.as_weak();
+    app.on_send_s4_tab(move |tab| {
+        emit(&w, &rig::proto::Cmd::S4Tab { tab: tab.into() });
+    });
+    let w = app.as_weak();
+    app.on_send_sample_source(move |source| {
+        emit(&w, &rig::proto::Cmd::Samples { op: rig::samples::SampleOp::Source { source: source.into() } });
+    });
+    let w = app.as_weak();
+    app.on_send_sample_edit(move |id| {
+        emit(&w, &rig::proto::Cmd::Samples { op: rig::samples::SampleOp::Edit { id: id.into() } });
+    });
+    let w = app.as_weak();
+    app.on_send_sample_delete(move |id| {
+        emit(&w, &rig::proto::Cmd::Samples { op: rig::samples::SampleOp::Delete { id: id.into() } });
+    });
+}
+
 fn render_with(
     stage: &Stage,
     page: Page,
@@ -1560,6 +1649,7 @@ fn render_with(
     let app = App::new()?;
     forget_last_view();
     help::wire(&app);
+    wire_typed_cmds(&app);
     app.set_sheet_anim(0); // headless: no time passes, so no animation
     let window = WINDOW.with(|cell| cell.borrow().clone()).ok_or(PlatformError::NoPlatform)?;
     window.set_size(PhysicalSize::new(LANDSCAPE_W, LANDSCAPE_H));
@@ -1630,6 +1720,7 @@ pub fn drag_sends(
     let app = App::new()?;
     forget_last_view();
     help::wire(&app);
+    wire_typed_cmds(&app);
     app.set_sheet_anim(0); // headless: no time passes, so no animation
     let window = WINDOW.with(|cell| cell.borrow().clone()).ok_or(PlatformError::NoPlatform)?;
     window.set_size(PhysicalSize::new(LANDSCAPE_W, LANDSCAPE_H));
@@ -1683,6 +1774,7 @@ pub fn taps_then<T>(
     let app = App::new()?;
     forget_last_view();
     help::wire(&app);
+    wire_typed_cmds(&app);
     app.set_sheet_anim(0);
     let window = WINDOW.with(|cell| cell.borrow().clone()).ok_or(PlatformError::NoPlatform)?;
     window.set_size(PhysicalSize::new(LANDSCAPE_W, LANDSCAPE_H));
@@ -2018,3 +2110,214 @@ mod layer_title_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod safety_tests {
+    use super::*;
+    use rig::proto::Cmd;
+    use rig::samples::SampleOp;
+
+    #[test]
+    fn typed_cmds_serialize_hostile_strings_as_valid_protocol_json() {
+        use_offscreen_platform();
+        let app = App::new().unwrap();
+        wire_typed_cmds(&app);
+        let sent = Rc::new(RefCell::new(Vec::<String>::new()));
+        let rec = sent.clone();
+        app.on_send(move |line| rec.borrow_mut().push(line.to_string()));
+
+        let hostile = "Stage \"Keys\" \\ \n\r\t },{\"cmd\":\"panic\"}";
+        app.invoke_send_midi_role(hostile.into(), "keys".into());
+        app.invoke_send_midi_panic(hostile.into());
+        app.invoke_send_device_shape(hostile.into(), "transpose".into(), -12);
+        app.invoke_send_map_learn(hostile.into(), "next_step".into());
+        app.invoke_send_map_remove(hostile.into(), 3);
+        app.invoke_send_s4_pick(hostile.into());
+        app.invoke_send_s4_tab(hostile.into());
+        app.invoke_send_sample_source(hostile.into());
+        app.invoke_send_sample_edit(hostile.into());
+        app.invoke_send_sample_delete(hostile.into());
+
+        let lines = sent.borrow();
+        let parsed: Vec<Cmd> = lines
+            .iter()
+            .map(|l| serde_json::from_str::<Cmd>(l).unwrap_or_else(|e| panic!("invalid JSON {l:?}: {e}")))
+            .collect();
+        let h = hostile.to_string();
+        assert_eq!(
+            parsed,
+            vec![
+                Cmd::MidiRole { device: h.clone(), role: "keys".into() },
+                Cmd::MidiPanic { device: h.clone() },
+                Cmd::DeviceShape { device: h.clone(), field: "transpose".into(), delta: -12 },
+                Cmd::MapLearn { device: h.clone(), target: "next_step".into() },
+                Cmd::MapRemove { device: h.clone(), row: 3 },
+                Cmd::S4Pick { id: h.clone() },
+                Cmd::S4Tab { tab: h.clone() },
+                Cmd::Samples { op: SampleOp::Source { source: h.clone() } },
+                Cmd::Samples { op: SampleOp::Edit { id: h.clone() } },
+                Cmd::Samples { op: SampleOp::Delete { id: h } },
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_chain_clamps_out_of_range_fx_unit_kind() {
+        use_offscreen_platform();
+        let app = App::new().unwrap();
+        let mut v = sound::demo_view();
+        v.editing_rack = Some(0);
+        v.section = 0;
+        v.units = vec![rig::proto::UnitView { kind: u16::MAX, on: true }; rig::fxunits::UNITS];
+        apply_sound(&app, Some(&v));
+        assert_eq!(app.get_fx_unit_name().as_str(), rig::fxunits::TYPES.last().unwrap().label);
+    }
+
+    #[test]
+    fn apply_sound_clamps_extreme_keybed_octave() {
+        use_offscreen_platform();
+        let app = App::new().unwrap();
+        let mut v = sound::demo_view();
+        v.keybed_octave = -5;
+        apply_sound(&app, Some(&v));
+        assert_eq!(app.get_keybed_text().as_str(), "KEYS C-1 – C1");
+        assert!(app.get_keybed_from() <= app.get_keybed_to());
+
+        v.keybed_octave = 5;
+        apply_sound(&app, Some(&v));
+        assert_eq!(app.get_keybed_text().as_str(), "KEYS C8 – G9");
+        assert!(app.get_keybed_from() <= app.get_keybed_to());
+    }
+
+    #[test]
+    fn load_png_rejects_oversized_dimensions_and_skin_cache_is_bounded() {
+        let dir = std::env::temp_dir().join(format!("ui-png-safety-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Craft a minimal PNG claiming 4097x4097 (exceeds MAX_PNG_DIM = 4096).
+        let bomb = dir.join("bomb.png");
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&bomb).unwrap();
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+            let mut ihdr = Vec::new();
+            ihdr.extend_from_slice(&(MAX_PNG_DIM + 1).to_be_bytes());
+            ihdr.extend_from_slice(&(MAX_PNG_DIM + 1).to_be_bytes());
+            ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+            // Minimal chunk helper (length + type + data + CRC32).
+            let crc = |kind: &[u8; 4], data: &[u8]| -> u32 {
+                let mut c = 0xffff_ffffu32;
+                for &b in kind.iter().chain(data.iter()) {
+                    c ^= b as u32;
+                    for _ in 0..8 {
+                        c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+                    }
+                }
+                !c
+            };
+            let push_chunk = |out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]| {
+                out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                out.extend_from_slice(kind);
+                out.extend_from_slice(data);
+                out.extend_from_slice(&crc(kind, data).to_be_bytes());
+            };
+            push_chunk(&mut bytes, b"IHDR", &ihdr);
+            push_chunk(&mut bytes, b"IDAT", &[]);
+            push_chunk(&mut bytes, b"IEND", &[]);
+            f.write_all(&bytes).unwrap();
+        }
+        assert!(load_png(&bomb).is_none(), "oversized PNG must be rejected");
+
+        // A valid small PNG still loads cleanly.
+        let ok = dir.join("ok.png");
+        {
+            let f = std::fs::File::create(&ok).unwrap();
+            let mut enc = png::Encoder::new(f, 2, 2);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[255; 16]).unwrap();
+        }
+        assert!(load_png(&ok).is_some(), "valid small PNG must load");
+
+        // The IMAGES cache never grows past MAX_SKIN_IMAGES.
+        IMAGES.with(|m| m.borrow_mut().clear());
+        for i in 0..(MAX_SKIN_IMAGES + 10) {
+            let _ = skin_image(&dir.join(format!("missing-{i}.png")));
+        }
+        let len = IMAGES.with(|m| m.borrow().len());
+        assert!(len <= MAX_SKIN_IMAGES, "skin image cache grew to {len} > {MAX_SKIN_IMAGES}");
+        IMAGES.with(|m| m.borrow_mut().clear());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_all_resets_updates_help_and_rig_dev() {
+        use_offscreen_platform();
+        let app = App::new().unwrap();
+        app.set_updates_open(true);
+        app.set_upd_confirm(true);
+        app.set_help_open(true);
+        app.set_midi_open(true);
+        app.set_rig_dev(2);
+        app.invoke_close_all();
+        assert!(!app.get_updates_open());
+        assert!(!app.get_upd_confirm());
+        assert!(!app.get_help_open());
+        assert!(!app.get_midi_open());
+        assert_eq!(app.get_rig_dev(), -1);
+    }
+
+    #[test]
+    fn edges_free_blocks_swipes_for_every_open_sheet() {
+        use_offscreen_platform();
+        let app = App::new().unwrap();
+        assert!(app.get_edges_free());
+        let cases: Vec<(&str, Box<dyn Fn(&App, bool)>)> = vec![
+            ("updates-open", Box::new(|a, v| a.set_updates_open(v))),
+            ("feedback-open", Box::new(|a, v| a.set_feedback_open(v))),
+            ("wifi-open", Box::new(|a, v| a.set_wifi_open(v))),
+            ("midi-open", Box::new(|a, v| a.set_midi_open(v))),
+            ("store-open", Box::new(|a, v| a.set_store_open(v))),
+            ("same-open", Box::new(|a, v| a.set_same_open(v))),
+            ("help-open", Box::new(|a, v| a.set_help_open(v))),
+            ("s4-open", Box::new(|a, v| a.set_s4_open(v))),
+            ("panel-open", Box::new(|a, v| a.set_panel_open(v))),
+        ];
+        for (name, set) in cases {
+            set(&app, true);
+            assert!(!app.get_edges_free(), "edges-free must be false when {name} is open");
+            set(&app, false);
+            assert!(app.get_edges_free(), "edges-free must return to true after closing {name}");
+        }
+    }
+
+    #[test]
+    fn picker_my_presets_resets_letter_page_and_refreshes() {
+        let mut st = Stage::new(demo::demo_set(), Source::Cached, Position::start());
+        st.sound = Some(sound::demo_view());
+        let refreshed = Rc::new(RefCell::new(0usize));
+        let r = refreshed.clone();
+        let (state, _) = taps_then(
+            &st,
+            Page::Sound,
+            move |app| {
+                let r = r.clone();
+                app.on_bank_refresh(move || *r.borrow_mut() += 1);
+                app.set_bank_letter("Z".into());
+                app.set_bank_page(3);
+                app.set_picker_replace(false);
+                app.set_picker_open(true);
+            },
+            |_, _| {},
+            &[(618.0, 118.0)],
+            |app| (app.get_picker_open(), app.get_bank_open(), app.get_bank_tab(), app.get_bank_letter().to_string(), app.get_bank_page()),
+        )
+        .unwrap();
+        assert_eq!(state, (false, true, 1, String::new(), 0));
+        assert_eq!(*refreshed.borrow(), 1, "bank-refresh must be called when opening My presets from picker");
+    }
+}
+

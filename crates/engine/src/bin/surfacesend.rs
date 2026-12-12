@@ -120,7 +120,11 @@ fn run(script: &str, public: &str, private: &str, log: Option<&str>) -> Result<(
                 let end = Instant::now() + *d;
                 while Instant::now() < end {
                     heartbeat(&mut pubp)?;
-                    std::thread::sleep((end - Instant::now()).min(Duration::from_millis(50)));
+                    let rem = end.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    std::thread::sleep(rem.min(Duration::from_millis(50)));
                 }
             }
         }

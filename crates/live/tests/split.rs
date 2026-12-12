@@ -223,7 +223,13 @@ fn a_sound_that_plays_keeps_its_host_through_a_brain_restart() {
     screen.send(&Cmd::AddLayer { plugin: "Test".into() });
     screen.until(Duration::from_secs(20), "the sound is in", |v| v.layers.len() == 1 && !v.message.contains("Loading"));
     screen.send(&Cmd::Save);
-    wait_for(Duration::from_secs(10), "the song's sounds are written", || std::fs::read_dir(rig.dir.join("sounds")).ok().and_then(|d| (d.flatten().count() > 0).then_some(())));
+    wait_for(Duration::from_secs(10), "the song's sounds are written", || {
+        std::fs::read_dir(rig.dir.join("sounds")).ok().and_then(|d| {
+            d.flatten()
+                .any(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json"))
+                .then_some(())
+        })
+    });
     let (brains, hosts) = wait_for(Duration::from_secs(5), "a brain and a host", || Some(rig.children()).filter(|(b, h)| b.len() == 1 && h.len() == 1));
 
     kill(brains[0]);

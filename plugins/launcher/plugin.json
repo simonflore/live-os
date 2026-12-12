@@ -1,0 +1,15 @@
+{
+  "name": "Live OS Launcher",
+  "manufacturer": "Live OS",
+  "version": "0.1.0",
+  "format": "vst2",
+  "kind": "instrument",
+  "uid": "LvLn",
+  "numInputs": 0,
+  "numOutputs": 2,
+  "category": "Utility",
+  "file64": "VST/live-os-launcher-arm64.so",
+  "description": "Installs, starts, updates and removes Live OS from the MPC's own screen. Makes no sound.",
+  "author": "Gigmeister",
+  "license": "GPL-3.0-or-later"
+}
