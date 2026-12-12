@@ -1,0 +1,3 @@
+# The stock MPC apps Live OS was tested on (stock-check.sh): <md5 of /usr/bin/MPC> <MPC OS version> <model>.
+# Add a line only after a device report on that version (first start, normal use, back to stock, uninstall).
+b24b7955d904a5779059287e4793ea0f 3.10.1 MPC Key 37 G2

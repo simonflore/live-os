@@ -15,7 +15,7 @@ use crate::feed::Manifest;
 use crate::state::Layout;
 
 /// Files a package must hold to be installable.
-pub const REQUIRED: &[&str] = &["install.sh", "VERSION", "SHA256SUMS", "bin/superd", "bin/lived", "bin/mpc-ui", "live/live-start.sh", "live/live-update.sh"];
+pub const REQUIRED: &[&str] = &["install.sh", "VERSION", "SHA256SUMS", "bin/superd", "bin/lived", "bin/mpc-ui", "live/live-start.sh", "live/live-update.sh", "live/stock-check.sh", "live/stock-firmware"];
 
 /// Unpacks `package` (already checked against `m`) and marks it ready.
 pub fn unpack(package: &Path, m: &Manifest, layout: &Layout) -> Result<PathBuf, String> {

@@ -1,6 +1,6 @@
 # Installing Live OS
 
-Status: 2026-12-11. Rewritten for testers who have never used a terminal; updates over Wi-Fi and the Live OS Installer app added; no 15-minute timer on start.
+Status: 2026-12-11. Live OS checks the MPC OS version before it starts. Rewritten for testers who have never used a terminal; updates over Wi-Fi and the Live OS Installer app added; no 15-minute timer on start.
 
 Live OS runs on an MPC Key 37 G2 in place of the normal MPC app. It is copied into the MPC's internal
 storage and runs from memory. Nothing on the MPC is replaced: restart the MPC and the normal MPC app is
@@ -31,7 +31,8 @@ what you should see.
 
 ## Before you start
 
-- **An MPC Key 37 G2** on MPC OS 3.10.1. Other models are untested and will not work properly.
+- **An MPC Key 37 G2** on MPC OS 3.10.1. Other models are untested and will not work properly. Live OS
+  checks the MPC's software before it starts and does not start on a version it was not tested on.
 - **A Mac, or a Windows 10 or 11 PC**, on the same Wi-Fi network as the MPC.
 - **The package**, `live-os-<version>-aarch64.tar.gz`, downloaded to your computer's Downloads folder.
   Leave it packed: don't double-click it.
@@ -114,6 +115,7 @@ Live OS plays the plugins in the MPC's *VST2 Plugins* folder, the same ones the 
 | *No such file or directory* after `scp` | The package is not in Downloads, or the version in the line doesn't match the file name. |
 | *WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED* | Happens after an MPC update. Paste `ssh-keygen -R mpc-key-37.local` (or the IP address), then try again. |
 | *install.sh: not an arm64 MPC* or *no stock MPC app* | The line ran on your computer, not on the MPC. Copy the whole line, starting with `ssh`. |
+| *is not a version Live OS was tested on* | Your MPC runs another MPC OS version (an update, say). Nothing changed and the MPC app keeps running. Look for a newer Live OS, or report it (below). |
 | The screen stays dark for more than 30 seconds | Hold SHIFT + MENU for 2 seconds, or restart the MPC, then report it (below). |
 | No sound | Check the volume and the headphones. Then try safe mode: SHIFT + STOP for 2 seconds. |
 

@@ -39,6 +39,7 @@ for b in "$HERE"/bin/*; do
     mv "$LIVE/bin/.$n.new" "$LIVE/bin/$n"
 done
 cp "$HERE"/live/live-start.sh "$HERE"/live/live-stop.sh "$HERE"/live/live-update.sh "$HERE"/live/live.conf.example "$LIVE/"
+cp "$HERE"/live/stock-check.sh "$HERE"/live/stock-firmware "$LIVE/"
 # Where crash reports and feedback go, if the package has it (docs/reporting.md).
 [ ! -f "$HERE/live/report.dsn" ] || cp "$HERE/live/report.dsn" "$LIVE/"
 cp "$HERE/uninstall.sh" "$HERE/VERSION" "$LIVE/"
@@ -53,5 +54,7 @@ if [ "$add_plugin" = 1 ]; then
     cp -R "$HERE/plugins/Basic Keys" "/storage/VST2 Plugins/Live OS - VST - Basic Keys"
 fi
 "$LIVE/bin/superd" "$LIVE/live.conf" --check
+# Said now rather than at the first start: on an MPC OS Live OS was not tested on, it will not start.
+sh "$LIVE/stock-check.sh" "$LIVE/stock-firmware" || echo "install.sh: installed, but Live OS will not start on this MPC OS (above)." >&2
 echo "installed Live OS $(cat "$HERE/VERSION") in $ROOT"
 echo "start: sh $LIVE/live-start.sh   (SHIFT + MENU for 2 s, or a restart, brings the stock app back)"

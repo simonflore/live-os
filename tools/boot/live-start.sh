@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Gigmeister
 # Runs on the MPC, as root. Starts the live system:
+#   0. checks the stock MPC app is a version Live OS was tested on (stock-check.sh); if not, stops
+#      here and the MPC app keeps running,
 #   1. copies the binaries from /storage/mpc-live-os/live/bin to tmpfs (/run/mpc-live/bin),
 #   2. runs each program in live/pre-start.d (a one-time file rewrite, say), then
 #      checks live.conf with `superd --check` (nothing stops if the config is wrong),
@@ -23,6 +25,8 @@ if systemctl is-active -q mpc-live; then
     echo "mpc-live is already running"
     exit 0
 fi
+# Only on an MPC OS we tested (Open MPC's Alt OS rule): before anything runs or stops.
+sh "$LIVE/stock-check.sh" "$LIVE/stock-firmware"
 # An update cut short (the power went while it installed): the version before it goes back first
 # (live-update.sh, docs/updates.md). Not while an update itself starts the new version.
 if [ -z "${LIVEOS_UPDATING:-}" ] && [ -f /storage/mpc-live-os/update/installing ] && [ -f "$LIVE/live-update.sh" ]; then
