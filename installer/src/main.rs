@@ -249,7 +249,7 @@ impl eframe::App for App {
                 ui.label(egui::RichText::new(format!("INSTALLER {}", env!("CARGO_PKG_VERSION"))).size(13.0).weak());
             });
             ui.heading("Put Live OS on your MPC");
-            ui.label("For the MPC Key 37 G2. Restart the MPC at any time and the normal MPC app is back.");
+            ui.label("Made for the MPC Key 37 G2; other Gen 2 models are untested. Restart the MPC at any time and the normal MPC app is back.");
             ui.add_space(12.0);
 
             let connected = self.unit.is_some();

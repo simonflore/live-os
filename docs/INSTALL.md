@@ -57,7 +57,8 @@ what you should see.
 
 ## Before you start
 
-- **An MPC Key 37 G2** on MPC OS 3.10.1. Other models are untested and will not work properly. Live OS
+- **An MPC Key 37 G2** on MPC OS 3.10.1. Other Gen 2 models (One G2, Live III, XL) install and start but
+  are untested: buttons may do the wrong thing, and a USB keyboard plays the sounds (`docs/OTHER-MODELS.md`). Live OS
   checks the MPC's software before it starts and does not start on a version it was not tested on.
 - **A Mac, or a Windows 10 or 11 PC**, on the same Wi-Fi network as the MPC.
 - **The package**, `live-os-<version>-aarch64.tar.gz`, downloaded to your computer's Downloads folder.

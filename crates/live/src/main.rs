@@ -72,6 +72,8 @@ use shared::*;
 use engine_link::*;
 use live::combos::EXIT_SAFE_MODE;
 
+/// The MPC keybed's channel on the surface port (16; `engine::controls`): pads playing notes come on it too.
+const KEYBED_CH: u8 = 0x0F;
 const SAMPLE_RATE: u32 = 44100;
 const MIDI_CPU: usize = 3;
 const MIDI_PRIO: i32 = 70;
@@ -128,13 +130,17 @@ fn main() -> ExitCode {
         argv.remove(0);
         PathBuf::from(argv.remove(0))
     });
-    let args = match parse(&argv) {
+    let mut args = match parse(&argv) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("lived: {e}");
             return ExitCode::from(3);
         }
     };
+    // The surface by name on any Gen 2 model (`common::device`): hw:SURFACE or the Key 37's hw:M37.
+    for d in args.midi_in.iter_mut().chain(&mut args.surface_out).chain(&mut args.din_in).chain(&mut args.din_out) {
+        *d = common::device::resolve_here(d);
+    }
     common::panic::abort_unless_caught(&["brain"]);
     if let Some(base) = brain_of {
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
@@ -191,18 +197,47 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
     let _ = std::fs::write("/proc/self/oom_score_adj", "-900");
     eprintln!("lived: MAIN VOLUME starts at {volume_start}{}", if saved_volume.is_some() { " (kept)" } else { " (nothing kept)" });
 
-    let midi_ports: Vec<(String, MidiIn)> =
-        args.midi_in.iter().map(|d| at_start(d, MidiIn::open).map(|m| (d.clone(), m))).collect::<Result<_, _>>()?;
+    // On the Key 37 a surface that does not open ends the run (superd starts it again). On a
+    // model nobody has tried, Live OS plays on without it: touch, USB and DIN keyboards still work.
+    let model = common::device::Model::read();
+    if let Some(note) = model.untested_note() {
+        eprintln!("lived: {note}");
+    }
+    fn optional<T>(r: Result<T, String>, tested: bool) -> Result<Option<T>, String> {
+        match r {
+            Ok(v) => Ok(Some(v)),
+            Err(e) if !tested => {
+                eprintln!("lived: {e} (going on without it on this model)");
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+    let tested = model.tested();
+    // On the Key 37 a port may still be appearing, so it is waited for (`START_WAIT`). On another
+    // model a port that is not there now is most likely never there: one try, so a missing
+    // surface doesn't eat superd's startup limit (45 s) over four ports and end in safe mode.
+    fn open_port<T>(dev: &str, tested: bool, open: impl Fn(&str) -> Result<T, String>) -> Result<T, String> {
+        if tested { at_start(dev, open) } else { open(dev).map_err(|e| format!("{dev}: {e}")) }
+    }
+    let mut midi_ports: Vec<(String, MidiIn)> = Vec::new();
+    for d in &args.midi_in {
+        if let Some(m) = optional(open_port(d, tested, MidiIn::open), tested)? {
+            midi_ports.push((d.clone(), m));
+        }
+    }
     let leds: &'static LedRing = &sh.leds;
     if let Some(dev) = &args.surface_out {
-        let mut public = at_start(dev, MidiOut::open)?;
-        let private = at_start(&private_of(dev), MidiOut::open)?;
-        for w in engine::surface::STARTUP {
-            public.send(w).map_err(|e| format!("{dev}: {e}"))?;
-            std::thread::sleep(Duration::from_millis(3));
+        let both = open_port(dev, tested, MidiOut::open).and_then(|p| Ok((p, open_port(&private_of(dev), tested, MidiOut::open)?)));
+        let opened = optional(both, tested)?;
+        if let Some((mut public, private)) = opened {
+            for w in engine::surface::STARTUP {
+                public.send(w).map_err(|e| format!("{dev}: {e}"))?;
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            let dev = dev.clone();
+            std::thread::spawn(move || surface_out_thread(dev, public, private, leds));
         }
-        let dev = dev.clone();
-        std::thread::spawn(move || surface_out_thread(dev, public, private, leds));
     }
     // MIDI IN on DIN (its footswitch): every message is logged at first, so what the
     // footswitch sends can be read from the journal and given to --next-din.
@@ -411,7 +446,8 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
     };
     for (dev, port) in midi_ports {
         let (ring, rt_on) = (inputs.producer(), args.rt);
-        std::thread::spawn(move || midi_thread(dev, port, ring, rt_on));
+        let unmapped = if tested { 0 } else { 500 };
+        std::thread::spawn(move || midi_thread(dev, port, ring, rt_on, unmapped));
     }
     if let Some(path) = std::env::var_os(HEARTBEAT_ENV).filter(|p| !p.is_empty()) {
         let path = PathBuf::from(path);
@@ -613,6 +649,7 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
                     }
                 }
                 ToRender::Pads(code) => pad_router.role = live::pads::PadRole::from_code(code),
+                ToRender::PadLayout(l) => pad_router.layout = l,
                 ToRender::PadHit { pad, velocity } => sampler.hit(pad as usize, velocity),
                 ToRender::Exit(code) => {
                     if exit_code == 0 {
@@ -624,6 +661,26 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
         }
         // The setting may have changed since the last block (the brain writes it).
         footswitch.set_reversed(sh.footswitch_reversed.load(Ordering::Relaxed));
+        // A message on the MPC keys' path (the keybed after its octave move, or a pad playing
+        // notes): the keys-down meter, the layers, learning a split, the brain's controls.
+        macro_rules! keys_play {
+            ($m:expr) => {{
+                let m: [u8; 3] = $m;
+                if keys_down.note(m) {
+                    store_keys(&meters.keys, keys_down.bits());
+                }
+                // Standing in for the aux keyboard, they come as it (`ToRender::KeybedAs`).
+                let (from, d) = keybed_from(m, keybed_as);
+                router.route(d, &mut |i, d| send_from(&mut engine, &slots, &mut zones, &mut mo, i, d, from));
+                let kind = m[0] & 0xF0;
+                if kind == 0x90 && m[2] > 0 {
+                    from_render.push_leaving(FromRender::Key(m[1]), FLOOD_RESERVE);
+                }
+                if (kind == 0xB0 && m[1] == 1) || kind == 0xD0 {
+                    from_render.push_leaving(FromRender::Control(m), FLOOD_RESERVE);
+                }
+            }};
+        }
         while let Some(e) = inputs.pop() {
             match e {
                 Event::Keys(m) if footswitch.is_mine(m) => match footswitch.on_msg(m, frame) {
@@ -636,19 +693,7 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
                     // The keybed's octave move first: zones, learning and MIDI OUT see the note
                     // it plays now.
                     let Some(m) = keybed.apply(m) else { continue };
-                    if keys_down.note(m) {
-                        store_keys(&meters.keys, keys_down.bits());
-                    }
-                    // Standing in for the aux keyboard, they come as it (`ToRender::KeybedAs`).
-                    let (from, d) = keybed_from(m, keybed_as);
-                    router.route(d, &mut |i, d| send_from(&mut engine, &slots, &mut zones, &mut mo, i, d, from));
-                    let kind = m[0] & 0xF0;
-                    if kind == 0x90 && m[2] > 0 {
-                        from_render.push_leaving(FromRender::Key(m[1]), FLOOD_RESERVE);
-                    }
-                    if (kind == 0xB0 && m[1] == 1) || kind == 0xD0 {
-                        from_render.push_leaving(FromRender::Control(m), FLOOD_RESERVE);
-                    }
+                    keys_play!(m);
                 }
                 Event::Button { button, down } => {
                     if let (true, Some(b)) = (down, [Button::BankA, Button::BankB, Button::BankC, Button::BankD].iter().position(|&x| x == button)) {
@@ -710,8 +755,29 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
                     live::pads::PadAction::Tap { pad, velocity } => {
                         from_render.push(FromRender::Tap { pad, velocity, at: sampler.preview_pos() });
                     }
+                    // Pads playing notes: on the keys' path as the keybed's channel (no octave
+                    // move: the banks are the pads' octaves, as in MPC OS).
+                    live::pads::PadAction::Notes { pad, notes, velocity } => {
+                        for &note in notes.as_slice() {
+                            keys_play!([0x90 | KEYBED_CH, note, velocity]);
+                        }
+                        // A press may wait for room; a release may not, or its light stays on.
+                        if velocity > 0 {
+                            from_render.push_leaving(FromRender::NotePad { pad, down: true }, FLOOD_RESERVE);
+                        } else {
+                            from_render.push(FromRender::NotePad { pad, down: false });
+                        }
+                    }
+                    live::pads::PadAction::Silent => {}
                 },
-                Event::PadPressure { .. } => {}
+                // A pad's pressure: polyphonic aftertouch on its note, as MPC OS's pads send.
+                Event::PadPressure { pad, value } => {
+                    if let Some(notes) = pad_router.pressure(pad) {
+                        for &note in notes.as_slice() {
+                            keys_play!([0xA0 | KEYBED_CH, note, value]);
+                        }
+                    }
+                }
                 Event::Knob { knob, delta } => {
                     from_render.push_leaving(FromRender::Knob { knob, delta }, FLOOD_RESERVE);
                 }

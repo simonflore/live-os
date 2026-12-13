@@ -136,19 +136,43 @@ pub struct Playback {
     periods: usize,
     channels: usize,
     silence: Vec<i32>,
+    /// A stereo period spread over a device with more than two channels (`spread`).
+    wide: Vec<i32>,
     xruns: u64,
 }
 
 // The handle is used from one thread at a time.
 unsafe impl Send for Playback {}
 
+/// A stereo period (`block` frames, L R interleaved) onto the first two of `channels`, the rest
+/// silent. Ours (2026-12-13): a Gen 2 model whose codec takes only 4 or 8 channels (not seen; the
+/// Key 37's takes 2) still plays its main mix on outputs 1-2.
+pub fn spread(stereo: &[i32], channels: usize, out: &mut [i32]) {
+    out.fill(0);
+    for (f, lr) in stereo.chunks_exact(2).enumerate() {
+        out[f * channels] = lr[0];
+        out[f * channels + 1] = lr[1];
+    }
+}
+
 impl Playback {
+    /// Stereo; on a device that does not take two channels, its nearest count, with the mix on
+    /// the first two (`write` takes stereo either way).
     pub fn open(device: &str, block: usize, periods: usize) -> Result<Playback, String> {
-        Playback::open_channels(device, 2, block, periods)
+        Playback::open_with(device, None, block, periods)
     }
 
-    /// As `open`, with `channels` interleaved channels (the USB gadget has 24).
+    /// As `open`, with exactly `channels` interleaved channels (the USB gadget has 24).
     pub fn open_channels(device: &str, channels: usize, block: usize, periods: usize) -> Result<Playback, String> {
+        Playback::open_with(device, Some(channels), block, periods)
+    }
+
+    /// The channels the device plays.
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
+    fn open_with(device: &str, exact: Option<usize>, block: usize, periods: usize) -> Result<Playback, String> {
         let l = lib()?;
         let name = CString::new(device).map_err(|_| "device name has a NUL".to_string())?;
         unsafe {
@@ -163,11 +187,19 @@ impl Playback {
                 (l.pcm_close)(pcm);
                 return Err(err(l, &format!("{device}: hw_params_malloc"), rc));
             }
+            let mut ch: c_uint = exact.unwrap_or(2) as c_uint;
             let steps: [(&str, c_int); 7] = [
                 ("hw_params_any", (l.hw_any)(pcm, hp)),
                 ("access RW interleaved", (l.hw_set_access)(pcm, hp, SND_PCM_ACCESS_RW_INTERLEAVED)),
                 ("format S32_LE", (l.hw_set_format)(pcm, hp, SND_PCM_FORMAT_S32_LE)),
-                ("channels", (l.hw_set_channels)(pcm, hp, channels as c_uint)),
+                (
+                    "channels",
+                    match exact {
+                        Some(_) => (l.hw_set_channels)(pcm, hp, ch),
+                        None if (l.hw_test_channels)(pcm, hp, 2) == 0 => (l.hw_set_channels)(pcm, hp, 2),
+                        None => (l.hw_set_channels_near)(pcm, hp, &mut ch),
+                    },
+                ),
                 ("44100 Hz", (l.hw_set_rate)(pcm, hp, 44100, 0)),
                 ("period size", (l.hw_set_period_size)(pcm, hp, block as c_ulong, 0)),
                 ("buffer size", (l.hw_set_buffer_size)(pcm, hp, (block * periods) as c_ulong)),
@@ -183,7 +215,16 @@ impl Playback {
                 (l.pcm_close)(pcm);
                 return Err(err(l, &format!("{device}: hw_params"), rc));
             }
-            let mut p = Playback { pcm, block, periods, channels, silence: vec![0; block * channels], xruns: 0 };
+            if ch < 2 {
+                (l.pcm_close)(pcm);
+                return Err(format!("{device}: plays {ch} channel(s); Live OS needs at least 2"));
+            }
+            let channels = ch as usize;
+            if exact.is_none() && channels != 2 {
+                eprintln!("{device}: takes {channels} channels, not 2: the mix plays on the first two");
+            }
+            let wide = if channels > 2 && exact.is_none() { vec![0; block * channels] } else { Vec::new() };
+            let mut p = Playback { pcm, block, periods, channels, silence: vec![0; block * channels], wide, xruns: 0 };
             p.prefill()?;
             Ok(p)
         }
@@ -226,7 +267,16 @@ impl Playback {
 
     /// Writes one period (channels × block interleaved samples). An underrun is counted, the device
     /// re-prepared and refilled with silence; the period is then written again.
+    /// On a device opened by `open` with more than two channels, `frames` is stereo and goes to
+    /// the first two.
     pub fn write(&mut self, frames: &[i32]) -> Result<(), String> {
+        if !self.wide.is_empty() && frames.len() == self.block * 2 {
+            let mut wide = std::mem::take(&mut self.wide);
+            spread(frames, self.channels, &mut wide);
+            let r = self.write(&wide);
+            self.wide = wide;
+            return r;
+        }
         let expected = self.block * self.channels;
         if frames.len() != expected {
             return Err(format!("playback write: got {} samples, expected {expected}", frames.len()));
@@ -626,6 +676,13 @@ impl Drop for MidiOut {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stereo_spreads_onto_the_first_two_of_more_channels() {
+        let mut out = vec![9; 8];
+        super::spread(&[1, 2, 3, 4], 4, &mut out);
+        assert_eq!(out, vec![1, 2, 0, 0, 3, 4, 0, 0]);
+    }
+
     #[test]
     #[cfg(not(target_os = "linux"))]
     fn opening_without_libasound_is_an_error_not_a_crash() {

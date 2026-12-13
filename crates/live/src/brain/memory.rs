@@ -66,6 +66,16 @@ impl Brain {
             .flat_map(|l| l.sounds.steps.iter().filter_map(move |(step, st)| l.slots.get(step).map(|v| (st, v))))
             .flat_map(|(st, v)| st.layers.iter().zip(v).filter(|(l, _)| l.insert.is_some()).map(|(_, &s)| s))
             .collect();
+        let with_fx: HashSet<usize> = self
+            .loaded
+            .values()
+            .flat_map(|l| l.sounds.steps.iter().filter_map(move |(step, st)| l.slots.get(step).map(|v| (st, v))))
+            .flat_map(|(st, v)| st.layers.iter().zip(v).filter(|(l, _)| !l.fx_plugins.is_empty()).map(|(_, &s)| s))
+            .collect();
+        let no_fx: Vec<usize> = self.fx_hosts.keys().copied().filter(|s| !with_fx.contains(s)).collect();
+        for s in no_fx {
+            stopped.extend(self.drop_fx_hosts(s, h));
+        }
         let gone: Vec<usize> = self.inserts.keys().copied().filter(|s| !chains.contains(s)).collect();
         for s in gone {
             if let Some((r, _)) = self.inserts.remove(&s) {
@@ -87,6 +97,7 @@ impl Brain {
             self.insert_names.remove(&r);
             self.release_slot(r, h, stopped);
         }
+        stopped.extend(self.drop_fx_hosts(s, h));
         h.release(s);
         self.used[s] = false;
         self.names.remove(&s);
@@ -127,9 +138,10 @@ impl Brain {
 
     /// Stops slot `s` unless a layer still plays on it; true when stopped (silence it then).
     pub(super) fn drop_slot(&mut self, s: usize, h: &mut dyn Hosts) -> bool {
-        if s == NO_SLOT || self.refs(s) > 0 || self.is_device(s) || self.is_rack(s) || self.is_insert(s) {
+        if s == NO_SLOT || self.refs(s) > 0 || self.is_device(s) || self.is_rack(s) || self.is_insert(s) || self.is_fx_host(s) {
             return false;
         }
+        self.drop_fx_hosts(s, h);
         if let Some((r, _)) = self.inserts.remove(&s) {
             h.release(r);
             self.used[r] = false;
@@ -182,7 +194,7 @@ impl Brain {
             if self.current_mask & (1 << s) != 0 {
                 self.heard_at.insert(s, now);
             }
-            if !self.used[s] || self.is_device(s) || self.is_rack(s) || self.is_insert(s) || h.status(s) != SlotStatus::Ok {
+            if !self.used[s] || self.is_device(s) || self.is_rack(s) || self.is_insert(s) || self.is_fx_host(s) || h.status(s) != SlotStatus::Ok {
                 self.rss_base.remove(&s); // measured again once it runs; a device is never restarted
                 continue;
             }

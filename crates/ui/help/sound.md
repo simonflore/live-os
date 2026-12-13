@@ -20,7 +20,7 @@ hands: TRACK EDIT | ARP
 ## Preset
 area: 444 152 812 52
 hands: WHEEL
-The preset the sound plays. Turn the wheel (only on this page, so a nudge on stage changes nothing) or ◀ ▶ to step through them; [All presets] lists every one. [Panel] opens the plugin's own panel where it has one.
+The preset the sound plays. Turn the wheel (only on this page, so a nudge on stage changes nothing) or ◀ ▶ to step through them: the name follows at once, and the sound changes where you stop, so a fast turn loads only that one. [All presets] lists every one. [Panel] opens the plugin's own panel where it has one.
 try: Turn the wheel one click.
 
 ## Sections

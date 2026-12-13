@@ -22,7 +22,7 @@ pub(super) struct Seq {
     /// with.
     told: Option<(String, u64, i8)>,
     /// Bumped by every edit to the song's parts.
-    gen: u64,
+    pub(in crate::brain) gen: u64,
     /// The step whose cues went last (song, position in its steps).
     cued: Option<(String, usize)>,
     slots: Option<[u8; MAX_PARTS]>,
@@ -35,7 +35,7 @@ pub(super) struct Seq {
     /// Parts muted this song (from the PARTS tab), reset to the parts' own when a song starts.
     mute: [bool; MAX_PARTS],
     /// MIDI files found for an import.
-    files: Vec<(std::path::PathBuf, String)>,
+    pub(in crate::brain) files: Vec<(std::path::PathBuf, String)>,
     stop_pressed: Option<Instant>,
     /// TRACK MUTE is held: the pads are the parts pads (1-8 mutes, 9-12 variations, 13 fill,
     /// 14-16 sections). `pad_used`: a pad was pressed in this hold (no Mute on release).

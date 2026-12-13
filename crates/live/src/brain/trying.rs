@@ -38,6 +38,12 @@ impl Brain {
     /// `Cmd::TryPresets`.
     pub(super) fn try_presets(&mut self, kind: &str, from: Option<String>, letter: Option<String>, h: &mut dyn Hosts, o: &mut dyn Out) {
         let Some(kind) = Kind::parse(kind) else { return };
+        if self.scratch.is_some() {
+            // It would snapshot the scratch step as the song's (`scratch`).
+            self.message = "Not on the scratch step: give the step back first".into();
+            self.changed = true;
+            return;
+        }
         let names: Vec<String> = library::list(&library::dir_for(&self.paths.sounds), kind).into_iter().map(|p| p.name).collect();
         if names.is_empty() {
             self.message = "No presets to go through".into();

@@ -24,6 +24,8 @@ pub enum Tab {
     Discover,
     Installed,
     Updates,
+    /// Recommended for stage (`catalog::RECOMMENDED`), with Install all.
+    Stage,
 }
 
 /// What the plugin being worked on is having done.
@@ -51,6 +53,8 @@ pub struct Store {
     /// The plugin whose details are open, and whether Remove asked "sure?".
     pub open: Option<String>,
     pub confirm_remove: bool,
+    /// Install all: the plugins still to install after the one busy now, in order.
+    pub queue: Vec<String>,
 }
 
 /// How a card shows a plugin.
@@ -153,7 +157,8 @@ impl Store {
     }
 
     pub fn shown(&self) -> Vec<&Entry> {
-        self.entries
+        let mut v = self
+            .entries
             .iter()
             .filter(|e| match self.filter {
                 Filter::All => true,
@@ -164,8 +169,53 @@ impl Store {
                 Tab::Discover => true,
                 Tab::Installed => self.installed.contains_key(&e.id),
                 Tab::Updates => self.has_update(e),
+                Tab::Stage => catalog::RECOMMENDED.contains(&e.id.as_str()),
             })
+            .collect::<Vec<_>>();
+        // For stage: in the list's order (pianos first, then synths, then effects).
+        if self.tab == Tab::Stage {
+            v.sort_by_key(|e| catalog::RECOMMENDED.iter().position(|id| *id == e.id));
+        }
+        v
+    }
+
+    /// The recommended plugins this MPC can get that aren't installed (or have an update).
+    pub fn stage_missing(&self) -> Vec<String> {
+        catalog::RECOMMENDED
+            .iter()
+            .filter_map(|id| self.entry(id))
+            .filter(|e| !self.installed.contains_key(&e.id) || self.has_update(e))
+            .map(|e| e.id.clone())
             .collect()
+    }
+
+    /// Install all: queues every missing recommended plugin and returns the first, to start now
+    /// (none while another plugin is being worked on: they all wait behind it).
+    pub fn install_all(&mut self) -> Option<String> {
+        let mut missing = self.stage_missing();
+        missing.retain(|id| self.busy.as_ref().is_none_or(|(b, _)| b != id) && !self.queue.contains(id));
+        if missing.is_empty() {
+            return None;
+        }
+        // Another plugin is working: all of them wait behind it.
+        if self.busy.is_some() {
+            self.queue.extend(missing);
+            return None;
+        }
+        let first = missing.remove(0);
+        self.queue.extend(missing);
+        Some(first)
+    }
+
+    /// The next queued install, once the one before has finished.
+    pub fn next_queued(&mut self) -> Option<String> {
+        while !self.queue.is_empty() {
+            let id = self.queue.remove(0);
+            if self.entry(&id).is_some() {
+                return Some(id);
+            }
+        }
+        None
     }
 
     pub fn pages(&self) -> usize {
@@ -312,5 +362,29 @@ mod tests {
         let md = "**MPC OS 3.10.1 folder format.** Same plugin,\nwrapped here.\n\n\n## Fixes\n- one `thing`\n  that wraps\n* another\n";
         assert_eq!(plain(md, 500), "MPC OS 3.10.1 folder format. Same plugin, wrapped here.\n\nFixes\n• one thing that wraps\n• another");
         assert_eq!(plain("abcdef", 3), "abc…");
+    }
+
+    #[test]
+    fn for_stage_lists_the_recommended_plugins_in_order_and_install_all_queues_the_missing() {
+        let mut s = Store {
+            entries: vec![e("tal-noize", "instrument"), e("dragonfly-hall", "effect"), e("frodhes", "instrument"), e("sonix", "instrument")],
+            ..Default::default()
+        };
+        s.installed.insert("sonix".into(), "1.0".into());
+        s.set_tab(Tab::Stage);
+        let ids: Vec<&str> = s.shown().iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["frodhes", "sonix", "dragonfly-hall"], "only recommended ones, pianos first");
+        assert_eq!(s.stage_missing(), ["frodhes", "dragonfly-hall"]);
+        assert_eq!(s.install_all().as_deref(), Some("frodhes"));
+        s.busy = Some(("frodhes".into(), Job::Install));
+        assert_eq!(s.install_all(), None, "a second tap queues nothing twice");
+        assert_eq!(s.queue, ["dragonfly-hall"]);
+        assert_eq!(s.next_queued().as_deref(), Some("dragonfly-hall"));
+        assert_eq!(s.next_queued(), None);
+        s.installed.insert("frodhes".into(), "1.0".into());
+        s.installed.insert("dragonfly-hall".into(), "1.0".into());
+        s.busy = None;
+        assert!(s.stage_missing().is_empty());
+        assert_eq!(s.install_all(), None);
     }
 }

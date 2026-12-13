@@ -59,6 +59,26 @@ pub struct Entry {
     pub updated: String,
 }
 
+/// "For stage" in Get plugins: free plugins that cover a stage keyboard without commercial
+/// plugins (piano, electric piano, synths, then effects to play them through), by catalog id.
+/// Ours (2026-12-13): recommended and downloaded from the catalog, never bundled with Live OS.
+pub const RECOMMENDED: &[&str] = &[
+    "frodhes",
+    "sonix",
+    "obxdmpc",
+    "dexed-dx7",
+    "dragonfly-hall",
+    "dragonfly-plate",
+    "poli-delay",
+    "triphase-chorus",
+    "phs-103",
+    "wobblez",
+    "rodent-drive",
+    "liminal-amp",
+    "segeda-fet-compressor",
+    "eq-artist",
+];
+
 /// The file an install leaves in the plugin folder: which catalog plugin and version it is.
 pub const MARKER: &str = ".openmpc.json";
 
@@ -180,7 +200,7 @@ pub fn search<'a>(entries: &'a [Entry], query: &str) -> Vec<&'a Entry> {
 }
 
 /// The version of `e` installed in `plugins`: the one our install wrote down (`MARKER`), else the
-/// folder's own `plugin.json` version, else "" when it is there but says none. None: not installed.
+/// folder's own manifest version (`sounds::plugin_manifest`), else "" when it is there but says none. None: not installed.
 pub fn installed_version(e: &Entry, plugins: &Path) -> Option<String> {
     if !valid_target(&e.target) {
         return None;
@@ -193,7 +213,17 @@ pub fn installed_version(e: &Entry, plugins: &Path) -> Option<String> {
     if let Some(m) = read(MARKER).filter(|m| m.get("id").and_then(Value::as_str) == Some(e.id.as_str())) {
         return Some(m.get("version").and_then(Value::as_str).unwrap_or("").to_string());
     }
-    Some(read("plugin.json").and_then(|j| j.get("version").and_then(Value::as_str).map(str::to_string)).unwrap_or_default())
+    Some(crate::sounds::plugin_manifest(plugins, &e.target).and_then(|j| j.get("version").and_then(Value::as_str).map(str::to_string)).unwrap_or_default())
+}
+
+/// What the store says once `e` is installed: an effect is added on a sound's Effects card, any
+/// other kind is picked as a sound. Ours (2026-12-13).
+pub fn installed_note(e: &Entry) -> String {
+    if e.kind == "effect" {
+        format!("{} {} is installed: add it on a sound's Effects card", e.name, e.version)
+    } else {
+        format!("{} {} is installed: pick it to add a sound", e.name, e.version)
+    }
 }
 
 /// Whether version `a` is newer than `b`, comparing dotted numbers ("1.10" > "1.9"; "1.3.1" >
@@ -685,5 +715,13 @@ mod tests {
         let got = install_reader_with_limit(std::io::BufReader::new(f), &e, &d, 4096).unwrap();
         assert_eq!(std::fs::read(got.join("big.bin")).unwrap().len(), 4096);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_installed_effect_points_at_the_effects_card() {
+        let mut e = Entry { name: "Hall".into(), version: "1.3.0".into(), kind: "effect".into(), ..Default::default() };
+        assert_eq!(installed_note(&e), "Hall 1.3.0 is installed: add it on a sound's Effects card");
+        e.kind = "instrument".into();
+        assert_eq!(installed_note(&e), "Hall 1.3.0 is installed: pick it to add a sound");
     }
 }

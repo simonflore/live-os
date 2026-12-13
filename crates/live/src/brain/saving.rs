@@ -10,7 +10,7 @@ impl Brain {
             self.message = format!("Global settings not saved: {e} could not be read. Fix or remove it, then restart.");
             return;
         }
-        let g = rig::sounds::Global { line_db: self.line_db, limiter: self.limiter, pedals: self.pedals.bindings.clone(), eq: self.eq, devices: Some(self.devices_cfg.clone()), fx: self.fx, racks: self.racks_cfg.clone(), rack_kept: self.rack_kept.clone(), expression_cc: self.expression_cc, light: self.light, scenes: self.scenes, clock_out: self.clock_out, autosave: self.save_mode == SaveMode::Auto, save_mode: Some(self.save_mode), aux_device: self.midi.aux_device.clone(), aux_channel: self.midi.aux_channel, voice_in: self.voice_in, midi_roles: self.midi.roles.clone(), follow_pc: self.midi.follow_pc, patches: self.midi.patches.clone(), simple: self.simple, notes_songs: self.notes_songs.clone(), sequencer: self.sequencer, hide_help: self.hide_help, keybed_aux: self.midi.keybed_aux, footswitch_reversed: self.footswitch_reversed, chord_detect: self.chord_detect, tempo_source: self.tempo_source };
+        let g = rig::sounds::Global { line_db: self.line_db, limiter: self.limiter, pedals: self.pedals.bindings.clone(), eq: self.eq, devices: Some(self.devices_cfg.clone()), fx: self.fx, racks: self.racks_cfg.clone(), rack_kept: self.rack_kept.clone(), expression_cc: self.expression_cc, light: self.light, scenes: self.scenes, clock_out: self.clock_out, autosave: self.save_mode == SaveMode::Auto, save_mode: Some(self.save_mode), aux_device: self.midi.aux_device.clone(), aux_channel: self.midi.aux_channel, voice_in: self.voice_in, midi_roles: self.midi.roles.clone(), follow_pc: self.midi.follow_pc, patches: self.midi.patches.clone(), simple: self.simple, notes_songs: self.notes_songs.clone(), sequencer: self.sequencer, hide_help: self.hide_help, keybed_aux: self.midi.keybed_aux, pads_on: self.pads_on, pads: self.pads, footswitch_reversed: self.footswitch_reversed, chord_detect: self.chord_detect, tempo_source: self.tempo_source };
         if let Err(e) = g.save(&self.paths.sounds) {
             self.message = format!("Not saved: {e}");
         }
@@ -110,6 +110,7 @@ impl Brain {
         if mode == was {
             return;
         }
+        self.scratch_end(h, o); // the song's own sounds are what the new mode keeps or drops
         if mode == SaveMode::Locked {
             match was {
                 SaveMode::Manual if !self.unsaved_titles().is_empty() => {
@@ -169,6 +170,7 @@ impl Brain {
 
     /// The current song as last saved: its edits dropped and its sounds loaded again.
     pub(super) fn revert(&mut self, h: &mut dyn Hosts, o: &mut dyn Out) {
+        self.scratch_end(h, o); // the song comes back from its file, not from the scratch's copy
         let Some(g) = self.song().map(|s| s.song_id.clone()) else { return };
         self.unsaved.remove(&g);
         if let Some(l) = self.loaded.get_mut(&g) {
@@ -186,6 +188,9 @@ impl Brain {
     pub(super) fn save_song(&mut self, song_id: &str, h: &mut dyn Hosts) -> bool {
         if self.trying.as_ref().is_some_and(|t| t.song_id == song_id) {
             return true; // a preset being tried is never written (`trying`)
+        }
+        if self.scratch.as_ref().is_some_and(|t| t.song_id == song_id) {
+            return true; // nor the step lent as the scratch step (`scratch`)
         }
         if self.unreadable.contains(song_id) {
             self.message = format!("Not saved: the sounds file of {song_id} could not be read, and is kept as it is");

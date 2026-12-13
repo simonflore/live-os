@@ -70,8 +70,8 @@ impl Brain {
             }
             return;
         }
-        let taken: Vec<usize> = self.inserts.values().map(|&(_, b)| b).collect();
-        let (Some(r), Some(bus)) = (self.free_slot(), INSERT_BUSES.clone().find(|b| !taken.contains(b))) else {
+        let taken = self.chain_buses_taken();
+        let (Some(r), Some(bus)) = (self.free_slot(), CHAIN_BUSES.clone().find(|b| !taken.contains(b))) else {
             self.message = "No room for another sound's own effects".into();
             return;
         };

@@ -55,7 +55,7 @@ impl Brain {
     /// device has a panel file (`rig::panel`).
     pub(super) fn open_s4(&mut self, slot: usize, h: &mut dyn Hosts) -> Option<devpanel::S4Panel> {
         let plugin = self.sel_plugin()?;
-        if self.editing_rack.is_some() || self.editing_insert || self.devtab.kind(&plugin).is_none() {
+        if self.on_chain() || self.devtab.kind(&plugin).is_none() {
             return None;
         }
         let root = self.paths.sounds.parent().unwrap_or(Path::new(".")).to_path_buf();

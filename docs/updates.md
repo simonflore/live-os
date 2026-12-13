@@ -1,7 +1,8 @@
 # Over-the-air updates
 
 Status: 2026-12-11. The release signing key exists (public half in crates/update/src/key.rs, private key in
-live-os's secret LIVEOS_UPDATE_KEY and with the owner). Not yet tried on a unit, not yet in a release.
+live-os's secret LIVEOS_UPDATE_KEY and with the owner). In releases since 0.2.0. Seen 2026-12-11 22:15 UTC:
+Seen 2026-12-11: a unit updated from 0.1.1 to 0.2.0 (a pre-release) this way, and it all worked.
 
 Ours (the owner, 11 Dec 2026): testers install Live OS once by hand (docs/INSTALL.md); after that new versions
 come in over Wi-Fi and install from Settings. Nothing installs while you play: only when you press Update and

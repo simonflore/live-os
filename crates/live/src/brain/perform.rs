@@ -86,6 +86,10 @@ impl Brain {
         if !(1..=PERFORM_KNOBS as u8).contains(&knob) {
             return;
         }
+        if self.editing_fx.is_some() {
+            self.message = "Effect plugins can't go on the Perform page yet: pick the sound first".into();
+            return;
+        }
         let Some(param) = self.knob_param(knob) else { return };
         let sec = self.sections.get(self.section).map(|s| s.name.clone()).unwrap_or_default();
         let short = self.knobs.get(knob as usize - 1).map(|k| k.name.clone()).unwrap_or_default();

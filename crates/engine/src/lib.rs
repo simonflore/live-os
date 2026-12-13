@@ -81,7 +81,7 @@ struct Slot {
 pub const FX_UNITS: usize = 2;
 /// The buses: the built-in units', then those FX hosts take as audio in (`set_slot_input`),
 /// before the master gain.
-pub const BUSES: usize = 16;
+pub const BUSES: usize = 32;
 /// The line in as a bus no slot sends to: a slot that takes it (`set_slot_input`) hears the codec's
 /// input as set by `set_line_in` (a vocoder's voice). Ours (2026-12-08).
 pub const LINE_IN_BUS: usize = BUSES;

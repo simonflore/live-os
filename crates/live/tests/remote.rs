@@ -227,6 +227,28 @@ fn the_set_and_the_current_step_can_be_read() {
 }
 
 #[test]
+fn the_set_says_which_songs_were_added_on_the_mpc_and_status_names_the_modes() {
+    let (d, mut b, mut h, mut o) = started("remote-added");
+    let mut r = Remote::new();
+    // A Jam put in after the first song, as SHIFT + NEXT SEQ does.
+    let cache = setlist::Cache::new(d.join("setlist.json"));
+    let mut s = set();
+    setlist::add_extra(&cache, &mut s, true, Some(0), Song::jam("Jam", "t1"), "x").unwrap();
+    b.command(Cmd::ReloadSet, &mut h, &mut o);
+    let set = ask(&mut r, &mut b, &mut h, &mut o, Ask::Set);
+    assert_eq!(set["songs"][0]["added_on_mpc"], false);
+    assert_eq!(set["songs"][1]["added_on_mpc"], true);
+    assert_eq!(set["songs"][1]["jam"], true);
+    assert_eq!(set["songs"][0]["parts"], serde_json::json!([]));
+    assert_eq!(set["songs"][0]["pads"], 0);
+    let st = ask(&mut r, &mut b, &mut h, &mut o, Ask::Status);
+    assert_eq!(st["simple"], false);
+    assert_eq!(st["sequencer"], false);
+    b.command(Cmd::Simple { on: true }, &mut h, &mut o);
+    assert_eq!(ask(&mut r, &mut b, &mut h, &mut o, Ask::Status)["simple"], true);
+}
+
+#[test]
 fn a_sound_added_by_name_plays_and_can_be_taken_back() {
     let (_d, mut b, mut h, mut o) = started("remote-add");
     let mut r = Remote::new();
@@ -366,10 +388,10 @@ fn a_sound_saved_as_a_preset_loads_onto_another_step_with_its_sound_and_settings
     ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Organ".into() });
     ask(&mut r, &mut b, &mut h, &mut o, Ask::SetParams { target: Target::Sound { layer: 0 }, params: vec![ParamValue { param: ParamRef::Index(2), value: 0.9 }] });
     ask(&mut r, &mut b, &mut h, &mut o, Ask::SetSound { layer: 0, edit: SoundEdit { level_db: Some(-5.0), lo: Some(48), ..Default::default() } });
-    let saved = ask(&mut r, &mut b, &mut h, &mut o, Ask::SavePreset { kind: "sound".into(), name: "Gospel Organ".into(), layer: Some(0), notes: Some("drawbars out".into()), tags: Some(vec!["organ".into()]), replace: false });
+    let saved = ask(&mut r, &mut b, &mut h, &mut o, Ask::SavePreset { kind: "sound".into(), name: "Gospel Organ".into(), layer: Some(0), notes: Some("drawbars out".into()), tags: Some(vec!["organ".into()]), replace: false, layers: None });
     assert_eq!(saved["saved"], "Gospel Organ");
     assert!(d.join("library/sounds/gospel-organ.json").exists());
-    assert!(r.answer(&mut b, Ask::SavePreset { kind: "sound".into(), name: "gospel organ".into(), layer: Some(0), notes: None, tags: None, replace: false }, &mut h, &mut o).is_err(), "no overwrite by accident");
+    assert!(r.answer(&mut b, Ask::SavePreset { kind: "sound".into(), name: "gospel organ".into(), layer: Some(0), notes: None, tags: None, replace: false, layers: None }, &mut h, &mut o).is_err(), "no overwrite by accident");
     let list = ask(&mut r, &mut b, &mut h, &mut o, Ask::Library { kind: None, filter: Some("drawbar".into()) });
     assert_eq!(list["presets"][0]["name"], "Gospel Organ");
 
@@ -393,7 +415,7 @@ fn a_step_preset_replaces_the_steps_sounds_and_undo_brings_them_back() {
     ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Organ".into() });
     ask(&mut r, &mut b, &mut h, &mut o, Ask::SetSound { layer: 1, edit: SoundEdit { level_db: Some(-9.0), ..Default::default() } });
     ask(&mut r, &mut b, &mut h, &mut o, Ask::SetFx(FxEdit { delay_on: Some(true), ..Default::default() }));
-    ask(&mut r, &mut b, &mut h, &mut o, Ask::SavePreset { kind: "step".into(), name: "Ballad".into(), layer: None, notes: None, tags: None, replace: false });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::SavePreset { kind: "step".into(), name: "Ballad".into(), layer: None, notes: None, tags: None, replace: false, layers: None });
     // Song 2 has one Piano; the Ballad goes in its place.
     ask(&mut r, &mut b, &mut h, &mut o, Ask::Goto { song: 2, step: 0 });
     ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Piano".into() });
@@ -411,12 +433,36 @@ fn a_step_preset_replaces_the_steps_sounds_and_undo_brings_them_back() {
 }
 
 #[test]
+fn a_step_preset_can_hold_only_some_of_the_steps_sounds() {
+    // Ours (2026-12-12): a trial preset built beside a song's own sounds should not take them along.
+    let (d, mut b, mut h, mut o) = started("remote-preset-some");
+    let mut r = Remote::new();
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Piano".into() });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Organ".into() });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Piano".into() });
+    let v = ask(&mut r, &mut b, &mut h, &mut o, Ask::SavePreset { kind: "step".into(), name: "Just Two".into(), layer: None, notes: None, tags: None, replace: false, layers: Some(vec![2, 1]) });
+    assert_eq!(v["sounds"], 2, "{v}");
+    let p = ask(&mut r, &mut b, &mut h, &mut o, Ask::Preset { kind: "step".into(), name: "Just Two".into() });
+    let names: Vec<&str> = p["sounds"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["Organ", "Piano"], "in the step's order: {p}");
+    // The step is not that preset: it keeps no link to it.
+    let st = ask(&mut r, &mut b, &mut h, &mut o, Ask::Step { song: None, step: None });
+    assert!(st["step"]["preset"].is_null(), "{st}");
+    for bad in [vec![], vec![7], vec![0, 0]] {
+        let e = r.answer(&mut b, Ask::SavePreset { kind: "step".into(), name: "Bad".into(), layer: None, notes: None, tags: None, replace: false, layers: Some(bad.clone()) }, &mut h, &mut o);
+        assert!(e.is_err(), "{bad:?}");
+    }
+    assert!(r.answer(&mut b, Ask::SavePreset { kind: "sound".into(), name: "Bad".into(), layer: Some(0), notes: None, tags: None, replace: false, layers: Some(vec![0]) }, &mut h, &mut o).is_err(), "layers is for step presets");
+    drop(d);
+}
+
+#[test]
 fn a_step_preset_on_a_shared_step_gives_it_its_own_sounds_and_leaves_the_other_alone() {
     let (_d, mut b, mut h, mut o) = started("remote-preset-shared");
     let mut r = Remote::new();
     ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Piano".into() });
     ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Organ".into() });
-    ask(&mut r, &mut b, &mut h, &mut o, Ask::SavePreset { kind: "step".into(), name: "Two".into(), layer: None, notes: None, tags: None, replace: false });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::SavePreset { kind: "step".into(), name: "Two".into(), layer: None, notes: None, tags: None, replace: false, layers: None });
     ask(&mut r, &mut b, &mut h, &mut o, Ask::RemoveSound { layer: 1 });
     // The chorus plays the verse's one piano; the preset gives it two sounds of its own.
     ask(&mut r, &mut b, &mut h, &mut o, Ask::Goto { song: 0, step: 1 });
@@ -437,7 +483,7 @@ fn presets_are_edited_renamed_and_deleted_into_the_trash() {
     let (d, mut b, mut h, mut o) = started("remote-preset-edit");
     let mut r = Remote::new();
     ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Piano".into() });
-    ask(&mut r, &mut b, &mut h, &mut o, Ask::SavePreset { kind: "sound".into(), name: "Keys".into(), layer: Some(0), notes: None, tags: None, replace: false });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::SavePreset { kind: "sound".into(), name: "Keys".into(), layer: Some(0), notes: None, tags: None, replace: false, layers: None });
     let e = ask(&mut r, &mut b, &mut h, &mut o, Ask::EditPreset { kind: "sound".into(), name: "Keys".into(), new_name: Some("Bright Keys".into()), notes: Some("for the opener".into()), tags: None, layer: None, settings: Some(SoundEdit { reverb_send: Some(0.4), ..Default::default() }) });
     assert_eq!(e["name"], "Bright Keys");
     let p = ask(&mut r, &mut b, &mut h, &mut o, Ask::Preset { kind: "sound".into(), name: "Bright Keys".into() });
@@ -564,7 +610,7 @@ fn locked_refuses_preset_and_remote_saves() {
     assert_eq!(names, vec!["Keep".to_string()], "nothing saved, updated or deleted");
     for a in [
         Ask::Save,
-        Ask::SavePreset { kind: "step".into(), name: "Nope".into(), layer: None, notes: None, tags: None, replace: false },
+        Ask::SavePreset { kind: "step".into(), name: "Nope".into(), layer: None, notes: None, tags: None, replace: false, layers: None },
         Ask::UpdatePreset { kind: "sound".into(), layer: Some(0) },
         Ask::DeletePreset { kind: "sound".into(), name: "Keep".into() },
     ] {
@@ -638,7 +684,7 @@ fn a_step_preset_that_does_not_fit_leaves_the_step_as_it_was() {
     let mut r = Remote::new();
     ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Piano".into() });
     ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Organ".into() });
-    ask(&mut r, &mut b, &mut h, &mut o, Ask::SavePreset { kind: "step".into(), name: "Ballad".into(), layer: None, notes: None, tags: None, replace: false });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::SavePreset { kind: "step".into(), name: "Ballad".into(), layer: None, notes: None, tags: None, replace: false, layers: None });
     ask(&mut r, &mut b, &mut h, &mut o, Ask::Goto { song: 2, step: 0 });
     ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Piano".into() });
     ask(&mut r, &mut b, &mut h, &mut o, Ask::SetSound { layer: 0, edit: SoundEdit { name: Some("Mine".into()), level_db: Some(-4.0), ..Default::default() } });
@@ -679,6 +725,252 @@ fn a_send_turned_up_switches_on_the_steps_unit_as_on_the_screen() {
     ask(&mut r, &mut b, &mut h, &mut o, Ask::SetSound { layer: 0, edit: SoundEdit { reverb_send: Some(0.5), ..Default::default() } });
     let st = ask(&mut r, &mut b, &mut h, &mut o, Ask::Step { song: None, step: None });
     assert_eq!(st["fx"]["reverb_on"], true, "{st}");
+}
+
+#[test]
+fn a_send_that_switches_a_unit_on_says_so_and_undo_switches_it_off_again() {
+    // Seen 2026-12-12: a reverb send set through live-mcp left the step's reverb on after the
+    // undo, and the reply never mentioned it.
+    let (_d, mut b, mut h, mut o) = started("remote-send-on-undo");
+    let mut r = Remote::new();
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Piano".into() });
+    let v = ask(&mut r, &mut b, &mut h, &mut o, Ask::SetSound { layer: 0, edit: SoundEdit { reverb_send: Some(0.5), ..Default::default() } });
+    assert_eq!(v["step_fx_switched_on"], serde_json::json!(["reverb"]), "{v}");
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::Undo);
+    let st = ask(&mut r, &mut b, &mut h, &mut o, Ask::Step { song: None, step: None });
+    assert_eq!(st["fx"]["reverb_on"], false, "{st}");
+    assert_eq!(st["sounds"][0]["reverb_send"], 0.0, "{st}");
+    // A unit already on is left alone and not reported.
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::SetFx(FxEdit { reverb_on: Some(true), ..Default::default() }));
+    let v = ask(&mut r, &mut b, &mut h, &mut o, Ask::SetSound { layer: 0, edit: SoundEdit { reverb_send: Some(0.5), ..Default::default() } });
+    assert!(v.get("step_fx_switched_on").is_none(), "{v}");
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::Undo);
+    let st = ask(&mut r, &mut b, &mut h, &mut o, Ask::Step { song: None, step: None });
+    assert_eq!(st["fx"]["reverb_on"], true, "it was on before this edit: {st}");
+}
+
+#[test]
+fn meters_give_each_sounds_peak_and_the_outputs_since_the_last_reset() {
+    // Ours (2026-12-12): levels Claude can read, so "chords around -6 dBFS" is measured.
+    let (_d, mut b, mut h, mut o) = started("remote-meters");
+    let mut r = Remote::new();
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Piano".into() });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Organ".into() });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::SetSound { layer: 1, edit: SoundEdit { level_db: Some(-6.0), ..Default::default() } });
+    let m = ask(&mut r, &mut b, &mut h, &mut o, Ask::Meters { reset: true });
+    assert_eq!(m["sounds"].as_array().unwrap().len(), 2, "{m}");
+    assert!(m["out_peak_db"].is_null(), "nothing heard yet: {m}");
+    b.hold_meters(&[0.5; live::brain::SLOTS + 8], 0.7, 1.5);
+    b.hold_meters(&[0.25; live::brain::SLOTS + 8], 0.2, 0.0);
+    let m = ask(&mut r, &mut b, &mut h, &mut o, Ask::Meters { reset: false });
+    let db = |v: &Value| v.as_f64().unwrap();
+    assert!((db(&m["sounds"][0]["peak_db"]) - -6.0).abs() < 0.1, "the highest since the reset: {m}");
+    assert!((db(&m["sounds"][1]["peak_db"]) - -12.0).abs() < 0.1, "after its level: {m}");
+    assert!((db(&m["out_peak_db"]) - -3.1).abs() < 0.1, "{m}");
+    assert!((db(&m["limiter_db"]) - -1.5).abs() < 0.01, "{m}");
+    assert_eq!(m["sounds"][1]["name"], "Organ");
+    let m = ask(&mut r, &mut b, &mut h, &mut o, Ask::Meters { reset: true });
+    assert!(m["sounds"][0]["peak_db"].is_number(), "a reset answers first, then clears: {m}");
+    let m = ask(&mut r, &mut b, &mut h, &mut o, Ask::Meters { reset: false });
+    assert!(m["sounds"][0]["peak_db"].is_null(), "{m}");
+    assert!(!Ask::Meters { reset: true }.writes(), "reading meters is no edit");
+}
+
+/// Every file under `dir` and its bytes, for "nothing was written".
+fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(files(&p));
+        } else {
+            out.insert(p.clone(), std::fs::read(&p).unwrap());
+        }
+    }
+    out
+}
+
+#[test]
+fn the_scratch_step_builds_sounds_without_touching_the_song_and_gives_the_step_back() {
+    // Seen 2026-12-12: a trial preset built on the step playing (Auto saving) rewrote that
+    // song's file. Ours: a scratch step borrows the current step empty, is never written, and
+    // leaving it puts the step back as it was.
+    let (d, mut b, mut h, mut o) = started("remote-scratch");
+    let mut r = Remote::new();
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Piano".into() });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::Save);
+    let before = files(&d.join("sounds"));
+    let v = ask(&mut r, &mut b, &mut h, &mut o, Ask::Scratch { on: true });
+    assert_eq!(v["scratch"], true, "{v}");
+    let st = ask(&mut r, &mut b, &mut h, &mut o, Ask::Status);
+    assert_eq!(st["scratch"], true, "{st}");
+    assert_eq!(st["sounds"].as_array().unwrap().len(), 0, "the scratch step starts empty: {st}");
+    assert!(r.answer(&mut b, Ask::Undo, &mut h, &mut o).is_err(), "edits from before are not undone onto it");
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Organ".into() });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::SetSound { layer: 0, edit: SoundEdit { level_db: Some(-3.0), reverb_send: Some(0.3), ..Default::default() } });
+    let saved = ask(&mut r, &mut b, &mut h, &mut o, Ask::SavePreset { kind: "step".into(), name: "Trial".into(), layer: None, notes: None, tags: None, replace: false, layers: None });
+    assert_eq!(saved["sounds"], 1);
+    assert!(r.answer(&mut b, Ask::Save, &mut h, &mut o).is_err(), "save is refused on the scratch step");
+    // Time passes: autosave does not write it.
+    b.tick(&mut h, Instant::now() + Duration::from_secs(30));
+    assert_eq!(files(&d.join("sounds")), before, "no song file changed while on the scratch step");
+    let v = ask(&mut r, &mut b, &mut h, &mut o, Ask::Scratch { on: false });
+    assert_eq!(v["scratch"], false, "{v}");
+    let st = ask(&mut r, &mut b, &mut h, &mut o, Ask::Step { song: None, step: None });
+    let names: Vec<&str> = st["sounds"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["Piano"], "the step is back: {st}");
+    assert_eq!(st["fx"]["reverb_on"], false, "its FX too: {st}");
+    b.tick(&mut h, Instant::now() + Duration::from_secs(60));
+    assert_eq!(files(&d.join("sounds")), before, "and leaving wrote nothing either");
+    assert!(r.answer(&mut b, Ask::Scratch { on: false }, &mut h, &mut o).is_err(), "not on the scratch step");
+    let p = ask(&mut r, &mut b, &mut h, &mut o, Ask::Preset { kind: "step".into(), name: "Trial".into() });
+    assert_eq!(p["sounds"][0]["name"], "Organ", "the preset stays in the library: {p}");
+}
+
+/// A song on its saved Piano, then on the scratch step with an Organ built there.
+fn on_scratch(name: &str) -> (PathBuf, Brain, FakeHosts, Rec, Remote, std::collections::BTreeMap<PathBuf, Vec<u8>>) {
+    let (d, mut b, mut h, mut o) = started(name);
+    let mut r = Remote::new();
+    named(&mut b, &mut h, &mut r, &mut o);
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::Save);
+    let before = files(&d.join("sounds"));
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::Scratch { on: true });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Organ".into() });
+    (d, b, h, o, r, before)
+}
+
+fn names_of(v: &Value) -> Vec<String> {
+    v["sounds"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn trying_presets_is_refused_on_the_scratch_step() {
+    // Reported 2026-12-12 (review of #96): trying presets snapshotted the scratch step, and Done
+    // after scratch off put the scratch sounds on the song's step.
+    let (d, mut b, mut h, mut o, mut r, before) = on_scratch("scratch-try");
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::SavePreset { kind: "step".into(), name: "Trial".into(), layer: None, notes: None, tags: None, replace: false, layers: None });
+    b.command(Cmd::TryPresets { kind: "step".into(), from: None, letter: None }, &mut h, &mut o);
+    assert_eq!(names_of(&here(&mut r, &mut b, &mut h, &mut o)), ["Organ"], "nothing tried on the scratch step");
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::Scratch { on: false });
+    b.command(Cmd::TryEnd, &mut h, &mut o);
+    assert_eq!(names_of(&here(&mut r, &mut b, &mut h, &mut o)), ["Piano"]);
+    b.tick(&mut h, Instant::now() + Duration::from_secs(30));
+    assert_eq!(files(&d.join("sounds")), before);
+}
+
+#[test]
+fn edits_on_the_scratch_step_cannot_be_undone_onto_the_song_after_moving_away() {
+    // Reported 2026-12-12: the undo list was cleared only by scratch off, so after leaving by
+    // goto an undo of add_sound removed the song's own Piano.
+    let (_d, mut b, mut h, mut o) = started("scratch-undo-goto");
+    let mut r = Remote::new();
+    named(&mut b, &mut h, &mut r, &mut o);
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::Scratch { on: true });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Piano".into() }); // the same names as the song's step
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::Goto { song: 1, step: 0 });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::Goto { song: 0, step: 0 });
+    assert!(r.answer(&mut b, Ask::Undo, &mut h, &mut o).is_err(), "nothing left to undo");
+    assert_eq!(names_of(&here(&mut r, &mut b, &mut h, &mut o)), ["Piano"]);
+}
+
+#[test]
+fn the_scratch_step_gives_back_the_whole_song_pins_presets_and_song_settings_included() {
+    // Reported 2026-12-12: the round trip lost the step's Perform Q-Link pins, and song-wide
+    // edits made on the scratch step (transpose) stayed, to be written with the next edit.
+    let (d, mut b, mut h, mut o) = started("scratch-whole-song");
+    let mut r = Remote::new();
+    named(&mut b, &mut h, &mut r, &mut o);
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::SetPerformKnob { knob: 1, layer: Some(0), param: Some(ParamRef::Name("Cutoff".into())), name: None, keep: None });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::Save);
+    let saved = files(&d.join("sounds"));
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::Scratch { on: true });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::SetSong(rig::control::SongEdit { transpose: Some(2), timing: None, swing: None }));
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::Scratch { on: false });
+    let st = here(&mut r, &mut b, &mut h, &mut o);
+    assert_eq!(st["perform_knobs"][0]["name"], "Cutoff", "the pin is back: {st}");
+    assert_eq!(st["song"]["transpose"], 0, "the song's transpose is back: {st}");
+    b.tick(&mut h, Instant::now() + Duration::from_secs(30));
+    assert_eq!(files(&d.join("sounds")), saved, "nothing to write: the song is as it was saved");
+}
+
+#[test]
+fn saving_on_the_screen_ends_the_scratch_step_and_keeps_the_edits_from_before() {
+    // Reported 2026-12-12: Save on the screen (and at shutdown) skipped the song while it was
+    // lent, saying nothing, so edits made before scratch were lost.
+    use rig::sounds::SaveMode;
+    let (d, mut b, mut h, mut o) = started("scratch-save-screen");
+    let mut r = Remote::new();
+    b.command(Cmd::SaveMode { mode: SaveMode::Manual }, &mut h, &mut o);
+    named(&mut b, &mut h, &mut r, &mut o);
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::Scratch { on: true });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Organ".into() });
+    b.command(Cmd::Save, &mut h, &mut o);
+    assert!(!b.on_scratch(), "Save gives the step back first");
+    let written: String = files(&d.join("sounds")).values().map(|v| String::from_utf8_lossy(v).to_string()).collect();
+    assert!(written.contains("Piano") && !written.contains("Organ"), "the song's own sounds were saved, not the scratch's");
+}
+
+#[test]
+fn shutdown_ends_the_scratch_step_before_saving() {
+    let (d, mut b, mut h, mut o, mut r, _) = on_scratch("scratch-shutdown");
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::Scratch { on: false });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::SetSound { layer: 0, edit: SoundEdit { level_db: Some(-4.0), ..Default::default() } });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::Scratch { on: true });
+    b.leave_scratch(&mut h, &mut o);
+    b.save_all(&mut h);
+    assert!(!b.on_scratch());
+    let written: String = files(&d.join("sounds")).values().map(|v| String::from_utf8_lossy(v).to_string()).collect();
+    assert!(written.contains("-4.0") || written.contains("-4"), "the edit from before scratch was written: {written}");
+}
+
+#[test]
+fn revert_and_changing_the_save_mode_end_the_scratch_step() {
+    // Reported 2026-12-12: Revert reloaded the song with the scratch still set, so saving stayed
+    // off and a later scratch off put the old snapshot over the player's edits.
+    use rig::sounds::SaveMode;
+    let (_d, mut b, mut h, mut o, mut r, _) = on_scratch("scratch-revert");
+    b.command(Cmd::Revert, &mut h, &mut o);
+    assert!(!b.on_scratch());
+    assert_eq!(names_of(&here(&mut r, &mut b, &mut h, &mut o)), ["Piano"]);
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::Scratch { on: true });
+    b.command(Cmd::SaveMode { mode: SaveMode::Locked }, &mut h, &mut o);
+    assert!(!b.on_scratch());
+    assert_eq!(names_of(&here(&mut r, &mut b, &mut h, &mut o)), ["Piano"]);
+}
+
+#[test]
+fn undoing_a_send_switches_off_only_the_unit_it_switched_on() {
+    // Reported 2026-12-12: the undo put both units back, so a delay switched on afterwards on
+    // the screen went off too.
+    let (_d, mut b, mut h, mut o) = started("send-undo-one-unit");
+    let mut r = Remote::new();
+    named(&mut b, &mut h, &mut r, &mut o);
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::SetSound { layer: 0, edit: SoundEdit { reverb_send: Some(0.4), ..Default::default() } });
+    b.command(Cmd::Fx { unit: 1, param: "on".into(), delta: 1.0 }, &mut h, &mut o);
+    assert_eq!(here(&mut r, &mut b, &mut h, &mut o)["fx"]["delay_on"], true);
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::Undo);
+    let fx = &here(&mut r, &mut b, &mut h, &mut o)["fx"];
+    assert_eq!(fx["reverb_on"], false, "{fx}");
+    assert_eq!(fx["delay_on"], true, "the player's delay stays on: {fx}");
+}
+
+#[test]
+fn moving_the_set_leaves_the_scratch_step_first() {
+    let (d, mut b, mut h, mut o) = started("remote-scratch-goto");
+    let mut r = Remote::new();
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Piano".into() });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::Save);
+    let before = files(&d.join("sounds"));
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::Scratch { on: true });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Organ".into() });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::Goto { song: 1, step: 0 });
+    assert_eq!(ask(&mut r, &mut b, &mut h, &mut o, Ask::Status)["scratch"], false);
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::Goto { song: 0, step: 0 });
+    let st = ask(&mut r, &mut b, &mut h, &mut o, Ask::Step { song: None, step: None });
+    assert_eq!(st["sounds"].as_array().unwrap().len(), 1, "{st}");
+    assert_eq!(st["sounds"][0]["name"], "Piano");
+    b.tick(&mut h, Instant::now() + Duration::from_secs(30));
+    assert_eq!(files(&d.join("sounds")), before);
 }
 
 fn exits(o: &Rec) -> Vec<u8> {
@@ -796,7 +1088,7 @@ fn a_step_from_a_step_preset_is_updated_and_an_imported_one_keeps_its_original()
     let (d, mut b, mut h, mut o) = started("screen-preset-step-update");
     let mut r = Remote::new();
     ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Piano".into() });
-    ask(&mut r, &mut b, &mut h, &mut o, Ask::SavePreset { kind: "step".into(), name: "Ballad".into(), layer: None, notes: None, tags: None, replace: false });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::SavePreset { kind: "step".into(), name: "Ballad".into(), layer: None, notes: None, tags: None, replace: false, layers: None });
     // Make it look imported, as an importer writes it.
     let lib = d.join("library");
     let mut p = rig::library::load(&lib, rig::library::Kind::Step, "Ballad").unwrap();
@@ -1013,7 +1305,7 @@ fn a_step_preset_with_a_midi_out_layer_loads() {
     let mut r = Remote::new();
     ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Piano".into() });
     ask(&mut r, &mut b, &mut h, &mut o, Ask::AddMidiOut);
-    let saved = r.answer(&mut b, Ask::SavePreset { kind: "step".into(), name: "Piano and out".into(), layer: None, notes: None, tags: None, replace: false }, &mut h, &mut o);
+    let saved = r.answer(&mut b, Ask::SavePreset { kind: "step".into(), name: "Piano and out".into(), layer: None, notes: None, tags: None, replace: false, layers: None }, &mut h, &mut o);
     assert!(saved.is_ok(), "saving: {saved:?}");
     let back = r.answer(&mut b, Ask::LoadPreset { kind: "step".into(), name: "Piano and out".into() }, &mut h, &mut o);
     assert!(back.is_ok(), "loading: {back:?}");
@@ -1076,10 +1368,10 @@ fn trying_ready(name: &str) -> (PathBuf, Brain, FakeHosts, Rec, Remote) {
     let (d, mut b, mut h, mut o) = started(name);
     let mut r = Remote::new();
     ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Organ".into() });
-    ask(&mut r, &mut b, &mut h, &mut o, Ask::SavePreset { kind: "step".into(), name: "Alpha".into(), layer: None, notes: None, tags: None, replace: false });
-    ask(&mut r, &mut b, &mut h, &mut o, Ask::SavePreset { kind: "sound".into(), name: "Solo Organ".into(), layer: Some(0), notes: None, tags: None, replace: false });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::SavePreset { kind: "step".into(), name: "Alpha".into(), layer: None, notes: None, tags: None, replace: false, layers: None });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::SavePreset { kind: "sound".into(), name: "Solo Organ".into(), layer: Some(0), notes: None, tags: None, replace: false, layers: None });
     ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Piano".into() });
-    ask(&mut r, &mut b, &mut h, &mut o, Ask::SavePreset { kind: "step".into(), name: "Beta".into(), layer: None, notes: None, tags: None, replace: false });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::SavePreset { kind: "step".into(), name: "Beta".into(), layer: None, notes: None, tags: None, replace: false, layers: None });
     ask(&mut r, &mut b, &mut h, &mut o, Ask::RemoveSound { layer: 0 });
     ask(&mut r, &mut b, &mut h, &mut o, Ask::SetSound { layer: 0, edit: SoundEdit { name: Some("Mine".into()), ..Default::default() } });
     b.tick(&mut h, Instant::now() + Duration::from_secs(5));
@@ -1197,4 +1489,79 @@ fn pushing_the_wheel_while_trying_adds_the_preset_to_the_song() {
     b.tick(&mut h, Instant::now() + Duration::from_secs(5));
     let f = song_file(&d, "s1").unwrap();
     assert!(!f.contains("Mine") && f.contains("Beta"), "{f}");
+}
+
+#[test]
+fn the_screen_says_it_is_on_the_scratch_step_until_it_ends() {
+    // Ours (2026-12-12, review of PR 96): the player at the MPC sees an empty step while Claude
+    // builds there; a later message ("Claude changed …") must not hide that nothing is saved.
+    let (_d, mut b, mut h, mut o) = started("remote-scratch-screen");
+    let mut r = Remote::new();
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::Scratch { on: true });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Organ".into() });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::SetSound { layer: 0, edit: SoundEdit { level_db: Some(-3.0), ..Default::default() } });
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.message.contains("Scratch step"), "{}", v.message);
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::Scratch { on: false });
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(!v.message.contains("Scratch step"), "{}", v.message);
+}
+
+#[test]
+fn a_song_added_through_the_socket_goes_after_the_one_playing_and_the_set_stays() {
+    let (d, mut b, mut h, mut o) = started("remote-add-song");
+    // A set file exists, as after any sync.
+    setlist::Cache::new(d.join("setlist.json")).save(&set()).unwrap();
+    let mut r = Remote::new();
+    let a = ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSong { title: Some("Wonderwall".into()) });
+    assert_eq!((a["index"].clone(), a["jam"].clone()), (serde_json::json!(1), serde_json::json!(false)));
+    let a = ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSong { title: None });
+    assert_eq!(a["added"], "Jam");
+    let set = ask(&mut r, &mut b, &mut h, &mut o, Ask::Set);
+    let titles: Vec<&str> = set["songs"].as_array().unwrap().iter().map(|s| s["title"].as_str().unwrap()).collect();
+    assert_eq!(titles, ["Song s1", "Jam", "Wonderwall", "Song s2", "Song s3"]);
+    assert_eq!(set["current"]["song"], 0, "the set did not move");
+    // Kept across a sync: the extras file beside the cache has both.
+    let extras = std::fs::read_to_string(d.join(setlist::EXTRAS_FILE)).unwrap();
+    assert!(extras.contains("Wonderwall") && extras.contains("Jam"));
+    assert!(r.answer(&mut b, Ask::AddSong { title: Some("x".repeat(61)) }, &mut h, &mut o).is_err());
+}
+
+#[test]
+fn parts_come_from_a_midi_file_and_pads_from_the_library_and_both_undo() {
+    let (d, mut b, mut h, mut o) = started("remote-parts-pads");
+    let mut r = Remote::new();
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Piano".into() });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Organ".into() });
+    let midi = d.join("midi");
+    std::fs::create_dir_all(&midi).unwrap();
+    let note = |key, start| rig::smf::Note { track: 0, channel: 0, key, vel: 100, start, len: 240 };
+    std::fs::write(midi.join("song.mid"), rig::smf::write_with_markers(480, 120.0, &[note(40, 0), note(45, 1920)], &[(0, "Verse"), (1920, "Chorus")])).unwrap();
+    let files = ask(&mut r, &mut b, &mut h, &mut o, Ask::PartFiles);
+    assert_eq!(files["files"][0]["file"], "song.mid");
+    let p = ask(&mut r, &mut b, &mut h, &mut o, Ask::SetParts(rig::control::PartsEdit { import: Some(0), ..Default::default() }));
+    assert_eq!(p["parts"].as_array().unwrap().len(), 1);
+    // The same file again is no error: the parts are just the same.
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::PartFiles);
+    let p = ask(&mut r, &mut b, &mut h, &mut o, Ask::SetParts(rig::control::PartsEdit { import: Some(0), ..Default::default() }));
+    assert_eq!(p["parts"].as_array().unwrap().len(), 1);
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::Undo);
+    let p = ask(&mut r, &mut b, &mut h, &mut o, Ask::SetParts(rig::control::PartsEdit { part: Some(0), target: Some(1), launch: Some("beat".into()), ..Default::default() }));
+    assert_eq!((p["parts"][0]["target"].clone(), p["parts"][0]["launch"].clone()), (serde_json::json!("Organ"), serde_json::json!("beat")));
+    assert_eq!(ask(&mut r, &mut b, &mut h, &mut o, Ask::Set)["songs"][0]["parts"].as_array().unwrap().len(), 1);
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::Undo);
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::Undo);
+    assert_eq!(ask(&mut r, &mut b, &mut h, &mut o, Ask::Set)["songs"][0]["parts"], serde_json::json!([]), "both undone");
+
+    // A sample in the library, on pads from B1 for the whole song.
+    let lib = samples::Library::new(d.join("samples"));
+    let id = lib.add("Two hits", "", &samples::Audio::new(44100, vec![vec![0.25f32; 44100]]), None).unwrap();
+    let l = ask(&mut r, &mut b, &mut h, &mut o, Ask::SampleList);
+    assert_eq!(l["samples"][0]["id"], id.as_str());
+    let p = ask(&mut r, &mut b, &mut h, &mut o, Ask::SetPads(rig::control::PadsEdit { sample: Some("two hits".into()), pad: 16, as_: Some("one".into()), song: true, clear: vec![] }));
+    assert_eq!(p["pads"][0]["pad"], "B1");
+    assert_eq!(ask(&mut r, &mut b, &mut h, &mut o, Ask::Set)["songs"][0]["pads"], 1);
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::Undo);
+    assert_eq!(ask(&mut r, &mut b, &mut h, &mut o, Ask::Set)["songs"][0]["pads"], 0);
+    assert!(r.answer(&mut b, Ask::SetPads(rig::control::PadsEdit { sample: Some("none such".into()), ..Default::default() }), &mut h, &mut o).is_err());
 }

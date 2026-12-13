@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Gigmeister
 //! live-mcp: the Live OS as an MCP server on stdio (see lib.rs).
 //!
-//!   live-mcp                       the MPC over SSH (MPC_HOST, default root@mpc.local):
+//!   live-mcp                       the MPC over SSH (MPC_HOST, default root@mpc-key-37.local):
 //!                                  runs `livectl --pipe` there, the login Developer Mode gives
 //!   live-mcp --host root@10.0.0.5  another address
 //!   live-mcp --sim [DIR]           the Mac simulator (DIR/control.sock, default
@@ -115,7 +115,32 @@ impl Line {
     }
 }
 
+/// One argument for the remote shell ssh hands the command to: single-quoted, so a name with
+/// spaces or quotes stays one argument and nothing in it runs.
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 impl Link for Line {
+    fn livectl(&mut self, args: &[String]) -> Result<String, String> {
+        let Where::Ssh(host) = &self.at else {
+            return Err("Setups are on the MPC's SD card or USB stick: live-mcp reaches them only over SSH, not with --sim or --socket".into());
+        };
+        validate_host(host)?;
+        let remote = std::iter::once(LIVECTL.to_string()).chain(args.iter().map(|a| shell_quote(a))).collect::<Vec<_>>().join(" ");
+        let out = Command::new("ssh")
+            .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", host, &remote])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("ssh: {e}"))?;
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        if out.status.success() {
+            Ok(text)
+        } else {
+            Err(if text.trim().is_empty() { format!("livectl failed ({})", out.status) } else { text })
+        }
+    }
+
     fn ask(&mut self, q: &Value) -> Result<Value, String> {
         // The engine closes a line idle for 12 hours; a write on it would break unsent and
         // could not safely be tried again, so a line nearly that old is opened afresh first.
@@ -149,10 +174,16 @@ impl Link for Line {
     }
 }
 
+/// The SSH login used when no --host is given: MPC_HOST, else the Key 37's own name (as
+/// tools/boot/deploy.sh). Seen 2026-12-12: root@mpc.local, the old default, does not resolve.
+fn default_host(env: Option<String>) -> String {
+    env.filter(|h| !h.trim().is_empty()).unwrap_or_else(|| "root@mpc-key-37.local".into())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    let mut at = Where::Ssh(std::env::var("MPC_HOST").unwrap_or_else(|_| "root@mpc.local".into()));
+    let mut at = Where::Ssh(default_host(std::env::var("MPC_HOST").ok()));
     let mut read_only = false;
     let mut it = args.iter().peekable();
     while let Some(a) = it.next() {
@@ -218,6 +249,15 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
+    fn the_default_host_is_the_key_37() {
+        // Seen 2026-12-12: root@mpc.local does not resolve on a test network; the unit answers
+        // as mpc-key-37.local (deploy.sh and docs/live-mcp.md use that name too).
+        assert_eq!(default_host(None), "root@mpc-key-37.local");
+        assert_eq!(default_host(Some("root@10.0.0.5".into())), "root@10.0.0.5");
+        assert_eq!(default_host(Some("".into())), "root@mpc-key-37.local");
+    }
+
+    #[test]
     fn rejects_dash_prefixed_ssh_host() {
         assert!(validate_host("root@mpc.local").is_ok());
         assert!(validate_host("10.0.0.5").is_ok());
@@ -228,6 +268,14 @@ mod tests {
         let line = Line { at: Where::Ssh("-oProxyCommand=id".into()), conn: None, used: std::time::Instant::now() };
         let err = line.open().err().expect("dash-prefixed host must be rejected before spawning ssh");
         assert!(err.contains("invalid ssh host"), "{err}");
+    }
+
+    #[test]
+    fn a_setup_name_stays_one_argument_on_the_mpc() {
+        assert_eq!(shell_quote("Band B"), "'Band B'");
+        assert_eq!(shell_quote("it's; rm -rf /"), "'it'\\''s; rm -rf /'");
+        let mut sim = Line { at: Where::Socket("/nowhere".into()), conn: None, used: std::time::Instant::now() };
+        assert!(sim.livectl(&["--setup-list".into()]).unwrap_err().contains("only over SSH"));
     }
 
     #[test]

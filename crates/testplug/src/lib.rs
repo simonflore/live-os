@@ -30,6 +30,17 @@ struct Instance {
     sched_file: Option<String>,
     crash_on_close: bool,
     ignore_fault_ccs: bool,
+    /// Setting param 1 reloads the "patch": param 0 goes back to 0.8 (like OB-Xd's patch browser).
+    param1_reloads: bool,
+    /// Param 1 is an action (like a sample browser parameter): reads back 0, each set is counted
+    /// and read at index 1000.
+    param1_action: bool,
+    param1_sets: f32,
+    /// Param 1 is a select button (like M-One's Slot 1-20): every set loads that slot's program,
+    /// so param 0 goes to 0.19 whatever was there; it reads back what it was given. Sets are
+    /// counted and read at index 1001.
+    param1_select: bool,
+    param1_presses: f32,
     arrangement: [i32; 4],
     chunk: [u8; 8],
     fault: Option<Fault>,
@@ -93,6 +104,11 @@ pub unsafe extern "C" fn VSTPluginMain(host: HostCallback) -> *mut AEffect {
         crash_on_close: std::env::var_os("TESTPLUG_CRASH_ON_CLOSE").is_some(),
         // Act like a real plugin: CC 118 and 119 are ordinary controllers, not fault triggers.
         ignore_fault_ccs: std::env::var_os("TESTPLUG_IGNORE_FAULT_CCS").is_some(),
+        param1_reloads: std::env::var_os("TESTPLUG_PARAM1_RELOADS").is_some(),
+        param1_action: std::env::var_os("TESTPLUG_PARAM1_ACTION").is_some(),
+        param1_sets: 0.0,
+        param1_select: std::env::var_os("TESTPLUG_PARAM1_SELECT").is_some(),
+        param1_presses: 0.0,
         arrangement: [99; 4],
         chunk: [0; 8],
         fault: None,
@@ -236,13 +252,36 @@ unsafe extern "C" fn dispatcher(e: *mut AEffect, op: i32, idx: i32, v: VstIntPtr
 }
 
 unsafe extern "C" fn set_parameter(e: *mut AEffect, i: i32, v: f32) {
-    if let Some(p) = inst(e).params.get_mut(i as usize) {
+    let me = inst(e);
+    if i == 1 && me.param1_action {
+        me.param1_sets += 1.0;
+        return;
+    }
+    if let Some(p) = me.params.get_mut(i as usize) {
         *p = v;
+    }
+    if i == 1 && me.param1_reloads {
+        me.params[0] = 0.8;
+    }
+    if i == 1 && me.param1_select {
+        me.param1_presses += 1.0;
+        me.params[0] = 0.19;
     }
 }
 
 unsafe extern "C" fn get_parameter(e: *mut AEffect, i: i32) -> f32 {
-    inst(e).params.get(i as usize).copied().unwrap_or(0.0)
+    let me = inst(e);
+    if me.param1_action {
+        match i {
+            1 => return 0.0,
+            1000 => return me.param1_sets,
+            _ => {}
+        }
+    }
+    if i == 1001 {
+        return me.param1_presses;
+    }
+    me.params.get(i as usize).copied().unwrap_or(0.0)
 }
 
 #[no_mangle]

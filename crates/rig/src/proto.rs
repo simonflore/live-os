@@ -180,6 +180,10 @@ pub enum Cmd {
     ScaleEdit { field: String, delta: i32 },
     /// Chord and key detection from the notes played on or off (`sounds::Global::chord_detect`), saved.
     ChordDetect { on: bool },
+    /// The PADS window (`sounds::PadPerform`, MPC OS's Pad Perform): "on" (the pads play notes
+    /// or not), "kind", "root", "scale", "octave", "chord", stepped by `delta`. Saved.
+    /// Ours (2026-12-13).
+    PadPerform { field: String, delta: i32 },
     /// The current step's tempo (`sounds::StepTempo`): "song", "follow" or "catch", saved with
     /// the song; "next" steps through them. Ours (2026-12-11).
     StepTempo { mode: String },
@@ -279,6 +283,17 @@ pub enum Cmd {
     FxBypass { unit: usize },
     /// Unit `unit` swaps places with the next (`delta` 1) or previous (-1) unit in use.
     FxMove { unit: usize, delta: i32 },
+    /// The selected sound's FX plugins (effect plugins it plays through, `Layer::fx_plugins`):
+    /// effect `plugin` added after the others, then edited on the Sound page. Ours (2026-12-13).
+    AddFx { plugin: String },
+    /// Edit its FX plugin `index` on the Sound page (selecting a sound goes back to it).
+    EditFx { index: usize },
+    /// Its FX plugin `index` bypassed, or on again.
+    BypassFx { index: usize },
+    /// Its FX plugin `index` swaps places with the next (`delta` 1) or previous (-1) one.
+    MoveFx { index: usize, delta: i32 },
+    /// Its FX plugin `index` taken out.
+    RemoveFx { index: usize },
     /// The selected sound's own effect chain: added if it has none, then edited on the Sound page.
     Insert,
     RemoveInsert,
@@ -392,6 +407,14 @@ pub struct PresetLink {
     /// No longer in the library (deleted or renamed): it can only be saved as a new one.
     #[serde(default)]
     pub gone: bool,
+}
+
+/// One of a sound's FX plugins (`Layer::fx_plugins`): its folder, and whether it is on (not
+/// bypassed).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct FxPluginView {
+    pub plugin: String,
+    pub on: bool,
 }
 
 /// One unit of the chain the Sound page edits: its type (`fxunits::TYPES` index, the kept one
@@ -609,6 +632,9 @@ pub struct LayerView {
     /// Its own effect chain's units ("Compressor · Twin Amp 1"), when it has one.
     #[serde(default)]
     pub insert: Option<String>,
+    /// The effect plugins it plays through after that, in order.
+    #[serde(default)]
+    pub fx_plugins: Vec<FxPluginView>,
     /// Its heel level when it follows the expression pedal, dB.
     #[serde(default)]
     pub expression: Option<f32>,
@@ -841,6 +867,9 @@ pub struct View {
     /// Chord and key detection from the notes played (Global, saved).
     #[serde(default)]
     pub chord_detect: bool,
+    /// The PADS window (MPC OS's Pad Perform).
+    #[serde(default)]
+    pub pads: PadsView,
     /// The key heard from the notes played ("Em"), empty when none yet or detection is off.
     #[serde(default)]
     pub heard_key: String,
@@ -1034,6 +1063,15 @@ pub struct View {
     /// The Sound page edits the selected sound's own effect chain.
     #[serde(default)]
     pub editing_insert: bool,
+    /// The Sound page edits the selected sound's FX plugin at this place.
+    #[serde(default)]
+    pub editing_fx: Option<usize>,
+    /// Installed effect plugins (folder names), for a sound's FX plugins.
+    #[serde(default)]
+    pub effects: Vec<String>,
+    /// There is an FX rack plugin (`devices.json`): a sound can have its own chain of units.
+    #[serde(default)]
+    pub has_rack_plugin: bool,
     /// The units of the chain being edited (a rack or an own chain), all eight; empty otherwise.
     /// The unit whose knobs the Q-Links turn is `section`.
     #[serde(default)]
@@ -1193,4 +1231,26 @@ pub struct HostStat {
 
 fn is_zero_u16(v: &u16) -> bool {
     *v == 0
+}
+
+/// The PADS window: what the pads play while they play notes (`sounds::PadPerform`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct PadsView {
+    /// The pads play notes now.
+    pub on: bool,
+    /// "Chromatic", "Notes", "Chords", "Chromatic chords".
+    pub kind: String,
+    /// "Song" or a note name ("E").
+    pub root: String,
+    /// The scale's label ("Key's own", "Dorian").
+    pub scale: String,
+    pub octave: i8,
+    /// The chord type ("1-3-5", "Minor7"), empty for one note a pad.
+    pub chord: String,
+    /// In words: "Chords 1-3-5 in E minor".
+    pub label: String,
+    /// The bank shown, 0..8 (A-H).
+    pub bank: u8,
+    /// What pads 1-16 of the bank play: a note or a chord name, empty when silent.
+    pub names: Vec<String>,
 }

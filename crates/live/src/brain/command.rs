@@ -73,7 +73,7 @@ impl Brain {
             Cmd::PanelFocus { param } => self.panel_focus(param, h),
             Cmd::ResetParam { param } => self.reset_param(param, h, o),
             Cmd::ResetKnob { knob } => {
-                if (1..=4).contains(&knob) && !self.sel_layer().is_some_and(|l| l.is_midi_out() && self.editing_rack.is_none() && !self.editing_insert) {
+                if (1..=4).contains(&knob) && !self.sel_layer().is_some_and(|l| l.is_midi_out() && !self.on_chain()) {
                     if let Some(i) = self.knob_param(knob) {
                         self.reset_param(i as i32, h, o);
                     }
@@ -98,6 +98,7 @@ impl Brain {
             }
             Cmd::Rescan => {
                         self.plugins = offer(&self.devtab, list_plugins(&self.paths.plugins));
+                self.effects = effects_of(&self.devtab, &self.paths.plugins);
                 self.line_in_plugins = line_in_plugins(&self.paths.plugins, &self.plugins);
                 self.skins.clear();
                 self.skin_seen.borrow_mut().clear();
@@ -154,6 +155,7 @@ impl Brain {
             Cmd::MidiLayer { field, delta } => self.midi_layer(&field, delta, o),
             Cmd::ArpEdit { field, delta } => self.arp_edit(&field, delta, o),
             Cmd::ScaleEdit { field, delta } => self.scale_edit(&field, delta, o),
+            Cmd::PadPerform { field, delta } => self.pad_perform_edit(&field, delta, o),
             Cmd::MidiRole { device, role } => self.midi_role(&device, &role, o),
             Cmd::MidiPanic { device } => self.midi_device_panic(&device, o),
             Cmd::DeviceShape { device, field, delta } => self.device_shape(&device, &field, delta, o),
@@ -378,6 +380,7 @@ impl Brain {
             }
             Cmd::Save => {
                 self.faulted = false; // the player looked and chose to keep it
+                self.scratch_end(h, o); // the song's own sounds are saved, never the scratch's
                 match self.save_mode {
                     SaveMode::Manual | SaveMode::Locked => self.save_now(h),
                     SaveMode::Auto => {
@@ -411,7 +414,7 @@ impl Brain {
                     }
                 };
                 let layer = (kind == "sound").then_some(self.selected);
-                if let Err(e) = self.save_preset(&kind, name, layer, String::new(), Vec::new(), false, h) {
+                if let Err(e) = self.save_preset(&kind, name, layer, None, String::new(), Vec::new(), false, h) {
                     self.message = e;
                 }
             }
@@ -526,12 +529,18 @@ impl Brain {
                 if self.inserts.contains_key(&s) {
                     self.editing_rack = None;
                     self.editing_insert = true;
+                    self.editing_fx = None;
                     self.sections_for = None;
                     self.presets.clear();
                     self.refresh(h);
                     self.ask_screen("sound", o);
                 }
             }
+            Cmd::AddFx { plugin } => self.add_fx_plugin(&plugin, h, o),
+            Cmd::EditFx { index } => self.edit_fx_plugin(index, h, o),
+            Cmd::BypassFx { index } => self.bypass_fx_plugin(index, h, o),
+            Cmd::MoveFx { index, delta } => self.move_fx_plugin(index, delta, h, o),
+            Cmd::RemoveFx { index } => self.remove_fx_plugin(index, h, o),
             Cmd::FxType { unit, kind } => self.fx_type(unit, kind, h, o),
             Cmd::FxStep { unit, delta } => {
                 let Some(&t) = self.chain_types.get(unit) else { return };
@@ -545,6 +554,7 @@ impl Brain {
             Cmd::FxMove { unit, delta } => self.fx_move(unit, delta, h, o),
             Cmd::RemoveInsert => {
                 self.editing_insert = false;
+                self.editing_fx = None;
                 if self.sel_layer_mut().is_some_and(|l| l.insert.is_some()) {
                     self.edit_layer(o, |l| l.insert = None);
                     self.sections_for = None;
@@ -554,6 +564,7 @@ impl Brain {
             Cmd::EditRack { rack } => {
                 if rack < self.rack_slot.len() {
                     self.editing_insert = false;
+                    self.editing_fx = None;
                     self.editing_rack = Some(rack);
                     self.sections_for = None;
                     self.presets.clear();

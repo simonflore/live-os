@@ -362,10 +362,20 @@ pub fn fader_db(v: u8) -> f32 {
 /// device with an input a controller, one with only an output an instrument.
 /// Aux is never a default here (it comes from `Global::aux_device`).
 pub fn default_roles(name: &str, input: bool, output: bool) -> Vec<Role> {
+    default_roles_for(name, input, output, false)
+}
+
+/// As `default_roles`, on an MPC with keys or without (`keyless`: an MPC One, Live or XL). Without
+/// keys a USB device with an input is also KEYS, so a keyboard plugged in plays the sounds at once.
+/// Ours, 2026-12-13.
+pub fn default_roles_for(name: &str, input: bool, output: bool, keyless: bool) -> Vec<Role> {
     if name == DIN {
         return vec![Role::Sound, Role::Clock];
     }
     let mut v = Vec::new();
+    if input && keyless {
+        v.push(Role::Keys);
+    }
     if input {
         v.push(Role::Controller);
     }
@@ -656,6 +666,9 @@ mod tests {
         assert_eq!(default_roles(DIN, true, true), vec![Role::Sound, Role::Clock]);
         assert_eq!(default_roles("Launchkey", true, true), vec![Role::Controller]);
         assert_eq!(default_roles("Prophet", false, true), vec![Role::Sound]);
+        assert_eq!(default_roles_for("Launchkey", true, true, true), vec![Role::Keys, Role::Controller], "keyless MPC: a keyboard plays");
+        assert_eq!(default_roles_for(DIN, true, true, true), vec![Role::Sound, Role::Clock]);
+        assert_eq!(default_roles_for("Prophet", false, true, true), vec![Role::Sound]);
         let d: DeviceRoles = serde_json::from_str(r#"{"name":"FCB","roles":["pedals"]}"#).unwrap();
         assert_eq!(d.roles, vec![Role::Pedals]);
         assert_eq!(describe([0xB0, 64, 127]), "CC 64 = 127 · ch 1");

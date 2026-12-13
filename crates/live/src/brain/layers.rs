@@ -14,6 +14,7 @@ impl Brain {
     pub(super) fn add_layer_as(&mut self, mut layer: Layer, keep_state: bool, h: &mut dyn Hosts, o: &mut dyn Out) {
         self.editing_rack = None;
         self.editing_insert = false;
+        self.editing_fx = None;
         let plugin = layer.plugin.clone();
         let plugin = plugin.as_str();
         let Some(g) = self.song().map(|s| s.song_id.clone()) else { return };
@@ -56,8 +57,8 @@ impl Brain {
     }
 
     pub(super) fn remove_layer(&mut self, h: &mut dyn Hosts, o: &mut dyn Out) {
-        if self.editing_rack.take().is_some() || std::mem::take(&mut self.editing_insert) {
-            return; // a rack's page was showing: nothing of the step's to remove
+        if self.editing_rack.take().is_some() | std::mem::take(&mut self.editing_insert) | self.editing_fx.take().is_some() {
+            return; // a rack's or an effect's page was showing: nothing of the step's to remove
         }
         let Some(g) = self.song().map(|s| s.song_id.clone()) else { return };
         let Some(src) = self.source() else { return };
@@ -123,6 +124,7 @@ impl Brain {
     pub(super) fn set_plugin(&mut self, plugin: &str, h: &mut dyn Hosts, o: &mut dyn Out) {
         self.editing_rack = None;
         self.editing_insert = false;
+        self.editing_fx = None;
         let Some(s) = self.layer_slot() else {
             return self.add_layer(plugin, h, o);
         };
@@ -235,6 +237,9 @@ impl Brain {
     pub(super) fn set_program(&mut self, index: i32, h: &mut dyn Hosts, o: &mut dyn Out) {
         let Some(s) = self.edit_slot(h, o) else { return };
         if let Some(Resp::Ok) = h.call(s, Req::SetProgram { index }) {
+            if self.editing_fx.is_some() {
+                self.fx_plugin_edited(s, h); // its preset is its settings: kept with the sound
+            }
             self.edited();
             self.refresh(h);
             self.pad_lights(o);
@@ -253,6 +258,9 @@ fn keep_unplugged(old: &Layer, l: &mut Layer) {
     (l.channel, l.input, l.aux, l.aux_keys, l.audio_in) = (old.channel, old.input.clone(), old.aux, old.aux_keys, old.audio_in);
     (l.sends, l.rack_sends, l.racks_only) = (old.sends, old.rack_sends.clone(), old.racks_only);
     (l.insert, l.insert_kept) = (old.insert.clone(), old.insert_kept.clone());
+    if !l.is_midi_out() {
+        l.fx_plugins = old.fx_plugins.clone();
+    }
     l.morphs = old.morphs.iter().filter(|m| m.on != sounds::MorphOn::Sound).cloned().collect();
     l.arp = old.arp.clone();
     if old.name != sounds::short_name(&old.plugin) {

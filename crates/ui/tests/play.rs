@@ -24,11 +24,17 @@ fn what_simple_cannot_edit_is_named_and_fits_one_line() {
         l.insert = None;
         l.morphs.clear();
         l.arp = None;
+        l.scale = None;
     }
     assert!(ui::play_extras(&v).is_empty());
     v.layers[0].arp = Some(Default::default());
     assert_eq!(ui::play_extras(&v).len(), 1);
     assert!(ui::play_extras(&v)[0].starts_with("Arp on "));
+    // A scale lock plays other notes than the keys pressed: it is named too.
+    v.layers[0].arp = None;
+    v.layers[0].scale = Some(Default::default());
+    assert_eq!(ui::play_extras(&v).len(), 1);
+    assert!(ui::play_extras(&v)[0].starts_with("Scale lock on "));
     for l in &mut v.layers {
         l.morphs = "wheel".into();
         l.insert = Some("Hall".into());

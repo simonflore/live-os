@@ -15,6 +15,12 @@ pub const PROTOCOL: &str = "2025-06-18";
 /// The line to the engine: one question out, its answer back (both one JSON line).
 pub trait Link {
     fn ask(&mut self, q: &Value) -> Result<Value, String>;
+
+    /// `livectl` run once on the MPC with these arguments (setups: docs/setups.md), its output.
+    /// Only a line over SSH reaches the unit's drives.
+    fn livectl(&mut self, _args: &[String]) -> Result<String, String> {
+        Err("Setups are on the MPC's SD card or USB stick: live-mcp reaches them only over SSH, not with --sim or --socket".into())
+    }
 }
 
 pub const INSTRUCTIONS: &str = "Live OS is a custom live app on an MPC Key 37 G2. A setlist has \
@@ -23,7 +29,11 @@ zone, level, transpose, velocity range and sends to the step's reverb and delay.
 nearest earlier step's. Each step has its own FX (reverb, delay and FX racks, all off on a new step); sounds can also have \
 their own FX chain (own_fx). Each chain has 8 units whose type comes from list_fx_types.\n\
 Library first: finished sounds go into the preset library (save_preset: a sound, or a whole step), which \
-the player loads where they want; live edits on the current step are for trying things out, and the player decides what is kept.\n\
+the player loads where they want; live edits on the current step are for trying things out, and the player decides what is kept. \
+To build a new sound, use the scratch step: scratch on lends the step playing now empty (nothing on it is ever saved to the song), \
+build and save_preset there, then scratch off gives the step back as it was (moving the set does too). The keybed plays the scratch \
+step meanwhile, so ask before turning it on while the player may be playing. play_notes answers with meters (peak_db per sound, \
+out_peak_db, limiter_db) for setting levels; meters reads them after the player's own playing.\n\
 How to work: status first, then get_step for the sounds, list_params with a filter (\"cutoff\", \"attack\", \"reverb\") to \
 find parameters, set_params to change them (values are 0..1; the answer shows the plugin's own display such as \"1.2 s\"), \
 play_notes to hear the result, undo to take an edit back. Edits apply to the step playing now and are heard at once. status shows \
@@ -32,8 +42,9 @@ refuses save and preset writes, and drops a song's edits once the set moves to a
 keybed plays changes), so ask before using it while the player may be playing. set_plugin cannot be undone.\n\
 Beyond the sounds: set_arp (arpeggiator, list_arp_patterns), set_scale_lock (wrong keys play scale or chord notes), set_morph (wheel, aftertouch, pedal or Q-Link sweeps), set_perform_knob (what the Perform \
 Q-Links turn), set_step (scenes I/II, which step's sounds play), set_song (transpose, timing, swing), MIDI out layers (add_midi_out, set_midi_out), \
-midi_status/set_midi/set_patch (device roles, Follow PC and its program-change table), list_device_sounds/pick_device_sound (a device's pianos and samples) \
-and set_settings (master EQ, limiter, line in, clock, scenes). play_scene, set_settings and the MIDI table act on the whole MPC: say what you change.";
+midi_status/set_midi/set_patch (device roles, Follow PC and its program-change table), list_device_sounds/pick_device_sound (a device's pianos and samples), \
+set_settings (master EQ, limiter, line in, clock, scenes), add_song (NEW or JAM after the song playing), \
+set_parts (sequencer parts from a MIDI file), set_pads (library samples on pads) and setups (list_setups, save_setup, restore_setup: the whole setup on the SD card). play_scene, set_settings and the MIDI table act on the whole MPC: say what you change.";
 
 fn int(desc: &str) -> Value {
     json!({ "type": "integer", "description": desc })
@@ -220,9 +231,21 @@ fn tools() -> Vec<Tool> {
         ),
         t(
             "play_notes",
-            "Plays notes on the current step's sounds, as the keybed would, then lets go. For hearing an edit.",
+            "Plays notes on the current step's sounds, as the keybed would, then lets go, and answers when they have rung out with how loud each sound and the output peaked (meters: peak_db per sound, out_peak_db, limiter_db; dBFS, null for silence). For hearing and levelling an edit.",
             schema(props(vec![("notes", json!({ "type": "array", "items": { "type": "integer" }, "description": "MIDI notes (60 = C4)." })), ("velocity", int("1..127, default 100.")), ("ms", int("How long, default 800, at most 10000."))]), &["notes"]),
             true,
+        ),
+        t(
+            "scratch",
+            "on: the step playing now is lent empty as a scratch step for building sounds; nothing on it is ever saved to the song (save is refused there), and save_preset keeps what is built. off: the step comes back exactly as it was (moving the set does this too). Edits from before cannot be undone across it. status shows scratch.",
+            schema(props(vec![("on", json!({ "type": "boolean" }))]), &["on"]),
+            true,
+        ),
+        t(
+            "meters",
+            "How loud each sound of the current step, the output and the limiter got since the meters were last reset (peak_db, out_peak_db: dBFS, null for silence; limiter_db: its deepest reduction). reset clears them after answering. play_notes resets and reads them by itself; use this to measure the player's own playing.",
+            schema(props(vec![("reset", json!({ "type": "boolean" }))]), &[]),
+            false,
         ),
         t(
             "list_library",
@@ -233,12 +256,13 @@ fn tools() -> Vec<Tool> {
         t("get_preset", "One preset in full: each sound's settings and a summary of its plugin state.", schema(props(vec![("kind", kind_prop()), ("name", json!({ "type": "string" }))]), &["kind", "name"]), false),
         t(
             "save_preset",
-            "Saves the current step's sound `layer` as a sound preset, or the whole step as a step preset, with the plugins' sounds as they are now. Existing names need replace (the old one goes to the library's trash). This is where finished sound design goes.",
+            "Saves the current step's sound `layer` as a sound preset, or the step as a step preset (all its sounds, or only those in `layers`), with the plugins' sounds as they are now. Existing names need replace (the old one goes to the library's trash). This is where finished sound design goes; build new sounds on the scratch step (scratch) so no song is touched.",
             schema(
                 props(vec![
                     ("kind", kind_prop()),
                     ("name", json!({ "type": "string" })),
                     ("layer", int("The sound to save (sound presets).")),
+                    ("layers", json!({ "type": "array", "items": { "type": "integer" }, "description": "Step presets: only these sounds (places on the step), not all of them." })),
                     ("notes", json!({ "type": "string", "description": "What it is for, how it was made." })),
                     ("tags", json!({ "type": "array", "items": { "type": "string" } })),
                     ("replace", json!({ "type": "boolean" })),
@@ -442,6 +466,76 @@ tempo_source (where a step that follows the tempo listens: line, line_left, line
             ),
             true,
         ),
+        t(
+            "add_song",
+            "Adds a song right after the song playing, as NEW (with a title) or JAM (without one) on the MPC: a blank song that starts with the sounds playing now, \
+kept across setlist syncs. The set does not move: goto goes there (ask first while the player may be playing). Cannot be undone here; the player removes it on the MPC.",
+            schema(props(vec![("title", json!({ "type": "string", "description": "1 to 60 characters; leave out for a Jam." }))]), &[]),
+            true,
+        ),
+        t("list_part_files", "MIDI files that can become the current song's sequencer parts (USB stick, SD card, the midi folder), for set_parts' import.", schema(Map::new(), &[]), false),
+        t(
+            "set_parts",
+            "The current song's sequencer parts (docs/sequencer.md; they play only with the sequencer on, see status): import a file from list_part_files (replaces the song's parts; \
+its markers become sections for the steps of the same name), clear them, or set one part's target (the step's sound it plays into, by place) and/or launch \
+(now, beat, bar, two_bars). Saved with the song; undo takes it back.",
+            schema(
+                props(vec![
+                    ("import", int("Index from list_part_files.")),
+                    ("clear", json!({ "type": "boolean" })),
+                    ("part", int("The part to change (0-based, list_set's parts).")),
+                    ("target", int("The sound on the current step the part plays into (0-based).")),
+                    ("launch", json!({ "type": "string", "enum": ["now", "beat", "bar", "two_bars"] })),
+                ]),
+                &[],
+            ),
+            true,
+        ),
+        t("list_samples", "The samples in the library (id, name, slices, length) and the pads playing now on this step.", schema(Map::new(), &[]), false),
+        t(
+            "set_pads",
+            "Sample pads, for the whole song (song true) or the step playing now (its own pads override the song's): a library sample (id or name from list_samples) on pads \
+from pad (0..63, A1 is 0, B1 is 16): as its slices one per pad (default), or as one pad (\"one\") or a loop (\"loop\"); clear takes pads off first. Heard at once, \
+saved with the song; undo takes it back.",
+            schema(
+                props(vec![
+                    ("sample", json!({ "type": "string" })),
+                    ("pad", int("The first pad, 0..63.")),
+                    ("as", json!({ "type": "string", "enum": ["slices", "one", "loop"] })),
+                    ("song", json!({ "type": "boolean", "description": "true: the song's pads; false (default): this step's own." })),
+                    ("clear", json!({ "type": "array", "items": { "type": "integer" }, "description": "Pads to take off, 0..63." })),
+                ]),
+                &[],
+            ),
+            true,
+        ),
+        t("list_setups", "The setups (whole Live OS setups) on the MPC's SD card or USB stick, and the backups a restore keeps. Over SSH only.", schema(Map::new(), &[]), false),
+        t(
+            "save_setup",
+            "Saves the whole setup (settings, songs' sounds, presets, set, samples) to the SD card (else a USB stick) as Settings > SETUPS does, while Live OS plays on. \
+What is saved goes in: in Manual saving, unsaved edits do not. Over SSH only.",
+            schema(
+                props(vec![
+                    ("name", json!({ "type": "string", "description": "1 to 60 characters; a setup of the same name is replaced." })),
+                    ("samples", json!({ "type": "boolean", "description": "false leaves the samples out (default true)." })),
+                ]),
+                &["name"],
+            ),
+            true,
+        ),
+        t(
+            "restore_setup",
+            "Restores a setup from list_setups: it replaces this unit's settings, sounds, presets and set (the current ones are kept as a backup), and Live OS restarts for it, \
+so the sound stops for a few seconds. Only after the player said yes: pass confirm true. Over SSH only.",
+            schema(
+                props(vec![
+                    ("folder", json!({ "type": "string", "description": "The setup's folder as list_setups prints it." })),
+                    ("confirm", json!({ "type": "boolean" })),
+                ]),
+                &["folder", "confirm"],
+            ),
+            true,
+        ),
         t("save", "Writes the current song's sounds now (edits are also written two seconds after the last one).", schema(Map::new(), &[]), true),
         t("undo", "Takes back the last edit made through these tools (on the step it was made on).", schema(Map::new(), &[]), true),
     ]
@@ -457,7 +551,7 @@ pub fn tool_list(read_only: bool) -> Value {
                 "name": t.name,
                 "description": t.desc,
                 "inputSchema": t.schema,
-                "annotations": { "readOnlyHint": !t.writes, "destructiveHint": matches!(t.name, "remove_sound" | "set_plugin" | "set_step"), "openWorldHint": false },
+                "annotations": { "readOnlyHint": !t.writes, "destructiveHint": matches!(t.name, "remove_sound" | "set_plugin" | "set_step" | "restore_setup"), "openWorldHint": false },
             })
         })
         .collect();
@@ -482,7 +576,9 @@ fn target_of(a: &Map<String, Value>) -> Result<Value, String> {
 /// A question that only reads, so it can be asked again on a new line when the old one broke
 /// (the MPC restarted lived, or the SSH login dropped) without anything happening twice.
 pub fn retry_safe(q: &Value) -> bool {
-    q.get("ask").and_then(Value::as_str).is_some_and(|a| matches!(a, "status" | "set" | "step" | "params" | "presets" | "plugins" | "fx_types" | "library" | "preset" | "arp_patterns" | "midi" | "device_sounds"))
+    // A meters reset clears them: asked twice, the second answer has lost the first's peaks.
+    let reset = q.get("reset").and_then(Value::as_bool).unwrap_or(false);
+    q.get("ask").and_then(Value::as_str).is_some_and(|a| matches!(a, "status" | "set" | "step" | "params" | "presets" | "plugins" | "fx_types" | "library" | "preset" | "arp_patterns" | "midi" | "device_sounds" | "part_files" | "sample_list") || (a == "meters" && !reset))
 }
 
 /// The control question a tool call becomes.
@@ -537,9 +633,11 @@ pub fn question(name: &str, args: &Value, read_only: bool) -> Result<Value, Stri
         "set_fx_unit" => json!({ "ask": "set_fx_unit", "target": target_of(a)?, "unit": a.get("unit").cloned().unwrap_or(Value::Null), "kind": a.get("type").cloned().unwrap_or(Value::Null) }),
         "set_fx" => pass("set_fx", &["reverb_on", "delay_on", "reverb_db", "reverb_decay", "delay_db", "delay_note", "delay_feedback"]),
         "play_notes" => pass("play", &["notes", "velocity", "ms"]),
+        "meters" => pass("meters", &["reset"]),
+        "scratch" => pass("scratch", &["on"]),
         "list_library" => pass("library", &["kind", "filter"]),
         "get_preset" => pass("preset", &["kind", "name"]),
-        "save_preset" => pass("save_preset", &["kind", "name", "layer", "notes", "tags", "replace"]),
+        "save_preset" => pass("save_preset", &["kind", "name", "layer", "layers", "notes", "tags", "replace"]),
         "update_preset" => pass("update_preset", &["kind", "layer"]),
         "edit_preset" => pass("edit_preset", &["kind", "name", "new_name", "notes", "tags", "layer", "settings"]),
         "load_preset" => pass("load_preset", &["kind", "name"]),
@@ -569,6 +667,33 @@ pub fn question(name: &str, args: &Value, read_only: bool) -> Result<Value, Stri
         "list_device_sounds" => pass("device_sounds", &["layer", "category"]),
         "pick_device_sound" => pass("pick_device_sound", &["layer", "item"]),
         "set_settings" => pass("set_settings", &["eq_low_db", "eq_mid_db", "eq_high_db", "limiter", "line_db", "clock_out", "scenes", "chord_detect", "tempo_source"]),
+        "add_song" => pass("add_song", &["title"]),
+        "list_part_files" => json!({ "ask": "part_files" }),
+        "set_parts" => pass("set_parts", &["import", "clear", "part", "target", "launch"]),
+        "list_samples" => json!({ "ask": "sample_list" }),
+        "set_pads" => pass("set_pads", &["sample", "pad", "as", "song", "clear"]),
+        "list_setups" => json!({ "livectl": ["--setup-list"] }),
+        "save_setup" => {
+            let name = a.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
+            if name.is_empty() || name.chars().count() > 60 || name.starts_with('-') {
+                return Err("A setup name is 1 to 60 characters and does not start with -".into());
+            }
+            let mut args = vec!["--setup-export".to_string(), "--name".into(), name.into()];
+            if a.get("samples").and_then(Value::as_bool) == Some(false) {
+                args.push("--no-samples".into());
+            }
+            json!({ "livectl": args })
+        }
+        "restore_setup" => {
+            if a.get("confirm").and_then(Value::as_bool) != Some(true) {
+                return Err("restore_setup replaces the whole setup and restarts Live OS: ask the player, then pass confirm true".into());
+            }
+            let folder = a.get("folder").and_then(Value::as_str).unwrap_or("");
+            if !folder.starts_with('/') || folder.contains("..") {
+                return Err("folder is a setup's full path as list_setups prints it".into());
+            }
+            json!({ "livectl": ["--setup-restore", folder, "--yes"] })
+        }
         "save" => json!({ "ask": "save" }),
         "undo" => json!({ "ask": "undo" }),
         _ => return Err(format!("No tool {name}")),
@@ -576,15 +701,21 @@ pub fn question(name: &str, args: &Value, read_only: bool) -> Result<Value, Stri
 }
 
 /// The MCP server: one JSON-RPC message in, at most one out.
+/// How long play_notes waits after letting go before it reads the meters: the release and the
+/// reverb's first tail. Ours (2026-12-12).
+pub const PLAY_TAIL_MS: u64 = 600;
+
 pub struct Server<L: Link> {
     pub link: L,
     pub read_only: bool,
     next_id: u64,
+    /// Waits while play_notes' notes sound (a test replaces it).
+    pub pause: Box<dyn FnMut(std::time::Duration)>,
 }
 
 impl<L: Link> Server<L> {
     pub fn new(link: L, read_only: bool) -> Server<L> {
-        Server { link, read_only, next_id: 1 }
+        Server { link, read_only, next_id: 1, pause: Box::new(std::thread::sleep) }
     }
 
     pub fn handle(&mut self, msg: &Value) -> Option<Value> {
@@ -611,18 +742,51 @@ impl<L: Link> Server<L> {
         })
     }
 
-    fn call(&mut self, name: &str, args: &Value) -> Value {
-        let text = |t: String, error: bool| json!({ "content": [{ "type": "text", "text": t }], "isError": error });
-        let mut q = match question(name, args, self.read_only) {
-            Ok(q) => q,
-            Err(e) => return text(e, true),
-        };
+    /// One question to the engine: its result, or why not.
+    fn ask(&mut self, mut q: Value) -> Result<Value, String> {
         q["id"] = self.next_id.into();
         self.next_id += 1;
         match self.link.ask(&q) {
-            Err(e) => text(format!("Live OS not reachable: {e}"), true),
-            Ok(reply) if reply.get("ok") == Some(&Value::Bool(true)) => text(reply.get("result").map(|r| shape(name, args, r.clone()).to_string()).unwrap_or_default(), false),
-            Ok(reply) => text(reply.get("error").and_then(Value::as_str).unwrap_or("the engine refused").to_string(), true),
+            Err(e) => Err(format!("Live OS not reachable: {e}")),
+            Ok(reply) if reply.get("ok") == Some(&Value::Bool(true)) => Ok(reply.get("result").cloned().unwrap_or(Value::Null)),
+            Ok(reply) => Err(reply.get("error").and_then(Value::as_str).unwrap_or("the engine refused").to_string()),
+        }
+    }
+
+    fn call(&mut self, name: &str, args: &Value) -> Value {
+        let text = |t: String, error: bool| json!({ "content": [{ "type": "text", "text": t }], "isError": error });
+        let q = match question(name, args, self.read_only) {
+            Ok(q) => q,
+            Err(e) => return text(e, true),
+        };
+        if let Some(cmd) = q.get("livectl").and_then(Value::as_array) {
+            let args: Vec<String> = cmd.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+            return match self.link.livectl(&args) {
+                Ok(out) => text(if out.trim().is_empty() { "Nothing found.".into() } else { out }, false),
+                Err(e) => text(e, true),
+            };
+        }
+        if name == "play_notes" {
+            // Meters cleared, notes played and rung out, meters read (an older lived without
+            // meters still plays: the answer then just has none).
+            let _ = self.ask(json!({ "ask": "meters", "reset": true }));
+            let mut r = match self.ask(q) {
+                Ok(r) => r,
+                Err(e) => return text(e, true),
+            };
+            let ms = args.get("ms").and_then(Value::as_u64).unwrap_or(800).min(10_000);
+            (self.pause)(std::time::Duration::from_millis(ms + PLAY_TAIL_MS));
+            if let Ok(m) = self.ask(json!({ "ask": "meters", "reset": false })) {
+                if !r.is_object() {
+                    r = json!({ "played": r });
+                }
+                r["meters"] = m;
+            }
+            return text(r.to_string(), false);
+        }
+        match self.ask(q) {
+            Ok(r) => text(shape(name, args, r).to_string(), false),
+            Err(e) => text(e, true),
         }
     }
 }
@@ -693,8 +857,39 @@ mod tests {
         assert_eq!(s.link.0[2]["kind"], "Hall");
         call(&mut s, "set_sound", json!({ "layer": 0, "level_db": -4 }));
         assert_eq!(s.link.0[3], json!({ "ask": "set_sound", "layer": 0, "level_db": -4, "id": 4 }));
+        call(&mut s, "scratch", json!({ "on": true }));
+        assert_eq!(s.link.0[4], json!({ "ask": "scratch", "on": true, "id": 5 }));
+        s.link.0.remove(4);
+        call(&mut s, "save_preset", json!({ "kind": "step", "name": "Trial", "layers": [6, 7] }));
+        assert_eq!(s.link.0[4], json!({ "ask": "save_preset", "kind": "step", "name": "Trial", "layers": [6, 7], "id": 6 }));
         let r = call(&mut s, "list_params", json!({}));
         assert_eq!(r["isError"], true, "a target is needed");
+    }
+
+    #[test]
+    fn play_notes_measures_what_it_played() {
+        // Ours (2026-12-12): the meters are cleared, the notes played and let go, then read, so
+        // the answer says how loud each sound came out.
+        let mut s = Server::new(Echo(vec![]), false);
+        let waited = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let w = waited.clone();
+        s.pause = Box::new(move |d| w.set(w.get() + d.as_millis() as u64));
+        let r = call(&mut s, "play_notes", json!({ "notes": [55, 59, 62], "ms": 1000 }));
+        assert_eq!(r["isError"], false, "{r}");
+        let asks: Vec<&str> = s.link.0.iter().map(|q| q["ask"].as_str().unwrap()).collect();
+        assert_eq!(asks, ["meters", "play", "meters"]);
+        assert_eq!(s.link.0[0]["reset"], true);
+        assert_eq!(s.link.0[2]["reset"], false);
+        assert!(waited.get() >= 1000 + PLAY_TAIL_MS, "the notes and their release: {}", waited.get());
+        let text: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(text["meters"]["ask"], "meters", "the meters' answer rides along: {text}");
+        let r = call(&mut s, "meters", json!({ "reset": true }));
+        assert_eq!(r["isError"], false);
+        assert_eq!(s.link.0[3], json!({ "ask": "meters", "reset": true, "id": 4 }));
+        let ro = tool_list(true);
+        assert!(ro["tools"].as_array().unwrap().iter().any(|t| t["name"] == "meters"), "reading the meters is allowed read-only");
+        assert!(retry_safe(&json!({ "ask": "meters" })), "reading them again changes nothing");
+        assert!(!retry_safe(&json!({ "ask": "meters", "reset": true })), "a reset asked twice loses the first's peaks");
     }
 
     #[test]
@@ -749,6 +944,12 @@ mod tests {
             if t.name == "play_notes" {
                 args["notes"] = json!([60]);
             }
+            if t.name.ends_with("_setup") || t.name == "list_setups" {
+                continue; // livectl on the unit, not a control question (tested apart)
+            }
+            if t.name == "set_pads" {
+                args["song"] = json!(true);
+            }
             // Only the tool's own arguments (any other is refused).
             let props = t.schema["properties"].as_object().unwrap();
             args.as_object_mut().unwrap().retain(|k, _| props.contains_key(k));
@@ -756,6 +957,23 @@ mod tests {
             q["id"] = 1.into();
             serde_json::from_value::<rig::control::Request>(q.clone()).unwrap_or_else(|e| panic!("{}: {e} in {q}", t.name));
         }
+    }
+
+    #[test]
+    fn setups_go_to_livectl_on_the_unit() {
+        let q = question("save_setup", &json!({ "name": "Band B", "samples": false }), false).unwrap();
+        assert_eq!(q, json!({ "livectl": ["--setup-export", "--name", "Band B", "--no-samples"] }));
+        assert!(question("save_setup", &json!({ "name": "--yes" }), false).is_err(), "no option slips in as a name");
+        assert!(question("restore_setup", &json!({ "folder": "/media/sd/Live OS Setups/Band B", "confirm": false }), false).unwrap_err().contains("ask the player"));
+        assert!(question("restore_setup", &json!({ "folder": "--yes", "confirm": true }), false).is_err());
+        let q = question("restore_setup", &json!({ "folder": "/media/sd/Live OS Setups/Band B", "confirm": true }), false).unwrap();
+        assert_eq!(q["livectl"][2], "--yes");
+        assert!(question("save_setup", &json!({ "name": "x" }), true).is_err(), "read-only refuses it");
+        // A line that is not SSH says so, as a tool error.
+        let mut s = Server::new(Echo(vec![]), false);
+        let r = call(&mut s, "list_setups", json!({}));
+        assert_eq!(r["isError"], true);
+        assert!(s.link.0.is_empty(), "nothing reached the control socket");
     }
 
     #[test]
@@ -810,6 +1028,9 @@ mod tests {
     #[test]
     fn every_reading_question_is_tried_again_after_the_line_broke_and_no_edit_is() {
         for t in tools() {
+            if t.name.ends_with("_setup") || t.name == "list_setups" {
+                continue; // livectl on the unit, never a control question
+            }
             let props = t.schema["properties"].as_object().unwrap();
             let args = if props.contains_key("layer") { json!({ "layer": 0 }) } else { json!({}) };
             let mut q = question(t.name, &args, false).unwrap_or_else(|e| panic!("{}: {e}", t.name));

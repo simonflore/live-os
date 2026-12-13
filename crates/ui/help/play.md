@@ -8,8 +8,8 @@ Only for a song with more than one step. Tap a step to go there; [−] and [+] g
 
 ## The sounds
 area: 24 150 900 500
-hands: PADS 1-8 | PADS 9-16 | Q-LINKS
-One row per sound on this step. Tap a row, or touch a Q-Link, and it opens into its four knobs; Q4 is always its level. [ON] mutes and unmutes it, [NAME] renames it. The row folds again on a step change or a tap outside. The last row is the step's reverb and delay ([FX]).
+hands: PADS 1-8 | PADS 9-16 | Q-LINKS | WHEEL
+One row per sound on this step. Tap a row, or touch a Q-Link, and it opens into its four knobs; Q4 is always its level. The wheel browses the open sound's presets in cyan without loading; push it ([PUSH TO LOAD]) to load. [ON] mutes and unmutes it, [NAME] renames it. The row folds again on a step change or a tap outside. The last row is the step's reverb and delay ([FX]).
 
 ## Next song
 area: 940 150 316 104

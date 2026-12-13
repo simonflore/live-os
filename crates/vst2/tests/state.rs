@@ -36,12 +36,21 @@ fn state_is_applied_before_prepare() {
 }
 
 #[test]
-fn params_override_after_chunk() {
+fn the_chunk_is_the_sound_and_no_parameter_is_set_after_it() {
+    // As the MPC and DAWs restore a VST2: the parameters saved beside a chunk are not replayed.
     let mut a = opened();
     a.set_parameter(0, 0.25);
     let chunk = a.get_chunk().unwrap();
     let mut b = Plugin::load(&testplug_path()).unwrap();
     let state = PluginState { program: 0, chunk: Some(chunk), params: vec![(0, 0.5)] };
+    b.open_like_mpc(44100.0, 128, Some(&state)).unwrap();
+    assert_eq!(b.get_parameter(0), 0.25);
+}
+
+#[test]
+fn a_state_without_a_chunk_is_its_parameters() {
+    let mut b = Plugin::load(&testplug_path()).unwrap();
+    let state = PluginState { program: 0, chunk: None, params: vec![(0, 0.5)] };
     b.open_like_mpc(44100.0, 128, Some(&state)).unwrap();
     assert_eq!(b.get_parameter(0), 0.5);
 }

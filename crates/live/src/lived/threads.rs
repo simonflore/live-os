@@ -102,7 +102,10 @@ pub(super) fn reopen<T>(dev: &str, within: Duration, open: impl Fn(&str) -> Resu
     }
 }
 
-pub(super) fn midi_thread(dev: String, mut port: MidiIn, ring: Arc<Ring<Event, 1024>>, rt_on: bool) {
+/// `unmapped`: how many messages this OS does not understand to log, for a model nobody has
+/// tried (its control map is not known: docs/OTHER-MODELS.md). 0 on the Key 37, whose Public
+/// port repeats every button as a transport CC.
+pub(super) fn midi_thread(dev: String, mut port: MidiIn, ring: Arc<Ring<Event, 1024>>, rt_on: bool, mut unmapped: u32) {
     if rt_on {
         rt::setup("lived-midi", Some(MIDI_CPU), MIDI_PRIO);
     }
@@ -128,8 +131,16 @@ pub(super) fn midi_thread(dev: String, mut port: MidiIn, ring: Arc<Ring<Event, 1
             }
         };
         for &b in &buf[..n] {
-            if let Some(e) = parser.push(b).and_then(decode) {
-                ring.push(e);
+            let Some(m) = parser.push(b) else { continue };
+            match decode(m) {
+                Some(e) => {
+                    ring.push(e);
+                }
+                None if unmapped > 0 => {
+                    unmapped -= 1;
+                    eprintln!("lived: {dev}: unmapped control {m:02X?}");
+                }
+                None => {}
             }
         }
     }

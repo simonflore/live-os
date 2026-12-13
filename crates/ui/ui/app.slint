@@ -22,7 +22,7 @@ import { SamplesSheet, SampleSource, SampleEntry, SliceItem, SampleEdit } from "
 import { S4Panel, S4Opt, S4Group, S4Bar, S4Slider, S4Row, S4Cell, S4Tile, S4Sect, S4Mark, S4Op, Lq, LqBack, LqCaption, LqPedal, LqAdd, LqKey, LqKnob } from "s4panel.slint";
 export { S4Opt, S4Group, S4Bar, S4Slider, S4Row, S4Cell }
 export { Pointer, Palette }
-import { SoundStep, MidiDevItem, MapItem, PatchItem, WifiNet, StepCell, Row, ChordItem, LayerItem, MorphItem, KnobItem, SectionChip, FxPedal, FxType, FxFamily, SendItem, PluginItem, PresetItem, PanelDraw, PanelZone, StoreItem, SelKeys } from "types.slint";
+import { SoundStep, MidiDevItem, MapItem, PatchItem, WifiNet, StepCell, Row, ChordItem, LayerItem, MorphItem, KnobItem, SectionChip, FxPedal, FxType, FxFamily, SendItem, PluginItem, FxChip, PresetItem, PanelDraw, PanelZone, StoreItem, SelKeys } from "types.slint";
 export { SoundStep, MidiDevItem, MapItem, PatchItem, WifiNet, StepCell, Row, ChordItem, LayerItem, MorphItem, KnobItem, SectionChip, FxPedal, FxType, FxFamily, SendItem, PluginItem, PresetItem, PanelDraw, PanelZone, StoreItem, SelKeys }
 import { Badge, KeyCap, Button, MidiField, IconButton, Keyboard, Swipe, Light, Meter, Knob, PerformTile, Keys, RowView, LayerRow, SendFader, FxRow } from "widgets.slint";
 
@@ -51,7 +51,9 @@ export component App inherits Window {
         : root.bank-open ? "bank"
         : root.presets-open ? "presets"
         : root.picker-open ? "picker"
+        : root.fx-picker-open ? "fx-picker"
         : root.touch-open ? "touch"
+        : root.pads-open ? "pads"
         : root.wifi-open ? "wifi"
         : root.engine-open ? "engine"
         : root.setups-open ? "setups"
@@ -65,7 +67,7 @@ export component App inherits Window {
         : root.fx-open ? (root.editing-rack >= 0 ? "chain" : "fx")
         : root.pedals-open ? "settings"
         : root.page == 1 ? "setlist"
-        : root.page == 2 ? (root.chain-shown ? "chain" : root.sel-midi && root.stab == 0 ? "sound-midi" : root.stab == 1 ? "sound-keys" : root.stab == 2 ? "sound-fx" : root.stab == 3 ? "sound-arp" : "sound")
+        : root.page == 2 ? (root.chain-shown ? "chain" : root.editing-fx >= 0 ? "fx-plugin" : root.sel-midi && root.stab == 0 ? "sound-midi" : root.stab == 1 ? "sound-keys" : root.stab == 2 ? "sound-fx" : root.stab == 3 ? "sound-arp" : "sound")
         : root.simple ? "play"
         : root.perform-parts && root.parts-on ? "perform-parts"
         : "perform";
@@ -124,6 +126,18 @@ export component App inherits Window {
     in property <string> key;
     // Chord detection (Settings): on, the key heard, the chord held now or last.
     in property <bool> chord-detect;
+    // The PADS window (MPC OS's Pad Perform, 2026-12-13): SHIFT + 16 LEVELS opens it as the
+    // pads start playing notes. What the pads play, and the 16 pads of the bank by name.
+    in-out property <bool> pads-open;
+    in property <bool> pads-on;
+    in property <string> pads-kind;
+    in property <string> pads-root;
+    in property <string> pads-scale;
+    in property <int> pads-octave;
+    in property <string> pads-chord;
+    in property <string> pads-label;
+    in property <int> pads-bank;
+    in property <[string]> pads-names;
     in property <string> heard-key;
     in property <string> chord;
     in property <string> tempo;
@@ -230,6 +244,8 @@ export component App inherits Window {
     in property <string> reports-state: "none";
     in property <int> reports-waiting;
     in property <string> reports-note;
+    // On a model Live OS is not tested on (`common::device`): "MPC Live III: untested. …"; else "".
+    in property <string> model-note;
     in-out property <bool> feedback-open;
     in-out property <string> fb-text;
     callback reports-set(bool);
@@ -431,7 +447,7 @@ export component App inherits Window {
     in property <int> key-lo: 48;
     in property <SelKeys> sel-keys: { lo: 48, count: 37, from: 0, to: 1, win-from: 0, win-to: 1 };
     in property <[bool]> keys-down;
-    property <int> stab: root.editing-insert ? 2 : root.sound-tab;
+    property <int> stab: root.editing-insert ? 2 : root.editing-fx >= 0 ? 0 : root.sound-tab;
     in-out property <bool> pedals-open;
     // The FX sheet (reverb, delay, racks), apart from Settings.
     in-out property <bool> fx-open;
@@ -471,6 +487,13 @@ export component App inherits Window {
     // The selected sound's own effect chain: whether it has one (its units, "" for none on), and
     // whether the Sound page edits it.
     in property <bool> has-insert;
+    // The selected sound's FX plugins (effect plugins it plays through), the one being edited
+    // (-1: none), the installed effects, and whether the FX rack plugin is there.
+    in property <[FxChip]> fx-plugins;
+    in property <int> editing-fx: -1;
+    in property <[PluginItem]> effects;
+    in property <bool> has-rack-plugin;
+    in-out property <bool> fx-picker-open;
     in property <string> insert-text;
     in property <bool> editing-insert;
     // The chain being edited as a pedalboard (a rack or an own chain): shown instead of the
@@ -622,6 +645,8 @@ export component App inherits Window {
     in property <int> store-tab;
     in property <int> store-updates;
     in property <int> store-installed;
+    // For stage: how many recommended plugins Install all would still get.
+    in property <int> store-stage-missing;
     in property <bool> store-detail-open;
     in property <StoreItem> store-detail;
     in property <string> store-facts;
@@ -667,10 +692,12 @@ export component App inherits Window {
     callback send-sample-edit(string);
     callback send-sample-delete(string);
     callback choose-plugin(int, bool);
+    callback choose-effect(int);
     callback page-shown(int);
     callback panel-set(int, float);
     callback store-show();
     callback store-get(string);
+    callback store-install-all();
     callback store-turn(int);
     callback store-set-filter(int);
     callback store-set-tab(int);
@@ -717,6 +744,7 @@ export component App inherits Window {
         root.save-open = false;
         root.rename-open = false;
         root.touch-open = false;
+        root.pads-open = false;
         root.midi-open = false;
         root.rig-dev = -1;
         root.wifi-open = false;
@@ -1074,18 +1102,31 @@ export component App inherits Window {
     }
 
     // ---------------------------------------------------------------- Perform
-    if root.page == 0 && !root.simple: Rectangle {
+    if root.page == 0 && !root.simple: perform := Rectangle {
         x: 0;
         y: 72px;
         width: parent.width;
         height: 664px;
+        // The steps band is one slim row (60 px, ours 2026-12-12: half the height, no step
+        // name: the strip below names and lights the step playing now). Next sits over the right
+        // column. A song with one step (or none) shows only Next: no previous, no now, no strip,
+        // so nothing says "Default", and the left column starts at the top.
+        property <bool> one-step: root.steps.length <= 1;
+        // How far what's under the band sits higher than in the 120 px band with a 36 px strip:
+        // the left column, and the right one under Next.
+        property <length> lift: self.one-step ? 192px : 60px;
+        // The right column lines up with the left one (ours, 2026-12-12): Coming up's label
+        // beside the tabs and its rows from the first song row; for a one-step song Next spans
+        // the tabs and the first song row, and Coming up follows under it.
+        property <length> coming-label-y: self.one-step ? 138px : 220px - self.lift;
+        property <length> coming-y: self.one-step ? 162px : 250px - self.lift;
 
         // Steps band: previous, now, next.
-        Pressable {
+        if !perform.one-step: Pressable {
             x: 24px;
             y: 18px;
             width: 220px;
-            height: 120px;
+            height: 60px;
             border-radius: Shape.key;
             background: Palette.card;
             border-width: 1px;
@@ -1094,32 +1135,34 @@ export component App inherits Window {
             clicked => { root.prev(); }
             prev-label := Label {
                 x: 16px;
-                y: 30px;
+                y: 9px;
                 text: root.prev-is-song ? "◀ PREVIOUS SONG" : "◀ PREVIOUS";
                 color: root.prev-is-song ? Palette.amber-ink : Palette.muted;
             }
             KeyCap {
                 x: 16px + prev-label.preferred-width + 10px;
-                y: 27px;
+                y: 6px;
                 key: "−";
                 tone: root.prev-is-song ? Palette.amber-ink : Palette.muted;
             }
             Text {
                 x: 16px;
-                y: 52px;
+                y: 27px;
                 width: parent.width - 32px;
+                height: 26px;
+                vertical-alignment: center;
                 text: root.prev-name;
-                font-size: 22px;
+                font-size: 20px;
                 font-weight: 600;
                 color: root.at-start ? Palette.past : Palette.text2;
                 overflow: elide;
             }
         }
-        Rectangle {
+        if !perform.one-step: Rectangle {
             x: 256px;
             y: 18px;
-            width: 728px;
-            height: 120px;
+            width: 680px;
+            height: 60px;
             border-radius: Shape.key;
             background: Palette.card;
             border-width: 1px;
@@ -1134,10 +1177,10 @@ export component App inherits Window {
             }
             // The step number in a display window, as LED digits.
             Rectangle {
-                x: 14px;
-                y: 12px;
-                width: 104px;
-                height: parent.height - 24px;
+                x: 12px;
+                y: 6px;
+                width: 64px;
+                height: parent.height - 12px;
                 border-radius: Shape.key;
                 background: Palette.well;
                 border-width: 1px;
@@ -1149,44 +1192,28 @@ export component App inherits Window {
                     text: root.step-no;
                     ghost: root.step-no >= 10 ? "88" : "8";
                     tone: Palette.amber-ink;
-                    font-size: 56px;
+                    font-size: 34px;
                 }
             }
-            Label {
-                x: 136px;
-                y: 22px;
-                width: parent.width - 150px;
-                text: "NOW  ·  STEP " + root.step-no + " OF " + root.step-count + (root.cur-program == "" ? "" : "  ·  " + root.cur-program);
+            Text {
+                x: 92px;
+                width: parent.width - self.x - 14px;
+                height: parent.height;
+                vertical-alignment: center;
+                text: "STEP " + root.step-no + " OF " + root.step-count + (root.cur-program == "" ? "" : "  ·  " + root.cur-program);
+                font-family: Type.face;
+                font-size: 22px;
+                font-weight: 700;
+                letter-spacing: 1.4px;
                 color: Palette.amber-ink;
                 overflow: elide;
             }
-            Text {
-                x: 136px;
-                y: 42px;
-                width: parent.width - 150px;
-                height: 60px;
-                vertical-alignment: center;
-                text: root.cur-name;
-                font-size: 54px;
-                font-weight: 700;
-                color: Palette.text;
-                overflow: elide;
-            }
-            // The kind of step, in the colour its chip, its chords and its pad share.
-            Rectangle {
-                x: 136px;
-                y: parent.height - 14px;
-                width: 120px;
-                height: 4px;
-                border-radius: 2px;
-                background: Palette.kind(root.cur-kind);
-            }
         }
         Pressable {
-            x: 996px;
+            x: 948px;
             y: 18px;
-            width: 260px;
-            height: 120px;
+            width: 308px;
+            height: perform.one-step ? 102px : 60px;
             border-radius: Shape.key;
             background: root.at-end ? Palette.card : Palette.key;
             border-width: 1px;
@@ -1194,51 +1221,35 @@ export component App inherits Window {
             clicked => { root.next(); }
             next-label := Label {
                 x: 16px;
-                y: 20px;
+                y: (parent.height - 60px) / 2 + 9px;
                 text: root.next-is-song ? "NEXT SONG ▶" : "NEXT ▶";
                 color: root.next-is-song ? Palette.amber-ink : Palette.muted;
             }
             KeyCap {
                 x: 16px + next-label.preferred-width + 10px;
-                y: 17px;
+                y: next-label.y - 3px;
                 key: "+";
                 tone: root.next-is-song ? Palette.amber-ink : Palette.muted;
             }
             Text {
                 x: 16px;
-                y: 40px;
+                y: next-label.y + 18px;
                 width: parent.width - 32px;
-                height: 40px;
+                height: 26px;
                 vertical-alignment: center;
                 text: root.next-name;
-                font-size: 28px;
+                font-size: 22px;
                 font-weight: 700;
                 color: root.at-end ? Palette.past : Palette.text;
                 overflow: elide;
             }
-            Text {
-                x: 16px;
-                y: 86px;
-                width: parent.width - 32px;
-                text: root.next-hint;
-                font-size: 15px;
-                color: Palette.muted;
-                overflow: elide;
-            }
-            if !root.at-end && !root.next-is-song: Rectangle {
-                x: 16px;
-                y: parent.height - 12px;
-                width: 64px;
-                height: 3px;
-                border-radius: 2px;
-                background: Palette.kind(root.next-kind);
-            }
         }
 
-        // Step strip: every step of the song; a tap jumps there.
-        for cell[i] in root.steps: Pressable {
+        // Step strip: every step of the song; a tap jumps there. The step playing now is the lit
+        // one, so its name is only here.
+        for cell[i] in perform.one-step ? [] : root.steps: Pressable {
             x: 24px + i * (1232px / max(root.steps.length, 1));
-            y: 152px;
+            y: 92px;
             width: 1232px / max(root.steps.length, 1) - 6px;
             height: 36px;
             border-radius: Shape.key;
@@ -1270,8 +1281,8 @@ export component App inherits Window {
             }
         }
 
-        Rectangle {
-            y: 204px;
+        if !perform.one-step: Rectangle {
+            y: 204px - perform.lift;
             height: 1px;
             background: Palette.border;
         }
@@ -1280,7 +1291,7 @@ export component App inherits Window {
         // song fast matters more than a chart (2026-12-08).
         for t[i] in (root.parts-on ? ["SONGS", "CHORDS", "PARTS"] : ["SONGS", "CHORDS"]): Key {
             x: 24px + i * 112px;
-            y: 210px;
+            y: 210px - perform.lift;
             width: 104px;
             height: 36px;
             on: root.perform-parts && root.parts-on ? i == 2 : (i == 1) == root.perform-chords;
@@ -1307,12 +1318,13 @@ export component App inherits Window {
         // Songs: every song of the set as a tile; a tap goes to its first step.
         if !root.perform-chords && !(root.perform-parts && root.parts-on): Flickable {
             x: 24px;
-            y: 250px;
+            y: 250px - perform.lift;
             width: 900px;
-            property <length> view-h: root.show-perform-knobs ? 280px : 396px;
+            property <length> view-h: (root.show-perform-knobs ? 280px : 396px) + perform.lift;
             height: self.view-h;
             property <length> pitch: 70px;
-            property <int> lines: ceil(root.songs.length / 4);
+            // One more tile than songs: ADD A SONG closes the grid.
+            property <int> lines: ceil((root.songs.length + 1) / 4);
             content-height: max(self.view-h, self.lines * self.pitch);
             // Keep the current song's line in view. Set again on each change (not only bound):
             // a drag sets viewport-y itself, which ends a binding for good.
@@ -1377,15 +1389,40 @@ export component App inherits Window {
                 }
                 clicked => { root.pick(r.song); }
             }
+            // The last tile adds a song (ours, 2026-12-12: adding one wasn't clear). It opens
+            // the same name sheet as NEW on the Setlist page, which also offers the library.
+            Pressable {
+                x: mod(root.songs.length, 4) * 227px;
+                y: floor(root.songs.length / 4) * parent.pitch;
+                width: 219px;
+                height: 62px;
+                border-radius: Shape.key;
+                background: Palette.key;
+                border-width: 1px;
+                border-color: Palette.edit;
+                Icon { x: 10px; y: 19px; width: 24px; height: 24px; name: "plus"; tint: Palette.edit; }
+                Label { x: 44px; y: 9px; text: "ADD A SONG"; color: Palette.edit; }
+                Text {
+                    x: 44px;
+                    y: 30px;
+                    width: parent.width - 52px;
+                    text: root.library-on ? "New, Jam or from the library" : "New or Jam";
+                    font-family: Type.face;
+                    font-size: 14px;
+                    overflow: elide;
+                    color: Palette.text2;
+                }
+                clicked => { root.name-open(-1, ""); }
+            }
         }
 
         // Chords: the song's chords-only chart, behind the CHORDS tab.
         // PARTS: the song's sequencer parts (docs/sequencer.md).
         if root.perform-parts && root.parts-on: PartsTab {
             x: 24px;
-            y: 250px;
+            y: 250px - perform.lift;
             width: 900px;
-            height: root.show-perform-knobs ? 280px : 396px;
+            height: (root.show-perform-knobs ? 280px : 396px) + perform.lift;
             playing: root.parts-playing;
             grid: root.parts-grid;
             count-in: root.parts-count-in;
@@ -1401,22 +1438,22 @@ export component App inherits Window {
         }
         if root.perform-chords && !(root.perform-parts && root.parts-on) && root.chords-cut: Label {
             x: 260px;
-            y: 220px;
+            y: 220px - perform.lift;
             text: "DOES NOT FIT, CUT";
         }
         if root.perform-chords && !(root.perform-parts && root.parts-on) && root.chords.length == 0: Text {
             x: 24px;
-            y: 250px;
+            y: 250px - perform.lift;
             text: "No chord chart for this song.";
             font-size: 19px;
             color: Palette.muted;
         }
-        // CHORD_X/CHORD_Y/CHORD_W/CHORD_H in src/lib.rs
+        // CHORD_X/CHORD_Y/CHORD_W/CHORD_H/CHORD_LIFT in src/lib.rs
         if root.perform-chords && !(root.perform-parts && root.parts-on): Rectangle {
             x: 24px;
-            y: 246px;
+            y: 246px - perform.lift;
             width: 900px;
-            height: root.show-perform-knobs ? 284px : 400px;
+            height: (root.show-perform-knobs ? 284px : 400px) + perform.lift;
             clip: true;
             for c in root.chords: Rectangle {
                 x: c.x;
@@ -1482,25 +1519,30 @@ export component App inherits Window {
         // Coming up: the next rows of the set.
         Label {
             x: 948px;
-            y: 220px;
+            y: perform.coming-label-y;
             text: "COMING UP";
         }
+        // As many rows as leave Sounds now its four lines (COMING in src/view.rs is the most).
+        property <length> column-bottom: root.show-perform-knobs ? 530px : 646px;
+        property <int> coming-rows: min(4, floor((self.column-bottom - 180px - self.coming-y) / 56px));
         for r[i] in root.coming: RowView {
-            visible: i < (root.show-perform-knobs ? 2 : 4);
+            visible: i < perform.coming-rows;
             x: 948px;
-            y: 244px + i * 56px;
+            y: perform.coming-y + i * 56px;
             width: 308px;
             item: r;
             large: false;
             picked(s) => { root.pick(s); }
         }
 
-        // The sounds playing now: what the keys reach on this step.
+        // The sounds playing now: what the keys reach on this step. Under the Coming up rows, down
+        // to the Q-Links or the footer; four sounds at least, up to eight when there is room.
         Pressable {
+            property <length> bottom: perform.column-bottom;
             x: 948px;
-            y: root.show-perform-knobs ? 358px : 474px;
+            y: perform.coming-y + perform.coming-rows * 56px + 8px;
             width: 308px;
-            height: 172px;
+            height: self.bottom - self.y;
             border-radius: Shape.key;
             background: Palette.card;
             border-width: 1px;
@@ -1555,7 +1597,7 @@ export component App inherits Window {
                 wrap: word-wrap;
             }
             for l[i] in root.layers: Rectangle {
-                visible: i < 4;
+                visible: i < floor((parent.height - 64px) / 26px);
                 x: 14px;
                 y: 34px + i * 26px;
                 width: parent.width - 28px;
@@ -1590,7 +1632,7 @@ export component App inherits Window {
             }
             Rectangle {
                 x: 14px;
-                y: 142px;
+                y: parent.height - 30px;
                 width: parent.width - 28px;
                 height: 22px;
                 Label {
@@ -1964,7 +2006,9 @@ export component App inherits Window {
             Label {
                 x: 0;
                 y: 16px;
-                text: root.editing-insert
+                text: root.editing-fx >= 0
+                    ? "EFFECT " + (root.editing-fx + 1) + "  ·  SOUND " + (root.selected + 1) + " PLAYS THROUGH IT"
+                    : root.editing-insert
                     ? "OWN FX  ·  SOUND " + (root.selected + 1) + " PLAYS THROUGH IT"
                     : root.editing-rack >= 0
                     ? "FX RACK " + (root.editing-rack + 1) + "  ·  FOR EVERY SOUND"
@@ -1973,9 +2017,32 @@ export component App inherits Window {
                     // footer. Ours (2026-12-09).
                     ? "SOUND " + (root.selected + 1) + "  ·  " + root.sound-preset.to-uppercase() + (root.sound-preset-changed ? "  ·  CHANGED" : "")
                     : "SOUND " + (root.selected + 1) + "  ·  PAD " + (root.selected + 1) + (root.dirty ? "  ·  EDITED" : "  ·  SAVED");
-                width: root.editing-rack >= 0 ? 560px : 332px;
+                width: root.editing-rack >= 0 || root.editing-fx >= 0 ? 520px : 332px;
                 overflow: elide;
                 color: parent.lc;
+            }
+            // An effect of the sound: back to it, and its footswitch (on or bypassed).
+            if root.editing-fx >= 0: IconButton {
+                x: parent.width - 220px;
+                y: 18px;
+                width: 220px;
+                height: 56px;
+                icon: "prev";
+                label: "BACK TO SOUND " + (root.selected + 1);
+                active: true;
+                accent: parent.lc;
+                clicked => { root.sound-tab = 2; root.send("{\"cmd\":\"select_layer\",\"layer\":" + root.selected + "}"); }
+            }
+            if root.editing-fx >= 0 && root.editing-fx < root.fx-plugins.length: IconButton {
+                x: parent.width - 350px;
+                y: 18px;
+                width: 122px;
+                height: 56px;
+                icon: "fx";
+                label: root.fx-plugins[root.editing-fx].on ? "ON" : "BYPASSED";
+                active: root.fx-plugins[root.editing-fx].on;
+                accent: Palette.edit;
+                clicked => { root.send("{\"cmd\":\"bypass_fx\",\"index\":" + root.editing-fx + "}"); }
             }
             // Back to the sound from a rack (its own FX is the FX tab).
             if root.editing-rack >= 0: IconButton {
@@ -2001,7 +2068,7 @@ export component App inherits Window {
                 overflow: elide;
             }
             // A tap on the sound's name renames it; the dotted line says it can be (2026-12-10).
-            if root.editing-rack < 0 && !root.editing-insert: Rectangle {
+            if root.editing-rack < 0 && !root.editing-insert && root.editing-fx < 0: Rectangle {
                 x: 0;
                 y: 74px;
                 width: min(332px, title-w.preferred-width);
@@ -2009,7 +2076,7 @@ export component App inherits Window {
                 for d in 40: Rectangle { x: d * 8px; width: 4px; visible: self.x < parent.width; background: Palette.rule; }
             }
             title-w := Text { visible: false; text: root.plugin-name; font-size: 32px; font-weight: 800; letter-spacing: -0.5px; }
-            if root.editing-rack < 0 && !root.editing-insert: TouchArea {
+            if root.editing-rack < 0 && !root.editing-insert && root.editing-fx < 0: TouchArea {
                 x: 0;
                 y: 30px;
                 width: 332px;
@@ -2100,7 +2167,7 @@ export component App inherits Window {
                 y: 18px;
                 width: 68px;
                 height: 56px;
-                visible: root.editing-rack < 0;
+                visible: root.editing-rack < 0 && root.editing-fx < 0;
                 icon: t.icon;
                 label: t.label;
                 active: root.stab == j;
@@ -2124,7 +2191,7 @@ export component App inherits Window {
                 height: 56px;
                 icon: "save";
                 label: "PRESET";
-                visible: root.editing-rack < 0;
+                visible: root.editing-rack < 0 && root.editing-fx < 0;
                 active: root.sound-preset-changed;
                 accent: Palette.amber;
                 clicked => {
@@ -2141,7 +2208,7 @@ export component App inherits Window {
                 height: 56px;
                 icon: "plugin";
                 label: "SWAP";
-                visible: root.editing-rack < 0;
+                visible: root.editing-rack < 0 && root.editing-fx < 0;
                 clicked => { root.confirm-remove = false; root.picker-replace = true; root.picker-open = true; }
             }
             IconButton {
@@ -2152,7 +2219,7 @@ export component App inherits Window {
                 icon: "trash";
                 label: root.confirm-remove ? "SURE?" : "REMOVE";
                 tint: root.confirm-remove ? Palette.red : Palette.text;
-                visible: root.editing-rack < 0;
+                visible: root.editing-rack < 0 && root.editing-fx < 0;
                 active: root.confirm-remove;
                 accent: Palette.red;
                 clicked => {
@@ -2452,6 +2519,7 @@ export component App inherits Window {
                 width: 194px;
                 height: 324px;
                 item: k;
+                plain: root.editing-fx >= 0;
                 number: i + 1;
                 tint: root.section-color;
                 focused: root.wheel-focus == "k" + i;
@@ -2465,7 +2533,7 @@ export component App inherits Window {
             // Morphs: MORPH learns them (pick what moves them, turn what they move to where it
             // goes at full, DONE); the list shows each with its source, × takes one away. Compact
             // on purpose: morph is too prominent when it is large (spec).
-            if root.chain-shown ? root.fx-unit >= 0 : root.stab == 0 && !root.sel-midi: Rectangle {
+            if root.chain-shown ? root.fx-unit >= 0 : root.stab == 0 && !root.sel-midi && root.editing-fx < 0: Rectangle {
                 y: 622px;
                 width: 812px;
                 height: 40px;
@@ -2708,8 +2776,9 @@ export component App inherits Window {
                 send(m) => { root.send(m); }
             }
 
-            // FX: its own units (only this sound plays through them) and its sends to the shared FX.
-            if root.stab == 2 && !root.editing-insert && root.editing-rack < 0: Rectangle {
+            // FX: the effect plugins it plays through (only this sound), its own units when the FX
+            // rack plugin is there, and its sends to the shared FX.
+            if root.stab == 2 && !root.editing-insert && root.editing-rack < 0 && root.editing-fx < 0: Rectangle {
                 y: 92px;
                 width: 812px;
                 height: 564px;
@@ -2717,31 +2786,33 @@ export component App inherits Window {
                     x: 0;
                     y: 0;
                     width: 812px;
-                    height: 170px;
+                    height: 236px;
                     border-radius: Shape.key;
                     background: Palette.card;
                     border-width: 1px;
-                    border-color: root.has-insert ? Palette.edit.transparentize(40%) : Palette.border;
-                    Icon { x: 22px; y: 22px; width: 34px; height: 34px; name: "fx"; tint: root.has-insert ? Palette.edit : Palette.text2; }
-                    Text { x: 72px; y: 22px; text: "Own FX"; font-size: 24px; font-weight: 800; color: Palette.text; }
-                    IconButton {
-                        x: root.has-insert ? 470px : 560px;
-                        y: 92px;
-                        width: root.has-insert ? 180px : 238px;
-                        height: 64px;
+                    border-color: root.fx-plugins.length > 0 || root.has-insert ? Palette.edit.transparentize(40%) : Palette.border;
+                    Icon { x: 22px; y: 18px; width: 34px; height: 34px; name: "fx"; tint: root.fx-plugins.length > 0 || root.has-insert ? Palette.edit : Palette.text2; }
+                    Text { x: 72px; y: 18px; text: "Effects"; font-size: 24px; font-weight: 800; color: Palette.text; }
+                    Label { x: 72px; y: 50px; text: "IN THIS ORDER  ·  ONLY THIS SOUND"; }
+                    // The rack plugin's chain of units, when that rack plugin is installed.
+                    if root.has-rack-plugin || root.has-insert: IconButton {
+                        x: root.has-insert ? 480px : 600px;
+                        y: 12px;
+                        width: root.has-insert ? 176px : 198px;
+                        height: 52px;
                         icon: root.has-insert ? "next" : "plus";
-                        label: root.has-insert ? "ITS UNITS" : "ADD OWN FX";
-                        active: true;
+                        label: root.has-insert ? "OWN UNITS" : "ADD OWN UNITS";
+                        active: root.has-insert;
                         accent: Palette.edit;
                         clicked => { root.send("{\"cmd\":\"insert\"}"); }
                     }
                     if root.has-insert: IconButton {
-                        x: 660px;
-                        y: 92px;
-                        width: 138px;
-                        height: 64px;
+                        x: 664px;
+                        y: 12px;
+                        width: 134px;
+                        height: 52px;
                         icon: "trash";
-                        label: root.confirm-remove ? "TAP AGAIN" : "REMOVE";
+                        label: root.confirm-remove ? "TAP AGAIN" : "UNITS";
                         tint: root.confirm-remove ? Palette.red : Palette.text;
                         active: root.confirm-remove;
                         accent: Palette.red;
@@ -2754,13 +2825,71 @@ export component App inherits Window {
                             }
                         }
                     }
+                    // Each effect: tap it to edit it; its footswitch, earlier in the chain, out.
+                    for c[i] in root.fx-plugins: Rectangle {
+                        x: 14px + i * 264px;
+                        y: 80px;
+                        width: 254px;
+                        height: 142px;
+                        border-radius: Shape.key;
+                        background: c.on ? Palette.edit.transparentize(85%) : Palette.well;
+                        border-width: 1px;
+                        border-color: c.on ? Palette.edit : Palette.border;
+                        Pressable {
+                            x: 0;
+                            y: 0;
+                            width: parent.width;
+                            height: 80px;
+                            border-radius: Shape.key;
+                            background: transparent;
+                            clicked => { root.confirm-remove = false; root.send("{\"cmd\":\"edit_fx\",\"index\":" + i + "}"); }
+                            Label { x: 14px; y: 10px; text: (i + 1) + "  ·  " + c.maker.to-uppercase(); width: parent.width - 28px; overflow: elide; }
+                            Text { x: 14px; y: 30px; width: parent.width - 28px; text: c.name; font-size: 24px; font-weight: 800; color: c.on ? Palette.text : Palette.text2; overflow: elide; }
+                        }
+                        Button {
+                            x: 8px;
+                            y: 88px;
+                            width: 96px;
+                            label: c.on ? "On" : "Off";
+                            active: c.on;
+                            accent: Palette.edit;
+                            clicked => { root.send("{\"cmd\":\"bypass_fx\",\"index\":" + i + "}"); }
+                        }
+                        if i > 0: Button {
+                            x: 110px;
+                            y: 88px;
+                            width: 64px;
+                            label: "◀";
+                            clicked => { root.send("{\"cmd\":\"move_fx\",\"index\":" + i + ",\"delta\":-1}"); }
+                        }
+                        Button {
+                            x: parent.width - 74px;
+                            y: 88px;
+                            width: 66px;
+                            label: "✕";
+                            clicked => { root.send("{\"cmd\":\"remove_fx\",\"index\":" + i + "}"); }
+                        }
+                    }
+                    if root.fx-plugins.length < 3: Pressable {
+                        x: 14px + root.fx-plugins.length * 264px;
+                        y: 80px;
+                        width: 254px;
+                        height: 142px;
+                        border-radius: Shape.key;
+                        background: Palette.button;
+                        border-width: 1px;
+                        border-color: Palette.border;
+                        clicked => { root.confirm-remove = false; root.fx-picker-open = true; }
+                        Icon { x: (parent.width - 40px) / 2; y: 30px; width: 40px; height: 40px; name: "plus"; tint: Palette.edit; }
+                        Text { y: 84px; width: parent.width; horizontal-alignment: center; text: "Add effect"; font-size: 20px; font-weight: 800; color: Palette.text; }
+                    }
                 }
-                Label { x: 0; y: 194px; text: "SENDS  ·  TO THIS STEP'S FX"; }
+                Label { x: 0; y: 252px; text: "SENDS  ·  TO THIS STEP'S FX"; }
                 for f[i] in root.sends: SendFader {
                     x: i * 205px;
-                    y: 216px;
+                    y: 274px;
                     width: 197px;
-                    height: 344px;
+                    height: 286px;
                     visible: i < 4;
                     name: i == 0 ? "Reverb" : i == 1 ? "Delay" : "Rack " + (i - 1);
                     icon: i == 0 ? "fx-reverb" : i == 1 ? "fx-delay" : "fx";
@@ -3262,6 +3391,19 @@ export component App inherits Window {
                 root.rename-open = false;
             }
         }
+        // A song that already exists: the library's Songs, played next (as LIBRARY › SONGS).
+        if root.rename-layer == -1 && root.library-on: Button {
+            x: 700px;
+            y: 14px;
+            width: 260px;
+            height: 56px;
+            label: "From the library";
+            clicked => {
+                root.rename-open = false;
+                root.library-show();
+                root.library-pick-shelf(2);
+            }
+        }
         Button {
             x: 968px;
             y: 14px;
@@ -3326,6 +3468,68 @@ export component App inherits Window {
     }
 
     // ---------------------------------------------------------------- picker: a plugin for a sound
+    // Pick an effect for the selected sound: the effect plugins in VST2 Plugins (2026-12-13).
+    if root.fx-picker-open: Rectangle {
+        x: 0;
+        y: 72px;
+        width: parent.width;
+        height: 664px;
+        background: Palette.bg;
+        TouchArea { mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none; }
+        Label {
+            x: 24px;
+            y: 18px;
+            text: "SOUND " + (root.selected + 1) + " PLAYS THROUGH IT, AFTER " + (root.fx-plugins.length == 0 ? "NOTHING YET" : "EFFECT " + root.fx-plugins.length);
+            color: Palette.edit;
+        }
+        Text { x: 24px; y: 36px; text: "Pick an effect"; font-size: 30px; font-weight: 800; color: Palette.text; }
+        Button {
+            x: 1116px;
+            y: 14px;
+            width: 140px;
+            height: 56px;
+            label: "Cancel";
+            clicked => { root.fx-picker-open = false; }
+        }
+        Button {
+            x: 930px;
+            y: 22px;
+            width: 180px;
+            label: "Get plugins ›";
+            accent: Palette.edit;
+            clicked => { root.fx-picker-open = false; root.store-show(); }
+        }
+        if root.effects.length == 0: Text {
+            x: 24px;
+            y: 140px;
+            width: 900px;
+            wrap: word-wrap;
+            text: "No effect plugins yet. Get plugins has free reverbs, delays, choruses, amps and more: open it and look under For stage, or Effects.";
+            font-size: 22px;
+            color: Palette.text2;
+        }
+        // Scrolls when there are more than five rows of them.
+        Flickable {
+            y: 100px;
+            height: parent.height - 100px;
+            viewport-height: ceil(root.effects.length / 4) * 110px + 12px;
+        for p[i] in root.effects: Pressable {
+            x: 24px + Math.mod(i, 4) * 310px;
+            y: floor(i / 4) * 110px;
+            width: 298px;
+            height: 98px;
+            border-radius: Shape.key;
+            background: Palette.card;
+            border-width: 1px;
+            border-color: Palette.border;
+            clicked => { root.choose-effect(i); root.fx-picker-open = false; }
+            Rectangle { x: 0; y: 0; width: 6px; height: parent.height; border-radius: 3px; background: Palette.fx-rack1; }
+            Text { x: 20px; y: 18px; width: parent.width - 36px; text: p.name; font-size: 24px; font-weight: 800; color: Palette.text; overflow: elide; }
+            Label { x: 20px; y: 60px; width: parent.width - 36px; text: p.maker.to-uppercase(); overflow: elide; }
+        }
+        }
+    }
+
     if root.picker-open: Rectangle {
         x: 0;
         y: 72px;
@@ -3526,6 +3730,15 @@ export component App inherits Window {
             height: 56px;
             label: "Done";
             clicked => { root.pedals-open = false; }
+        }
+        if root.model-note != "": Text {
+            x: 24px;
+            y: 84px;
+            width: 1230px;
+            text: root.model-note;
+            font-size: 16px;
+            color: Palette.orange;
+            overflow: elide;
         }
         Label { x: 24px; y: 120px; text: "PEDALS  ·  TAP TO LEARN"; }
         // Previous on the left, as on the footswitch (2026-12-09 review).
@@ -4970,6 +5183,90 @@ export component App inherits Window {
         }
     }
 
+    // The PADS window (2026-12-13), after MPC OS's Pad Perform window: the 16 pads of the bank
+    // as on the MPC (pad 1 bottom left), and cards that step on with a tap.
+    if root.pads-open: Rectangle {
+        x: 0;
+        y: 72px;
+        width: parent.width;
+        height: 664px;
+        background: Palette.bg;
+        TouchArea { mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none; }
+        Label { x: 24px; y: 18px; text: "PADS  ·  PAD PERFORM"; color: Palette.edit; }
+        Text {
+            x: 24px;
+            y: 36px;
+            text: root.pads-on ? root.pads-label : "Pads pick steps";
+            font-size: 30px;
+            font-weight: 800;
+            color: Palette.text;
+        }
+        Button {
+            x: 1116px;
+            y: 14px;
+            width: 140px;
+            height: 56px;
+            label: "Done";
+            clicked => { root.pads-open = false; }
+        }
+        Label { x: 24px; y: 104px; text: "BANK " + ["A", "B", "C", "D", "E", "F", "G", "H"][root.pads-bank] + "  ·  PAD BANK A-D, SHIFT FOR E-H"; }
+        for n[i] in root.pads-names: Rectangle {
+            // Pad 1 bottom left, pad 16 top right, as the MPC's own pads.
+            x: 24px + mod(i, 4) * 150px;
+            y: 124px + (3 - floor(i / 4)) * 124px;
+            width: 142px;
+            height: 116px;
+            border-radius: Shape.key;
+            background: n == "" ? Palette.well : Palette.card;
+            border-width: 1px;
+            border-color: Palette.border;
+            opacity: root.pads-on ? 1 : 0.5;
+            Text { x: 10px; y: 8px; text: i + 1; font-size: 15px; color: Palette.text2; }
+            Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: n; font-size: 24px; font-weight: 700; color: Palette.text; overflow: elide; }
+        }
+        Label { x: 660px; y: 104px; text: "SETTINGS  ·  TAP TO STEP ON"; }
+        for c[i] in [
+            { name: "Pads", val: root.pads-on ? "Notes" : "Steps", f: "on", on: root.pads-on, shown: true },
+            { name: "Type", val: root.pads-kind, f: "kind", on: false, shown: true },
+            { name: "Root", val: root.pads-root, f: "root", on: root.pads-root != "Song", shown: true },
+            { name: "Scale", val: root.pads-scale, f: "scale", on: root.pads-scale != "Key's own", shown: true },
+            { name: "Chord", val: root.pads-chord, f: "chord", on: false, shown: root.pads-chord != "" },
+        ]: Pressable {
+            x: 660px + mod(i, 3) * 200px;
+            y: 124px + floor(i / 3) * 124px;
+            width: 192px;
+            height: 116px;
+            visible: c.shown;
+            border-radius: Shape.key;
+            background: Palette.card;
+            border-width: c.on ? 2px : 1px;
+            border-color: c.on ? Palette.edit : Palette.border;
+            clicked => { root.send("{\"cmd\":\"pad_perform\",\"field\":\"" + c.f + "\",\"delta\":1}"); }
+            Text { x: 16px; y: 14px; text: c.name; font-size: 18px; font-weight: 600; color: Palette.text2; }
+            Text { x: 16px; y: 52px; width: parent.width - 24px; text: c.val; font-size: 24px; font-weight: 700; color: c.on ? Palette.edit : Palette.text; overflow: elide; }
+        }
+        Label { x: 660px; y: 400px; text: "OCTAVE  ·  " + (root.pads-octave > 0 ? "+" : "") + root.pads-octave; }
+        for d[j] in [-1, 1]: Pressable {
+            x: 660px + j * 200px;
+            y: 420px;
+            width: 192px;
+            height: 96px;
+            border-radius: Shape.key;
+            background: Palette.button;
+            clicked => { root.send("{\"cmd\":\"pad_perform\",\"field\":\"octave\",\"delta\":" + d + "}"); }
+            Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: d > 0 ? "Octave +" : "Octave −"; font-size: 22px; font-weight: 700; color: Palette.text; }
+        }
+        Text {
+            x: 660px;
+            y: 540px;
+            width: 596px;
+            wrap: word-wrap;
+            text: "Root Song and Scale Key's own follow the song's key. SHIFT + 16 LEVELS: pads back to steps. SHIFT + pad: what the page's pads do (a step on stage).";
+            font-size: 17px;
+            color: Palette.text2;
+        }
+    }
+
     // FX: the reverb, the delay and the racks the sounds send to. Apart from Settings (
     // 2026-12-08: what belongs to the music is not what belongs to the app; don't mix both).
     // The FX picker: a family first, then one of its few types. Ours (2026-12-08): one
@@ -5498,7 +5795,7 @@ export component App inherits Window {
 
     // ---------------------------------------------------------------- edge swipes between pages
     // In from the right edge: the next page (Perform, Sound, Setlist); in from the left: back.
-    out property <bool> edges-free: !root.engine-open && !root.library-open && !root.rename-open && !root.setups-open && !root.bank-open && !root.save-open && !root.mixer-open && !root.samples-open && !root.pedals-open && !root.fx-open && !root.picker-open && !root.presets-open && !root.touch-open && !root.updates-open && !root.feedback-open && !root.wifi-open && !root.midi-open && !root.store-open && !root.same-open && !root.help-open && !root.s4-open && !root.panel-open;
+    out property <bool> edges-free: !root.engine-open && !root.library-open && !root.rename-open && !root.setups-open && !root.bank-open && !root.save-open && !root.mixer-open && !root.samples-open && !root.pedals-open && !root.fx-open && !root.picker-open && !root.fx-picker-open && !root.presets-open && !root.touch-open && !root.updates-open && !root.feedback-open && !root.wifi-open && !root.midi-open && !root.store-open && !root.same-open && !root.help-open && !root.s4-open && !root.panel-open;
     if root.edges-free && !root.simple: Swipe {
         x: 0;
         y: 72px;
@@ -5711,24 +6008,37 @@ export component App inherits Window {
         Text {
             x: 24px;
             y: 36px;
-            width: 560px;
+            width: 420px;
             text: root.store-status;
             font-size: 22px;
             font-weight: 700;
             color: Palette.text;
             overflow: elide;
         }
-        for t[i] in ["Discover", "Installed (" + root.store-installed + ")", "Updates (" + root.store-updates + ")"]: Button {
-            x: 590px + i * 136px;
+        // For stage first: free plugins that cover a stage keyboard, Install all gets them (2026-12-13).
+        for t[i] in ["For stage", "Discover", "Installed (" + root.store-installed + ")", "Updates (" + root.store-updates + ")"]: Button {
+            property <int> tab: i == 0 ? 3 : i - 1;
+            x: 452px + i * 136px;
             y: 22px;
             width: 130px;
             size: 15;
             label: t;
-            active: root.store-tab == i;
-            accent: i == 2 && root.store-updates > 0 ? Palette.green : Palette.edit;
-            clicked => { root.store-set-tab(i); }
+            active: root.store-tab == self.tab;
+            accent: self.tab == 2 && root.store-updates > 0 ? Palette.green : Palette.edit;
+            clicked => { root.store-set-tab(self.tab); }
         }
-        Button {
+        if root.store-tab == 3: Button {
+            x: 996px;
+            y: 22px;
+            width: 112px;
+            size: 15;
+            label: root.store-stage-missing > 0 ? "Install all" : "All in";
+            enabled: root.store-stage-missing > 0;
+            active: root.store-stage-missing > 0;
+            accent: Palette.green;
+            clicked => { root.store-install-all(); }
+        }
+        if root.store-tab != 3: Button {
             x: 1000px;
             y: 22px;
             width: 108px;

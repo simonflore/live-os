@@ -317,11 +317,11 @@ fn engine_view(app: &ui::App, mut v: rig::proto::View) {
     if v.wave.is_none() {
         v.wave = STAGE.with(|c| c.borrow().as_ref().and_then(|s| s.sound.as_ref()).and_then(|o| o.wave.clone()));
     }
-    // So do the plugin and preset lists.
+    // So do the plugin, preset and effect lists.
     if std::mem::take(&mut v.lists_same) {
         STAGE.with(|c| {
             if let Some(o) = c.borrow().as_ref().and_then(|s| s.sound.as_ref()) {
-                (v.plugins, v.presets) = (o.plugins.clone(), o.presets.clone());
+                (v.plugins, v.presets, v.effects) = (o.plugins.clone(), o.presets.clone(), o.effects.clone());
             }
         });
     }
@@ -345,6 +345,8 @@ fn engine_view(app: &ui::App, mut v: rig::proto::View) {
             "setlist" => ui::set_page(app, Page::Setlist),
             // SHIFT + NEXT SEQ: a Jam right after the song playing.
             "jam" => add_jam(app),
+            // The engine changed the set's file (a song Claude added): read it again.
+            "set" => reload_set(app),
             // MIXER: the Mixer sheet, again to close it.
             "mixer" => {
                 let open = app.get_mixer_open();
@@ -362,6 +364,12 @@ fn engine_view(app: &ui::App, mut v: rig::proto::View) {
                 app.set_picker_replace(false);
                 app.set_picker_open(true);
             }
+            // SHIFT + 16 LEVELS: the pads play notes and the PADS window opens; off, it closes.
+            "pads" => {
+                app.invoke_close_all();
+                app.set_pads_open(true);
+            }
+            "pads-off" => app.set_pads_open(false),
             // MENU: the Global sheet, again to close it.
             "global" => {
                 let open = app.get_pedals_open();
@@ -544,7 +552,7 @@ fn store_get(app: &ui::App, id: &str) -> Result<(), String> {
                 let mut st = st.borrow_mut();
                 st.busy = None;
                 match &got {
-                    Ok(_) => st.status = format!("{} {} is installed: pick it to add a sound", e.name, e.version),
+                    Ok(_) => st.status = rig::catalog::installed_note(&e),
                     Err(err) => {
                         eprintln!("mpc-ui: install {}: {err}", e.id);
                         st.status = format!("{}: {err}", e.name);
@@ -558,10 +566,24 @@ fn store_get(app: &ui::App, id: &str) -> Result<(), String> {
             }
             if let Some(a) = weak.upgrade() {
                 show_store(&a);
+                store_next_queued(&a);
             }
         });
     });
     Ok(())
+}
+
+/// Install all: on to the next queued plugin (a failed one stays as Try again, the rest go on).
+fn store_next_queued(app: &ui::App) {
+    while let Some(next) = STORE.with(|st| st.borrow_mut().next_queued()) {
+        match store_get(app, &next) {
+            Ok(()) => return,
+            Err(e) => {
+                STORE.with(|st| st.borrow_mut().status = e);
+                show_store(app);
+            }
+        }
+    }
 }
 
 /// Remove on the screen asks once ("sure?"), then removes; the web page asks in the browser.
@@ -613,6 +635,7 @@ fn store_remove(app: &ui::App, id: &str, confirmed: bool) -> Result<(), String> 
             to_engine(&rig::proto::Cmd::Rescan);
             if let Some(a) = weak.upgrade() {
                 show_store(&a);
+                store_next_queued(&a); // Install all tapped while this was removed
             }
         });
     });
@@ -758,6 +781,21 @@ fn add_extra(app: &ui::App, song: setlist::Song) {
         with_stage(app, |s| s.pick(i));
     }
     ui::set_page(app, Page::Perform);
+}
+
+/// The set read again from the cache after the engine changed it (live-mcp's `add_song`); the
+/// position follows the engine's view as always.
+fn reload_set(app: &ui::App) {
+    let Some(cache) = PATHS.with(|p| p.borrow().as_ref().map(|p| p.cache.clone())) else { return };
+    match Cache::new(&cache).load() {
+        Ok(set) => {
+            with_stage(app, |s| {
+                s.replace_set(set, Source::Cached);
+                false
+            });
+        }
+        Err(e) => eprintln!("mpc-ui: cannot read the set again: {e}"),
+    }
 }
 
 /// A new song called `name` after the song playing; a Jam when the name is empty.
@@ -984,7 +1022,7 @@ fn run(args: &[String]) -> i32 {
             std::env::set_var("SLINT_BACKEND", "linuxkms-software");
         }
         if std::env::var_os("SLINT_KMS_ROTATION").is_none() {
-            std::env::set_var("SLINT_KMS_ROTATION", KMS_ROTATION);
+            std::env::set_var("SLINT_KMS_ROTATION", ui::kms_rotation());
         }
     }
     let cache_path = arg_after(args, "--set").unwrap_or_else(|| DEVICE_CACHE.into());
@@ -1004,6 +1042,7 @@ fn run(args: &[String]) -> i32 {
     };
     ui::help::wire(&app);
     ui::wire_typed_cmds(&app);
+    app.set_model_note(common::device::Model::read().untested_note().unwrap_or_default().into());
     #[cfg(not(target_os = "linux"))]
     {
         use slint::ComponentHandle;
@@ -1092,6 +1131,12 @@ fn run(args: &[String]) -> i32 {
         }
         a.set_confirm_remove(false);
     });
+    app.on_choose_effect(move |i| {
+        let folder = STAGE.with(|c| c.borrow().as_ref().and_then(|s| s.sound.as_ref()).and_then(|v| v.effects.get(i.max(0) as usize).cloned()));
+        if let Some(plugin) = folder {
+            to_engine(&rig::proto::Cmd::AddFx { plugin });
+        }
+    });
     app.on_load_preset(|tab, name| {
         to_engine(&rig::proto::Cmd::LoadPreset { kind: ui::presets::kind_of(tab).into(), name: name.to_string() });
     });
@@ -1132,6 +1177,20 @@ fn run(args: &[String]) -> i32 {
         }
     });
     let weak = app.as_weak();
+    app.on_store_install_all({
+        let weak = app.as_weak();
+        move || {
+            if let Some(a) = weak.upgrade() {
+                let first = STORE.with(|st| st.borrow_mut().install_all());
+                if let Some(id) = first {
+                    if let Err(e) = store_get(&a, &id) {
+                        STORE.with(|st| st.borrow_mut().status = e);
+                    }
+                }
+                show_store(&a);
+            }
+        }
+    });
     app.on_store_remove(move |id| {
         if let Some(a) = weak.upgrade() {
             if let Err(e) = store_remove(&a, &id, false) {
@@ -1152,6 +1211,7 @@ fn run(args: &[String]) -> i32 {
         let t = match t {
             1 => ui::store::Tab::Installed,
             2 => ui::store::Tab::Updates,
+            3 => ui::store::Tab::Stage,
             _ => ui::store::Tab::Discover,
         };
         STORE.with(|st| st.borrow_mut().set_tab(t));
@@ -1266,12 +1326,15 @@ fn run(args: &[String]) -> i32 {
     // Touch: our own evdev reader unless Slint's libinput input is built in.
     #[cfg(target_os = "linux")]
     if !cfg!(feature = "libinput") {
-        let orient = match std::env::var("MPC_UI_TOUCH") {
-            Ok(v) => ui::touch::Orient::parse(&v).unwrap_or_else(|| {
-                eprintln!("mpc-ui: MPC_UI_TOUCH='{v}' not understood (swap, flipx, flipy); using the default");
-                Default::default()
+        // MPC_UI_TOUCH, else the touch file (docs/OTHER-MODELS.md), else as the panel sits.
+        let landscape = std::env::var("SLINT_KMS_ROTATION").is_ok_and(|r| r == "0");
+        let set = std::env::var("MPC_UI_TOUCH").ok().or_else(|| std::fs::read_to_string(ui::TOUCH_FILE).ok().map(|s| s.trim().to_string()));
+        let orient = match set {
+            Some(v) => ui::touch::Orient::parse(&v).unwrap_or_else(|| {
+                eprintln!("mpc-ui: touch orientation '{v}' not understood (swap, flipx, flipy, landscape); using the default");
+                ui::touch::Orient { landscape, ..Default::default() }
             }),
-            Err(_) => Default::default(),
+            None => ui::touch::Orient { landscape, ..Default::default() },
         };
         let device = arg_after(args, "--touch").map(PathBuf::from);
         let weak = app.as_weak();

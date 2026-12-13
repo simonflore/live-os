@@ -85,6 +85,20 @@ impl Brain {
         }
     }
 
+    /// The render loop's peaks of this pass (per slot, out) and limiter reduction (dB, 0 or
+    /// more), held at their highest until `Ask::Meters` resets them.
+    pub fn hold_meters(&mut self, slots: &[f32], out: f32, limit_db: f32) {
+        let h = &mut self.held;
+        if h.slots.len() < slots.len() {
+            h.slots.resize(slots.len(), 0.0);
+        }
+        for (a, &b) in h.slots.iter_mut().zip(slots) {
+            *a = a.max(b);
+        }
+        h.out = h.out.max(out);
+        h.limit_db = h.limit_db.max(limit_db);
+    }
+
     /// The Mixer page's meters since the last view, from the render loop. They change every
     /// period, so they ride along with the next view rather than asking for one.
     pub fn set_meters(&mut self, m: MixMeters) {

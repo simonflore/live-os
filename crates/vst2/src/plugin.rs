@@ -14,6 +14,9 @@ use std::ffi::CString;
 use std::os::raw::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr;
+
+/// Parameters the state restore tracks for its second pass: 64 per word, 2048 in all.
+const HELD_WORDS: usize = 32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -273,7 +276,8 @@ impl Plugin {
         Ok(())
     }
 
-    /// Applies a saved state to an open, running instance: program, chunk, then parameters.
+    /// Applies a saved state to an open, running instance: program, then the chunk when it has
+    /// one (and the plugin takes chunks), else the parameters.
     /// From the audio thread between two `process` calls, or from another thread through `ctl`.
     pub fn apply(&mut self, st: &PluginState) {
         self.apply_state(st);
@@ -288,7 +292,7 @@ impl Plugin {
     }
 
     /// The whole sound: the current program, the bank chunk if the plugin has one, and every
-    /// parameter's value (applied after the chunk on load, so they win).
+    /// parameter's value (applied on load only when there is no chunk; kept for reading).
     pub fn state(&self) -> PluginState {
         self.ctl().state()
     }
@@ -548,12 +552,34 @@ impl Ctl {
         self.dispatch(EFF_SET_PROGRAM, 0, st.program as isize, ptr::null_mut(), 0.0);
         if let Some(chunk) = &st.chunk {
             if self.info().flags & flags::PROGRAM_CHUNKS != 0 {
-                // Bank form (index 0). The plugin copies the data during the call.
+                // Bank form (index 0). The plugin copies the data during the call. The chunk is
+                // the whole sound, taken with the parameters at save: as on the MPC and in DAWs,
+                // no parameter is set after it. Setting them again "pressed" select buttons and
+                // actions (M-One's Slot 1-20 loaded the last slot's program over the saved one,
+                // a sample browser parameter picked a sample).
                 self.dispatch(EFF_SET_CHUNK, 0, chunk.len() as isize, chunk.as_ptr() as *mut c_void, 0.0);
+                return;
+            }
+        }
+        // A state without a chunk (a plugin without chunks, or a state built from parameters,
+        // such as an FX rack's) is its parameters. Some parameters load a whole patch when set (OB-Xd's patch browser, 89 and up) and so
+        // undo the ones set before them. A second pass puts those back, but only values that held
+        // when they were set and moved afterwards. A parameter that never reads back what it was
+        // given is an action (a sample browser picks a sample when set): it is set once,
+        // never again. On the stack, so no allocation; indices past the map are not re-set.
+        let mut held = [0u64; HELD_WORDS];
+        for (i, v) in &st.params {
+            self.set_parameter(*i, *v);
+            let k = *i as usize;
+            if *i >= 0 && k < HELD_WORDS * 64 && self.get_parameter(*i) == *v {
+                held[k / 64] |= 1 << (k % 64);
             }
         }
         for (i, v) in &st.params {
-            self.set_parameter(*i, *v);
+            let k = *i as usize;
+            if *i >= 0 && k < HELD_WORDS * 64 && held[k / 64] & (1 << (k % 64)) != 0 && self.get_parameter(*i) != *v {
+                self.set_parameter(*i, *v);
+            }
         }
     }
 

@@ -22,7 +22,12 @@ systemctl cat acvs >/dev/null 2>&1 || { echo "install.sh: no stock MPC app (acvs
 [ -d /storage ] || { echo "install.sh: no /storage" >&2; exit 1; }
 model="$(tr -d '\0' < /proc/device-tree/model 2>/dev/null || echo unknown)"
 echo "unit: $model"
-echo "Live OS is tested on the MPC Key 37 G2 only."
+case "$model" in
+    *"Key 37"*) ;;
+    *) echo "Live OS is made and tested on the MPC Key 37 G2. On this model it installs and starts, but"
+       echo "it is untested: buttons may do the wrong thing. Please send feedback (Settings > FEEDBACK)."
+       echo "See docs/OTHER-MODELS.md." ;;
+esac
 
 mkdir -p "$LIVE/bin" "$LIVE/plugins"
 # Every binary is copied first, then all are renamed into place: a copy that fails (a full

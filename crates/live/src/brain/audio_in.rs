@@ -66,7 +66,8 @@ impl Brain {
                 strips.push(if s == NO_SLOT || l.is_midi_out() {
                     USB_NONE
                 } else {
-                    self.inserts.get(&s).map_or(s, |&(r, _)| r) as u8
+                    // The last stage it plays through: its last FX plugin that is on, else its own chain.
+                    self.fx_chain(s, l).last().map(|&(f, _)| f).or_else(|| l.insert.as_ref().and(self.inserts.get(&s)).map(|&(r, _)| r)).unwrap_or(s) as u8
                 });
             }
         }

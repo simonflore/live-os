@@ -523,13 +523,17 @@ fn main() -> ExitCode {
         return ExitCode::from(0);
     }
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let args = match parse(&argv) {
+    let mut args = match parse(&argv) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("engined: {e}\n{USAGE}");
             return ExitCode::from(3);
         }
     };
+    // The surface by name on any Gen 2 model (`common::device`): hw:SURFACE or the Key 37's hw:M37.
+    for d in args.midi_in.iter_mut().chain(&mut args.surface_out).chain(&mut args.din_in) {
+        *d = common::device::resolve_here(d);
+    }
     if args.live {
         let h = on_stop_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
         unsafe {

@@ -58,6 +58,8 @@ pub(super) struct MidiState {
     pub keybed_held: Option<bool>,
     /// A KEYS keyboard was plugged in when last looked.
     pub had_main: bool,
+    /// An MPC without keys (`common::device::Model::keyless`): USB keyboards default to KEYS.
+    pub keyless: bool,
 }
 
 impl MidiState {
@@ -88,6 +90,7 @@ impl MidiState {
             keybed_aux: g.keybed_aux,
             keybed_held: None,
             had_main: false,
+            keyless: false,
         }
     }
 
@@ -114,7 +117,7 @@ impl MidiState {
     pub fn roles_of(&self, name: &str, input: bool, output: bool) -> Vec<Role> {
         let mut v = match self.roles.iter().find(|d| d.name == name) {
             Some(d) => d.roles.iter().copied().filter(|r| *r != Role::Aux).collect(),
-            None => rig::midi::default_roles(name, input, output),
+            None => rig::midi::default_roles_for(name, input, output, self.keyless),
         };
         if input && name == self.aux_device {
             v.push(Role::Aux);

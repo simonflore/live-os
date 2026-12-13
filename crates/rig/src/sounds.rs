@@ -19,6 +19,22 @@ pub const WHOLE_SONG: &str = "song";
 /// Where the files live on the unit.
 pub const DEVICE_DIR: &str = "/storage/mpc-live-os/sounds";
 
+/// Effect plugins one sound plays through, at most.
+pub const MAX_FX_PLUGINS: usize = 3;
+
+/// One effect plugin in a sound's chain (`Layer::fx_plugins`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct FxPlugin {
+    /// Its folder name under `/storage/VST2 Plugins`.
+    pub plugin: String,
+    /// Its settings, as the plugin saves them.
+    #[serde(default)]
+    pub state: PluginState,
+    /// Bypassed: loaded, but the sound goes around it (its footswitch).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub off: bool,
+}
+
 /// One playable sound in a step.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Layer {
@@ -73,6 +89,11 @@ pub struct Layer {
     /// chain itself. Ours (2026-12-08): the FX pedalboard's footswitches.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub insert_kept: Vec<u16>,
+    /// Effect plugins it plays through, in order, after its own chain (`insert`) and before its
+    /// sends: any effect in *VST2 Plugins*, each running in a host of its own. Ours (2026-12-13:
+    /// "effect plugins as pedals", so a player without an FX rack plugin has FX).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fx_plugins: Vec<FxPlugin>,
     /// Its sound goes only to its racks (`rack_sends`), not straight to the mix: the rack plays
     /// the whole of it. Ours (2026-12-08): how an effect a stage keyboard's program shares between layers
     /// (a Global reverb, one rotary) runs once for them all.
@@ -240,6 +261,7 @@ impl Layer {
             rack_sends: Vec::new(),
             insert: None,
             insert_kept: Vec::new(),
+            fx_plugins: Vec::new(),
             racks_only: false,
             expression: None,
             sustain: true,
@@ -570,6 +592,10 @@ pub struct StepFx {
     pub racks: Vec<PluginState>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rack_kept: Vec<Vec<u16>>,
+    /// Each rack's plugin when it is an effect plugin instead of the FX rack plugin of
+    /// `devices.json` (missing or "": that one). Its settings are then in `racks`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rack_plugins: Vec<String>,
     /// The racks' morphs (`MorphOn::Rack`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub morphs: Vec<Morph>,
@@ -1067,6 +1093,15 @@ pub struct Global {
     /// Ours (2026-12-10).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keybed_aux: bool,
+    /// The pads play notes, as MPC OS's Pad Perform (SHIFT + 16 LEVELS, the Notes key of the
+    /// MPC Key 37); off, they pick steps on stage (`live::pads`). None: never picked, so the
+    /// MPC's own default (off with keys, on for an MPC without keys, `Brain::set_pads_keyless`).
+    /// Ours (2026-12-13).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pads_on: Option<bool>,
+    /// What they play then (the PADS window).
+    #[serde(default, skip_serializing_if = "PadPerform::is_default")]
+    pub pads: PadPerform,
     /// The footswitch on the MPC's jack reads the wrong way round (a normally-closed switch):
     /// up is down. MIDI gives no state at start, so lived can't tell by itself. Ours (2026-12-11,
     /// a setting; it was the launch flag `--footswitch-reversed`).
@@ -1157,13 +1192,28 @@ impl DelayNote {
     }
 }
 
+/// The manifest of the plugin in folder `plugin`: its `plugin.json` (what most Open MPC packages
+/// carry), else its `mpc-plugin.json` (what the SDK's own packages carry, e.g. Dragonfly Hall and
+/// Plate; Seen 2026-12-13). None when it has neither or they don't parse.
+pub fn plugin_manifest(plugins: &Path, plugin: &str) -> Option<serde_json::Value> {
+    ["plugin.json", "mpc-plugin.json"].iter().find_map(|f| {
+        let text = std::fs::read_to_string(plugins.join(plugin).join(f)).ok()?;
+        serde_json::from_str::<serde_json::Value>(&text).ok()
+    })
+}
+
+/// Whether the plugin in folder `plugin` is an effect: its manifest (`plugin_manifest`) says
+/// `"kind": "effect"`. A folder without one is taken as an instrument.
+pub fn is_effect(plugins: &Path, plugin: &str) -> bool {
+    plugin_manifest(plugins, plugin).is_some_and(|j| j.get("kind").and_then(|k| k.as_str()) == Some("effect"))
+}
+
 /// The plugin in folder `plugin` under `plugins` is an instrument that takes audio in, as its
-/// `plugin.json` says (`"kind": "instrument"` and `"numInputs"` above 0): a vocoder, whose voice
+/// manifest says (`"kind": "instrument"` and `"numInputs"` above 0): a vocoder, whose voice
 /// is the line in. A step with such a sound gives it the line in instead of the mix. Ours
 /// (2026-12-08, for Voxcoder Keys).
 pub fn takes_line_in(plugins: &Path, plugin: &str) -> bool {
-    let Ok(text) = std::fs::read_to_string(plugins.join(plugin).join("plugin.json")) else { return false };
-    let Ok(j) = serde_json::from_str::<serde_json::Value>(&text) else { return false };
+    let Some(j) = plugin_manifest(plugins, plugin) else { return false };
     j.get("kind").and_then(|k| k.as_str()) == Some("instrument") && j.get("numInputs").and_then(|n| n.as_i64()).unwrap_or(0) > 0
 }
 
@@ -1283,7 +1333,7 @@ fn yes() -> bool {
 
 impl Default for Global {
     fn default() -> Global {
-        Global { line_db: 0.0, limiter: true, pedals: Vec::new(), eq: [0.0; 3], devices: None, fx: Fx::default(), racks: default_racks(), rack_kept: Vec::new(), expression_cc: 11, light: false, scenes: false, clock_out: true, autosave: true, save_mode: None, aux_device: aux_device(), aux_channel: aux_channel(), voice_in: VoiceIn::Auto, midi_roles: Vec::new(), follow_pc: false, patches: Vec::new(), simple: false, notes_songs: Vec::new(), sequencer: false, hide_help: false, keybed_aux: false, footswitch_reversed: false, chord_detect: false, tempo_source: TempoSource::Line }
+        Global { line_db: 0.0, limiter: true, pedals: Vec::new(), eq: [0.0; 3], devices: None, fx: Fx::default(), racks: default_racks(), rack_kept: Vec::new(), expression_cc: 11, light: false, scenes: false, clock_out: true, autosave: true, save_mode: None, aux_device: aux_device(), aux_channel: aux_channel(), voice_in: VoiceIn::Auto, midi_roles: Vec::new(), follow_pc: false, patches: Vec::new(), simple: false, notes_songs: Vec::new(), sequencer: false, hide_help: false, keybed_aux: false, pads_on: None, pads: PadPerform::default(), footswitch_reversed: false, chord_detect: false, tempo_source: TempoSource::Line }
     }
 }
 
@@ -1646,6 +1696,25 @@ mod tests {
     }
 
     #[test]
+    fn an_sdk_package_with_only_mpc_plugin_json_is_an_effect() {
+        // Seen 2026-12-13: Dragonfly Hall/Plate carry mpc-plugin.json and no plugin.json.
+        let d = std::env::temp_dir().join(format!("mpc-plugin-json-{}", std::process::id()));
+        let put = |name: &str, file: &str, json: &str| {
+            std::fs::create_dir_all(d.join(name)).unwrap();
+            std::fs::write(d.join(name).join(file), json).unwrap();
+        };
+        put("Hall", "mpc-plugin.json", r#"{"kind": "effect", "numInputs": 2}"#);
+        put("Synth", "mpc-plugin.json", r#"{"kind": "instrument", "numInputs": 0}"#);
+        put("Both", "plugin.json", r#"{"kind": "instrument"}"#);
+        put("Both", "mpc-plugin.json", r#"{"kind": "effect"}"#);
+        assert!(is_effect(&d, "Hall"));
+        assert!(!is_effect(&d, "Synth"));
+        assert!(!is_effect(&d, "Both"), "plugin.json wins");
+        assert!(!takes_line_in(&d, "Hall"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn an_instrument_with_audio_in_takes_the_line_in() {
         let d = std::env::temp_dir().join(format!("takes-line-in-{}", std::process::id()));
         let put = |name: &str, json: &str| {
@@ -1689,4 +1758,171 @@ mod tempo_tests {
         assert_eq!(s.tempo_at(&seq, 4), StepTempo::Song);
         assert_eq!(s.tempo_at(&seq, 9), StepTempo::Song, "past the end: the last step's");
     }
+}
+
+/// MPC OS's Pad Perform types (Reported, docs/pads.md): what each pad plays while the pads
+/// play notes. Ours (2026-12-13), after MPC OS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PadKind {
+    /// A semitone a pad.
+    #[default]
+    Chromatic,
+    /// A scale degree a pad.
+    Notes,
+    /// A chord of the scale on each degree (`PadChord`).
+    Chords,
+    /// A chord of any shape on each degree (`ChromaticChord`), in or out of the key.
+    ChromaticChords,
+}
+
+impl PadKind {
+    pub const ALL: [PadKind; 4] = [PadKind::Chromatic, PadKind::Notes, PadKind::Chords, PadKind::ChromaticChords];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PadKind::Chromatic => "Chromatic",
+            PadKind::Notes => "Notes",
+            PadKind::Chords => "Chords",
+            PadKind::ChromaticChords => "Chromatic chords",
+        }
+    }
+
+    pub fn chords(self) -> bool {
+        matches!(self, PadKind::Chords | PadKind::ChromaticChords)
+    }
+}
+
+/// Pad Perform's chord types for Chords: scale degrees from the pad's degree (the 7b is a
+/// minor seventh above the root, whatever the scale).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PadChord {
+    /// 1-3-5 (major/minor).
+    #[default]
+    Triad,
+    /// 1-3-5-7 (major7/minor7).
+    Seventh,
+    /// 1-4-5 (sus4).
+    Sus4,
+    /// 1-3-5-7b (dominant).
+    Dominant,
+    /// 1-2-5 (sus2).
+    Sus2,
+}
+
+impl PadChord {
+    pub const ALL: [PadChord; 5] = [PadChord::Triad, PadChord::Seventh, PadChord::Sus4, PadChord::Dominant, PadChord::Sus2];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PadChord::Triad => "1-3-5",
+            PadChord::Seventh => "1-3-5-7",
+            PadChord::Sus4 => "1-4-5",
+            PadChord::Dominant => "1-3-5-7b",
+            PadChord::Sus2 => "1-2-5",
+        }
+    }
+
+    /// Scale degrees above the pad's, and semitones above its root.
+    pub fn shape(self) -> (&'static [u8], &'static [u8]) {
+        match self {
+            PadChord::Triad => (&[0, 2, 4], &[]),
+            PadChord::Seventh => (&[0, 2, 4, 6], &[]),
+            PadChord::Sus4 => (&[0, 3, 4], &[]),
+            PadChord::Dominant => (&[0, 2, 4], &[10]),
+            PadChord::Sus2 => (&[0, 1, 4], &[]),
+        }
+    }
+}
+
+/// Pad Perform's chord types for Chromatic Chords: a fixed shape on each pad's root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChromaticChord {
+    #[default]
+    Major,
+    Minor,
+    Sus2,
+    Sus4,
+    Major7,
+    Minor7,
+    Major9,
+    Minor9,
+    Augmented,
+    Diminished,
+}
+
+impl ChromaticChord {
+    pub const ALL: [ChromaticChord; 10] = [
+        ChromaticChord::Major,
+        ChromaticChord::Minor,
+        ChromaticChord::Sus2,
+        ChromaticChord::Sus4,
+        ChromaticChord::Major7,
+        ChromaticChord::Minor7,
+        ChromaticChord::Major9,
+        ChromaticChord::Minor9,
+        ChromaticChord::Augmented,
+        ChromaticChord::Diminished,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ChromaticChord::Major => "Major",
+            ChromaticChord::Minor => "Minor",
+            ChromaticChord::Sus2 => "Sus2",
+            ChromaticChord::Sus4 => "Sus4",
+            ChromaticChord::Major7 => "Major7",
+            ChromaticChord::Minor7 => "Minor7",
+            ChromaticChord::Major9 => "Major9",
+            ChromaticChord::Minor9 => "Minor9",
+            ChromaticChord::Augmented => "Augmented",
+            ChromaticChord::Diminished => "Diminished",
+        }
+    }
+
+    /// Semitones above the root (the root itself not listed).
+    pub fn semitones(self) -> &'static [u8] {
+        match self {
+            ChromaticChord::Major => &[4, 7],
+            ChromaticChord::Minor => &[3, 7],
+            ChromaticChord::Sus2 => &[2, 7],
+            ChromaticChord::Sus4 => &[5, 7],
+            ChromaticChord::Major7 => &[4, 7, 11],
+            ChromaticChord::Minor7 => &[3, 7, 10],
+            ChromaticChord::Major9 => &[4, 7, 11, 14],
+            ChromaticChord::Minor9 => &[3, 7, 10, 14],
+            ChromaticChord::Augmented => &[4, 8],
+            ChromaticChord::Diminished => &[3, 6],
+        }
+    }
+}
+
+/// The pads' Pad Perform settings (the PADS window): type, root, scale, octave and chords.
+/// Ours (2026-12-13), after MPC OS's Pad Perform window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PadPerform {
+    pub kind: PadKind,
+    /// The root's pitch class (0 = C); None: the song's key (C without one).
+    pub root: Option<u8>,
+    /// `Key`: the song key's own (major or natural minor; major with no key).
+    pub scale: crate::harmony::Scale,
+    /// Octaves from the default (pad 1 of bank A is the root in MIDI 24's octave), -2..=4.
+    pub octave: i8,
+    pub chord: PadChord,
+    pub chromatic_chord: ChromaticChord,
+}
+
+impl PadPerform {
+    pub fn is_default(&self) -> bool {
+        *self == PadPerform::default()
+    }
+}
+
+/// One step on in `all` from `now`, `delta` places (wrapping).
+pub fn cycle<T: Copy + PartialEq>(all: &[T], now: T, delta: i32) -> T {
+    let i = all.iter().position(|&x| x == now).unwrap_or(0) as i32;
+    all[(i + delta).rem_euclid(all.len() as i32) as usize]
 }

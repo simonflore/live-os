@@ -293,6 +293,8 @@ export component Knob inherits Rectangle {
     in property <int> number;
     // Tapped, the big wheel turns it as well as its Q-Link (2026-12-08).
     in property <bool> focused;
+    // An effect plugin's knobs: no QUICK and PERFORM buttons (they are a sound's).
+    in property <bool> plain;
     callback select();
     callback turn(int);
     callback pin();
@@ -376,6 +378,7 @@ export component Knob inherits Rectangle {
     // quick page (the four it opens on), and pinned to the Perform page (SHIFT + touch on the
     // Q-Link does the same).
     for t[j] in [{ icon: "quick", label: "QUICK", on: root.item.quick, c: Palette.edit }, { icon: "pin", label: "PERFORM", on: root.item.pinned, c: Palette.amber }]: Key {
+        visible: !root.plain;
         x: j == 0 ? 6px : parent.width / 2 + 3px;
         y: 260px;
         width: parent.width / 2 - 9px;

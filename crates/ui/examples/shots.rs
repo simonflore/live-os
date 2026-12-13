@@ -47,6 +47,27 @@ fn main() {
         write_png(&snap, &p);
         println!("{}", p.display());
     }
+    // A song with only its Default step (2026-12-12): the short band, no strip, songs, chords
+    // and sounds moved up. SHOTS_ONE=1: only these.
+    {
+        let mut one = set.clone();
+        if let setlist::Entry::Song(s) = &mut one.entries[0] {
+            s.steps.truncate(1);
+            s.steps[0].name = Some("Default".into());
+            s.step_sequence = vec![s.steps[0].step_id.clone()];
+        }
+        let mut st = Stage::new(one, source.clone(), Position::start());
+        st.sound = Some(ui::sound::demo_view());
+        for (name, chords) in [("perform-one-step", false), ("perform-one-step-chords", true)] {
+            let snap = ui::render_extra(&st, Page::Perform, move |app| app.set_perform_chords(chords)).expect("render");
+            let p = out.join(format!("{name}.png"));
+            write_png(&snap, &p);
+            println!("{}", p.display());
+        }
+        if std::env::var("SHOTS_ONE").is_ok() {
+            return;
+        }
+    }
     // The keyboards (SHOTS_KEYS=1: only these): the KEYS tab with keys held, in both looks; a
     // whole-keybed sound while another reaches over 88 keys (2026-12-11, the photo that asked
     // for keys that look like keys); and simple mode's Play page with keys held.
@@ -102,6 +123,42 @@ fn main() {
         write_png(&render(&st, Page::Perform).expect("render"), &p);
         println!("{}", p.display());
         if std::env::var("SHOTS_KEYS").is_ok() {
+            return;
+        }
+    }
+    // The PADS window (2026-12-13; SHOTS_PADS=1: only these): Chromatic, and Chords 1-3-5-7.
+    {
+        let names = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let mut v = ui::sound::demo_view();
+        v.pads = rig::proto::PadsView {
+            on: true,
+            kind: "Chromatic".into(),
+            root: "Song".into(),
+            scale: "Key's own".into(),
+            octave: 0,
+            chord: String::new(),
+            label: "Chromatic from C".into(),
+            bank: 2,
+            names: names(&["G#3", "A3", "A#3", "B3", "C4", "C#4", "D4", "D#4", "E4", "F4", "F#4", "G4", "G#4", "A4", "A#4", "B4"]),
+        };
+        let shot = |name: &str, v: rig::proto::View| {
+            let mut st = Stage::new(set.clone(), source.clone(), Position { song: 0, step: 1 });
+            st.sound = Some(v);
+            let p = out.join(format!("{name}.png"));
+            write_png(&ui::render_extra(&st, Page::Perform, |app| app.set_pads_open(true)).expect("render"), &p);
+            println!("{}", p.display());
+        };
+        shot("pads-chromatic", v.clone());
+        v.pads.kind = "Chords".into();
+        v.pads.root = "D".into();
+        v.pads.scale = "Dorian".into();
+        v.pads.chord = "1-3-5-7".into();
+        v.pads.octave = 1;
+        v.pads.bank = 0;
+        v.pads.label = "Chords 1-3-5-7 in D dorian".into();
+        v.pads.names = names(&["Dm7", "Em7", "Fmaj7", "G7", "Am7", "Bm7b5", "Cmaj7", "Dm7", "Em7", "Fmaj7", "G7", "Am7", "Bm7b5", "Cmaj7", "Dm7", "Em7"]);
+        shot("pads-chords", v);
+        if std::env::var("SHOTS_PADS").is_ok() {
             return;
         }
     }
@@ -632,6 +689,36 @@ fn main() {
     let p = out.join("own-fx.png");
     write_png(&snap, &p);
     println!("{}", p.display());
+    // The FX tab of a sound that plays through two effect plugins (the second bypassed), the
+    // page of one of them, and the effect picker (with effects, and with none installed yet).
+    let mut v = ui::sound::demo_view();
+    v.layers[v.selected].fx_plugins = vec![
+        rig::proto::FxPluginView { plugin: "Proxi - VST - TriPhase Chorus".into(), on: true },
+        rig::proto::FxPluginView { plugin: "GreasyCratez - VST - Wobblez".into(), on: false },
+    ];
+    v.effects = ["gmorb - VST - Dragonfly Hall", "Adison - VST - Poli-delay", "Proxi - VST - TriPhase Chorus", "GreasyCratez - VST - Wobblez", "sd88me - VST - Phaser PHS-103", "gmorb - VST - Liminal Amp"].map(String::from).to_vec();
+    st.sound = Some(v.clone());
+    let snap = ui::render_tapped(&st, Page::Sound, 962.0, 118.0).expect("render");
+    let p = out.join("sound-fx-plugins.png");
+    write_png(&snap, &p);
+    println!("{}", p.display());
+    let snap = ui::render_extra(&st, Page::Sound, |app| app.set_fx_picker_open(true)).expect("render");
+    let p = out.join("effect-picker.png");
+    write_png(&snap, &p);
+    println!("{}", p.display());
+    let mut e = v.clone();
+    e.effects.clear();
+    st.sound = Some(e);
+    let snap = ui::render_extra(&st, Page::Sound, |app| app.set_fx_picker_open(true)).expect("render");
+    let p = out.join("effect-picker-empty.png");
+    write_png(&snap, &p);
+    println!("{}", p.display());
+    v.editing_fx = Some(0);
+    st.sound = Some(v);
+    let snap = render(&st, Page::Sound).expect("render");
+    let p = out.join("fx-plugin-edit.png");
+    write_png(&snap, &p);
+    println!("{}", p.display());
     // A sound's panel, for each plugin folder in SHOTS_PANELS (colon-separated): every page of its
     // MPC skin at made-up values.
     for folder in std::env::var("SHOTS_PANELS").unwrap_or_default().split(':').filter(|f| !f.is_empty()) {
@@ -1098,12 +1185,13 @@ fn main() {
             .collect();
         let st = std::rc::Rc::new(store);
         let thumbs = std::rc::Rc::new(thumbs);
-        for (name, open) in [("store", None), ("store-details", Some(first.clone()))] {
+        for (name, open, tab) in [("store", None, ui::store::Tab::Discover), ("store-details", Some(first.clone()), ui::store::Tab::Discover), ("store-stage", None, ui::store::Tab::Stage)] {
             let (st2, th) = (st.clone(), thumbs.clone());
             let snap = ui::render_extra(&Stage::new(set.clone(), source.clone(), Position { song: 0, step: 0 }), Page::Sound, move |app| {
                 let images = th.iter().map(|(k, t)| (k.clone(), slint::Image::from_rgba8(slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&t.rgba, t.w, t.h)))).collect();
                 let mut s = ui::store::Store { entries: st2.entries.clone(), installed: st2.installed.clone(), ..Default::default() };
                 s.open_details(open.clone());
+                s.set_tab(tab);
                 app.set_store_open(true);
                 ui::apply_store(app, &s, &images);
             })

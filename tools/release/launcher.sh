@@ -58,7 +58,8 @@ printf '<?xml version="1.0" encoding="utf-8"?>\n<plugincontent version="1.0">\n 
 cat > "$OUT/INSTALL.txt" <<TXT
 Live OS Launcher $VER
 
-Installs, starts, updates and removes Live OS (MPC Key 37 G2, MPC OS 3.10.1) from the MPC's screen.
+Installs, starts, updates and removes Live OS (MPC OS 3.10.1) from the MPC's screen. Made and tested
+on the MPC Key 37 G2; other Gen 2 models (One, Live III, XL) are untested.
 
 1. On the MPC: Menu > Preferences > Enhancements (Beta): turn on Enable Enhancements and
    External Plugin Support.

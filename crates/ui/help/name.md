@@ -12,3 +12,7 @@ area: 968 86 288 56
 ## Copy to a stick or card
 area: 700 86 260 56
 With a USB stick or card in, the set is also written as text to the folder Live OS Sets on it, to read or change on a computer. A set in that folder shows in the Library under Setlists; a tap copies it in.
+
+## From the library
+area: 700 86 260 56
+A song that already exists instead of a new one: the Library opens on its Songs, and a tap plays that song next.

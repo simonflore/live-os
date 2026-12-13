@@ -37,6 +37,7 @@ mod tempo;
 mod command;
 mod devices;
 mod fx;
+mod fxplugins;
 mod health;
 mod knobs;
 mod layers;
@@ -54,6 +55,7 @@ mod view;
 mod arp;
 mod play;
 mod trying;
+mod scratch;
 mod rest;
 mod parts;
 mod stats;
@@ -87,9 +89,9 @@ fn solo_key(i: usize, l: &Layer, s: usize) -> usize {
 /// The built-in FX units, on buses 0 and 1; rack r takes bus `FX_UNITS + r`.
 pub const FX_UNITS: usize = 2;
 /// The sends a slot has: the built-in units', then one per rack.
-pub const SENDS: usize = 16;
-/// The buses the sounds' own chains (inserts) take, after the racks'.
-const INSERT_BUSES: std::ops::Range<usize> = FX_UNITS + sounds::MAX_RACKS..SENDS;
+pub const SENDS: usize = 32;
+/// The buses the sounds' own chains (inserts) and FX plugins take, after the racks'.
+const CHAIN_BUSES: std::ops::Range<usize> = FX_UNITS + sounds::MAX_RACKS..SENDS;
 /// Help open on the screen holds the MPC's buttons this long after the last thing done in it.
 const HELP_IDLE: Duration = Duration::from_secs(300);
 /// Edits are written this long after the last one.
@@ -175,6 +177,8 @@ pub enum ToRender {
     Pads(u8),
     /// Play a kit pad (0..=64, 64 the preview) from the screen; velocity 0 stops it.
     PadHit { pad: u8, velocity: u8 },
+    /// What the pads play while they play notes (`crate::pads::PadLayout`).
+    PadLayout(crate::pads::PadLayout),
     /// MIDI out layer slot `k` (slot `SLOTS + k` for the routers and zones) plays this device
     /// and channel (`crate::midiout`).
     Out { k: u8, target: Option<crate::midiout::OutTarget> },
@@ -235,6 +239,8 @@ pub enum FromRender {
     Retire(usize),
     /// A pad hit on the Chop screen, with where the preview was (its own frames).
     Tap { pad: u8, velocity: u8, at: Option<u64> },
+    /// A pad playing notes went down or up (1..=16), for its light.
+    NotePad { pad: u8, down: bool },
     /// Where the preview plays now (None: stopped).
     Playhead(Option<u64>),
     /// MAIN VOLUME is away from the level that plays and waits to be turned to it (that knob
@@ -356,6 +362,15 @@ pub struct MixMeters {
     pub spectrum: Vec<f32>,
 }
 
+/// The meters held for the control socket's `Ask::Meters`: the highest per slot, out and limiter
+/// reduction since its last reset, whether or not a screen is watching. Ours (2026-12-12).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct HeldMeters {
+    pub slots: Vec<f32>,
+    pub out: f32,
+    pub limit_db: f32,
+}
+
 /// What the next `edited()` marks as changed since its preset (`sounds::PresetRef`). Ours
 /// (2026-12-09): most edits are the selected sound's; the few that are not say so first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -419,6 +434,8 @@ pub struct Brain {
     /// Why global.json could not be read, if it could not: then it is never saved over.
     global_unreadable: Option<String>,
     plugins: Vec<String>,
+    /// Installed effect plugins (`list_effects`), for a sound's FX plugins and the racks.
+    effects: Vec<String>,
     /// The installed plugins that take the line in as their audio in (`sounds::takes_line_in`).
     line_in_plugins: Vec<String>,
     line_db: f32,
@@ -435,6 +452,9 @@ pub struct Brain {
     rest: Option<(rest::Rested, Instant)>,
     /// Presets being tried one by one on the current step (`trying`).
     trying: Option<trying::Trying>,
+    /// The step playing now lent empty for building sounds (`scratch`).
+    scratch: Option<scratch::Scratch>,
+    scratch_epoch: u64,
     /// The Play page's FX row is open: Q1-Q4 turn reverb and delay for the lit sounds.
     play_fx: bool,
     /// Q4 ticks on the FX row toward the delay's next note value.
@@ -450,6 +470,8 @@ pub struct Brain {
     solo: std::collections::HashSet<usize>,
     limit_db: f32,
     mix: MixMeters,
+    /// Meters held for `Ask::Meters` (`hold_meters`).
+    held: HeldMeters,
     eq: [f32; 3],
     message: String,
     /// The slot whose "… loading" `message` shows: the message goes once that slot's host is in.
@@ -537,6 +559,11 @@ pub struct Brain {
     insert_names: HashMap<usize, String>,
     /// The Sound page edits the selected sound's own chain.
     editing_insert: bool,
+    /// The Sound page edits the selected sound's FX plugin at this place (`Layer::fx_plugins`).
+    editing_fx: Option<usize>,
+    /// The FX plugin hosts of each sound's slot, in its chain's order.
+    /// Per sound slot, aligned with its `fx_plugins` (None: one that could not start).
+    fx_hosts: HashMap<usize, Vec<Option<fxplugins::FxHost>>>,
     /// Whose sound each device holds now: (song, step).
     device_owner: HashMap<usize, (String, String)>,
     /// Devices edited since they took their owner's sound: read back before they move on.
@@ -566,6 +593,15 @@ pub struct Brain {
     clock_out: bool,
     /// The footswitch reads the wrong way round (`sounds::Global::footswitch_reversed`).
     footswitch_reversed: bool,
+    /// The pads play notes (`sounds::Global::pads_on`; None: the MPC's default, `keyless`), how,
+    /// the bank they play (0..8, A-H; the render loop's `PadRouter::note_bank`, kept in step by
+    /// the same PAD BANK presses), the layout last sent, and the pads held down (bits, lit).
+    pads_on: Option<bool>,
+    pads: rig::sounds::PadPerform,
+    pads_keyless: bool,
+    note_bank: u8,
+    pad_layout_sent: Option<crate::pads::PadLayout>,
+    note_pads_held: u16,
     /// Chord and key detection from the notes played (`sounds::Global::chord_detect`).
     chord_detect: bool,
     /// The key heard, the chord held, the locks sent (`harmony`).
@@ -595,7 +631,7 @@ pub struct Brain {
     /// The next view carries the library (it changed, or a screen said Hello).
     library_send: bool,
     /// The plugin and preset lists as the screen last got them (None: send them).
-    lists_sent: Option<(Vec<String>, Vec<String>)>,
+    lists_sent: Option<(Vec<String>, Vec<String>, Vec<String>)>,
     /// The song and tempo the MIDI clock was last started or set for (None: stopped).
     clock_told: Option<(String, f64)>,
     /// Where each morph source is (`MorphSource::index`), 0..1, and which moved since their
@@ -645,6 +681,7 @@ impl Brain {
             Err(e) => (DeviceTable::default(), Some(e)),
         };
         let plugins = offer(&devtab, list_plugins(&paths.plugins));
+        let effects = effects_of(&devtab, &paths.plugins);
         let line_in_plugins = line_in_plugins(&paths.plugins, &plugins);
         let pos = set.clamp_position(pos);
         rig::sounds::sweep_temp(&paths.sounds);
@@ -687,6 +724,7 @@ impl Brain {
             unreadable: HashSet::new(),
             global_unreadable,
             plugins,
+            effects,
             line_in_plugins,
             line_db: global.line_db,
             limiter: global.limiter,
@@ -697,6 +735,8 @@ impl Brain {
             browse: None,
             rest: None,
             trying: None,
+            scratch: None,
+            scratch_epoch: 0,
             play_fx: false,
             fx_time_ticks: 0,
             hero_for: None,
@@ -705,6 +745,7 @@ impl Brain {
             solo: Default::default(),
             limit_db: 0.0,
             mix: MixMeters::default(),
+            held: HeldMeters::default(),
             eq: global.eq,
             message: String::new(),
             loading_msg: None,
@@ -754,6 +795,8 @@ impl Brain {
             insert_given: HashMap::new(),
             insert_names: HashMap::new(),
             editing_insert: false,
+            editing_fx: None,
+            fx_hosts: HashMap::new(),
             device_owner: HashMap::new(),
             device_dirty: std::collections::HashSet::new(),
             device_pending: HashMap::new(),
@@ -770,6 +813,12 @@ impl Brain {
             fx_due: false,
             clock_out: global.clock_out,
             footswitch_reversed: global.footswitch_reversed,
+            pads_on: global.pads_on,
+            pads: global.pads,
+            pads_keyless: false,
+            note_bank: crate::pads::NOTE_BANK_HOME,
+            pad_layout_sent: None,
+            note_pads_held: 0,
             chord_detect: global.chord_detect,
             harmony: harmony::Harmony::default(),
             tempo_source: global.tempo_source,
@@ -810,6 +859,19 @@ impl Brain {
             kit_sent: None,
             midi: midi::MidiState::new(&global),
         }
+    }
+
+    /// An MPC without keys (`common::device::Model::keyless`): the pads play notes until the
+    /// player picks otherwise (SHIFT + 16 LEVELS). Call before `start`.
+    pub fn set_pads_keyless(&mut self, keyless: bool) {
+        self.pads_keyless = keyless;
+    }
+
+    /// On an MPC without keys (`common::device::Model::keyless`), a MIDI keyboard plugged in
+    /// plays the main sounds until the player gives it other roles.
+    pub fn set_keyless(&mut self, keyless: bool) {
+        self.midi.keyless = keyless;
+        self.changed = true;
     }
 
     /// Shows `what` on the screen's message line.
@@ -877,22 +939,39 @@ impl Brain {
         let racks_only = layer.racks_only && layer.rack_sends.iter().take(self.rack_slot.len()).any(|&g| g > 0.0);
         o.render(ToRender::Trim { slot: s as u8, gain: layer.expression_gain(self.expression) });
         o.render(ToRender::Input { slot: s as u8, bus: self.audio_bus(layer) });
-        match (layer.insert.is_some(), self.inserts.get(&s)) {
-            (true, Some(&(r, bus))) => {
-                let mut into = [0.0; SENDS];
-                into[bus] = layer.gain();
-                o.render(ToRender::Gain { slot: s as u8, gain: 0.0 });
-                o.render(ToRender::Sends { slot: s as u8, sends: into });
-                o.render(ToRender::Gain { slot: r as u8, gain: if racks_only { 0.0 } else { 1.0 } });
-                // The chain's input already has the sound's level.
-                let raw = Layer { mute: false, level_db: 0.0, ..layer.clone() };
-                o.render(ToRender::Sends { slot: r as u8, sends: Self::sends_of(&raw) });
-            }
-            _ => {
-                o.render(ToRender::Gain { slot: s as u8, gain: if racks_only { 0.0 } else { layer.gain() } });
-                o.render(ToRender::Sends { slot: s as u8, sends: Self::sends_of(layer) });
-            }
+        // The stages after the sound, each taking the one before as its audio in: its own chain
+        // (a rack), then its FX plugins that are on. (slot, the bus it takes.)
+        let mut stages: Vec<(usize, usize)> = Vec::new();
+        if layer.insert.is_some() {
+            stages.extend(self.inserts.get(&s).copied());
         }
+        let fx = self.fx_chain(s, layer);
+        stages.extend(fx.iter().copied());
+        // FX plugins it goes around (off, or not its own any more) are silent.
+        for x in self.fx_hosts.get(&s).into_iter().flatten().flatten().filter(|x| !fx.iter().any(|&(f, _)| f == x.slot)) {
+            o.render(ToRender::Gain { slot: x.slot as u8, gain: 0.0 });
+            o.render(ToRender::Sends { slot: x.slot as u8, sends: [0.0; SENDS] });
+        }
+        let Some(&(last, _)) = stages.last() else {
+            o.render(ToRender::Gain { slot: s as u8, gain: if racks_only { 0.0 } else { layer.gain() } });
+            o.render(ToRender::Sends { slot: s as u8, sends: Self::sends_of(layer) });
+            return;
+        };
+        // The sound into the first stage at its level; every stage into the next one as it is.
+        let mut from = s;
+        let mut gain = layer.gain();
+        for &(slot, bus) in &stages {
+            let mut into = [0.0; SENDS];
+            into[bus] = gain;
+            o.render(ToRender::Gain { slot: from as u8, gain: 0.0 });
+            o.render(ToRender::Sends { slot: from as u8, sends: into });
+            from = slot;
+            gain = 1.0;
+        }
+        o.render(ToRender::Gain { slot: last as u8, gain: if racks_only { 0.0 } else { 1.0 } });
+        // The chain's input already has the sound's level.
+        let raw = Layer { mute: false, level_db: 0.0, ..layer.clone() };
+        o.render(ToRender::Sends { slot: last as u8, sends: Self::sends_of(&raw) });
     }
 
     /// An edited device's sound, written into the layer of the step that owns it.
@@ -997,6 +1076,9 @@ impl Brain {
 
     /// The slot the Sound page edits: the rack being edited, else the selected layer's.
     fn sel_slot(&self) -> Option<usize> {
+        if let Some(i) = self.editing_fx {
+            return self.fx_slot(i);
+        }
         if self.editing_insert {
             return self.layer_slot().and_then(|s| self.inserts.get(&s)).map(|&(r, _)| r);
         }
@@ -1017,6 +1099,7 @@ impl Brain {
         let p = self.set.clamp_position(p);
         if p != self.pos {
             self.try_end(h, o); // the step trying borrowed is put back before leaving it
+            self.scratch_end(h, o); // so is the scratch step's
         }
         let song_changed = p.song != self.pos.song;
         if p != self.pos {
@@ -1065,6 +1148,9 @@ impl Brain {
             if self.current_mask & (1 << s) != 0 {
                 if let Some(&(r, _)) = self.inserts.get(&s) {
                     m |= 1 << r;
+                }
+                for x in self.fx_hosts.get(&s).into_iter().flatten().flatten() {
+                    m |= 1 << x.slot;
                 }
             }
         }
@@ -1200,7 +1286,7 @@ impl Brain {
     /// to edit yet: no layer, or its own copy is still loading.
     fn edit_slot(&mut self, h: &mut dyn Hosts, o: &mut dyn Out) -> Option<usize> {
         self.load_picked(h, o); // a knob turned before browsing rests edits the preset shown
-        if self.editing_insert {
+        if self.editing_insert || self.editing_fx.is_some() {
             return self.sel_slot();
         }
         if let Some(r) = self.editing_rack {
@@ -1260,6 +1346,9 @@ impl Brain {
                     for (layer, s) in playing.iter().filter(|(l, s)| *s != NO_SLOT && !l.is_midi_out()) {
                         if let Some(state) = &layer.insert {
                             self.give_insert(*s, state, h, o);
+                        }
+                        if !layer.fx_plugins.is_empty() {
+                            self.give_fx_plugins(*s, &layer.fx_plugins, h, o);
                         }
                         self.route(*s, layer, o);
                         mask |= 1 << s;
@@ -1420,6 +1509,9 @@ impl Brain {
 
     /// The plugin the Sound page edits now: the selected sound's, or a rack's.
     fn sel_plugin(&self) -> Option<String> {
+        if let Some(i) = self.editing_fx {
+            return self.sel_layer().and_then(|l| l.fx_plugins.get(i)).map(|p| p.plugin.clone());
+        }
         if self.editing_rack.is_some() || self.editing_insert {
             return self.devtab.rack_name().map(str::to_string);
         }
@@ -1567,6 +1659,7 @@ impl Brain {
         if layer < n {
             self.editing_rack = None;
             self.editing_insert = false;
+            self.editing_fx = None;
             self.selected = layer;
             self.page = 0;
             self.presets.clear();
@@ -1749,6 +1842,26 @@ fn line_in_plugins(dir: &Path, plugins: &[String]) -> Vec<String> {
 }
 
 pub fn list_plugins(dir: &Path) -> Vec<String> {
+    plugin_folders(dir).into_iter().filter(|n| !sounds::is_effect(dir, n)).collect()
+}
+
+/// The effect plugins under the plugins folder (`sounds::is_effect`), by folder name, sorted:
+/// what a sound's FX plugins and a rack can be. They are never offered as instruments.
+pub fn list_effects(dir: &Path) -> Vec<String> {
+    plugin_folders(dir).into_iter().filter(|n| sounds::is_effect(dir, n)).collect()
+}
+
+/// The effect plugins a player can pick: those of `list_effects` that are not the FX rack
+/// plugin or hidden by the device table.
+fn effects_of(devtab: &DeviceTable, dir: &Path) -> Vec<String> {
+    let all = list_effects(dir);
+    let offered = devtab.offer(all.clone());
+    all.into_iter().filter(|f| offered.contains(f)).collect()
+}
+
+/// Every plugin folder with a library, sorted by short name, without OpenMPC's manager and the
+/// rig's own test plugins.
+fn plugin_folders(dir: &Path) -> Vec<String> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut v: Vec<String> = rd
         .flatten()

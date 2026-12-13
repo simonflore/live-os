@@ -1,12 +1,13 @@
 # FX of a sound
-lead: How much of this sound goes to the step's reverb, delay and racks, and its own effects chain.
+lead: The effect plugins this sound plays through, in order like pedals, and how much of it goes to the step's reverb, delay and racks.
 
-## Own FX
-area: 444 164 812 170
+## Effects
+area: 444 164 812 236
 hands: SAMPLE EDIT
-A chain of effects only this sound plays through, before its sends. [ITS UNITS] opens the chain as a pedalboard, [REMOVE] takes it away. Without one, + Own FX makes it.
+Up to three effect plugins, only for this sound: it plays through the first, then the second, then the third, then on to its sends. Tap one to turn its knobs. On and Off bypass it and keep its settings, ◀ moves it earlier, ✕ takes it away. Add effect lists the effect plugins on the MPC. With the FX rack plugin installed, [OWN UNITS] opens a chain of rack units as well, played before the effect plugins.
+try: Tap Add effect and pick a reverb.
 
 ## Sends
-area: 444 380 812 344
+area: 444 346 812 286
 Four faders: how much of the sound goes to the step's Reverb, Delay, Rack 1 and Rack 2 (off by default). Drag one, or tap it and turn the wheel. Turning a send up switches that step's reverb or delay on. The FX page in the footer sets the units themselves.
 try: Drag the Reverb fader halfway up and play.

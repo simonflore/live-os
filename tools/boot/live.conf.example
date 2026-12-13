@@ -12,6 +12,8 @@
 [watchdog]
 5
 
+# hw:SURFACE is the MPC's own control surface, found by name on any Gen 2 model
+# (crates/common/src/device.rs); an older live.conf's hw:M37 (the Key 37's card id) works too.
 # Normal: lived, the live engine. Sounds per song in /storage/mpc-live-os/sounds, edits saved there.
 [normal]
 /run/mpc-live/bin/lived
@@ -21,17 +23,17 @@ hw:0,0
 --alsa-in
 hw:0,0
 --midi-in
-hw:M37,0,1
+hw:SURFACE,0,1
 --midi-in
-hw:M37,0,0
+hw:SURFACE,0,0
 --surface-out
-hw:M37,0,0
+hw:SURFACE,0,0
 --din-out
-hw:M37,0,2
+hw:SURFACE,0,2
 # What comes in on DIN: the journal logs it. Once the footswitch's message is known,
 # add it here as two lines, e.g. --next-din and "B0 52" (status and first byte, hex).
 --din-in
-hw:M37,0,2
+hw:SURFACE,0,2
 --vsthost
 /run/mpc-live/bin/vsthost
 
@@ -49,11 +51,11 @@ hw:0,0
 --periods
 3
 --midi-in
-hw:M37,0,1
+hw:SURFACE,0,1
 --midi-in
-hw:M37,0,0
+hw:SURFACE,0,0
 --surface-out
-hw:M37,0,0
+hw:SURFACE,0,0
 --keys
 0
 --status-led

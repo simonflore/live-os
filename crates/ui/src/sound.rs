@@ -250,6 +250,7 @@ pub fn demo_view() -> View {
         curve: "normal".into(),
         sends: vec![0.25, 0.0, 0.5, 0.0],
         insert: Some("Compressor · Twin Amp 1".into()),
+        fx_plugins: Vec::new(),
         expression: Some(-30.0),
         sustain: true,
         fade: 3,

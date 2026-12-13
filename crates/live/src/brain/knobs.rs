@@ -36,7 +36,7 @@ impl Brain {
     /// The quick page is the first section while the selected sound (not a rack or its own
     /// chain) has one; the page shown stays where it was when one is set or taken off.
     pub(super) fn sync_quick(&mut self) {
-        let want = self.editing_rack.is_none() && !self.editing_insert && self.sel_layer().is_some_and(|l| l.has_quick());
+        let want = !self.on_chain() && self.sel_layer().is_some_and(|l| l.has_quick());
         if want == self.quick_on {
             return;
         }
@@ -58,7 +58,7 @@ impl Brain {
         if !(1..=PERFORM_KNOBS as u8).contains(&knob) {
             return;
         }
-        if self.editing_rack.is_some() || self.editing_insert {
+        if self.on_chain() {
             self.message = "The quick page is a sound's: pick a sound first".into();
             return;
         }
@@ -228,7 +228,7 @@ impl Brain {
         if !(1..=4).contains(&knob) {
             return;
         }
-        if self.editing_rack.is_none() && !self.editing_insert && self.sel_layer().is_some_and(|l| l.is_midi_out()) {
+        if !self.on_chain() && self.sel_layer().is_some_and(|l| l.is_midi_out()) {
             return self.midi_knob(knob, ticks, o);
         }
         let Some(index) = self.knob_param(knob) else { return };
@@ -257,7 +257,9 @@ impl Brain {
     /// After a parameter of slot `s` changed: what it belongs to is marked changed (a sound, its
     /// own chain or a rack).
     pub(super) fn after_edit(&mut self, s: usize, h: &mut dyn Hosts) {
-        if self.editing_insert {
+        if self.editing_fx.is_some() && self.sel_slot() == Some(s) {
+            self.fx_plugin_edited(s, h);
+        } else if self.editing_insert {
             if let Some(Resp::State { state }) = h.call(s, Req::GetState) {
                 h.remember(s, &state);
                 self.insert_given.insert(s, state.clone());

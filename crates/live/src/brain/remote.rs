@@ -15,6 +15,7 @@ use rig::library::{self, Kind, Preset};
 use serde_json::{json, Value};
 
 mod perform;
+mod songs;
 
 /// Undo entries kept.
 const UNDO_DEPTH: usize = 100;
@@ -34,6 +35,9 @@ pub struct Remote {
     undo: Vec<(Position, Vec<String>, Ask, String)>,
     /// Notes `Ask::Play` holds, and when each is let go.
     playing: Vec<(Instant, u8)>,
+    /// `Brain::scratch_epoch` when the undo list was last good: edits made on or before the
+    /// scratch step aim at sounds that are gone once it begins or ends, however it ends.
+    epoch: u64,
 }
 
 impl Remote {
@@ -42,6 +46,20 @@ impl Remote {
     }
 
     pub fn answer(&mut self, b: &mut Brain, ask: Ask, h: &mut dyn Hosts, o: &mut dyn Out) -> Result<Value, String> {
+        self.keep_undo_to(b.scratch_epoch());
+        let r = self.answer_one(b, ask, h, o);
+        self.keep_undo_to(b.scratch_epoch());
+        r
+    }
+
+    fn keep_undo_to(&mut self, epoch: u64) {
+        if epoch != self.epoch {
+            self.undo.clear();
+            self.epoch = epoch;
+        }
+    }
+
+    fn answer_one(&mut self, b: &mut Brain, ask: Ask, h: &mut dyn Hosts, o: &mut dyn Out) -> Result<Value, String> {
         match ask {
             Ask::Undo => {
                 let Some((at, sounds, inverse, what)) = self.undo.pop() else { return Err("Nothing to undo".into()) };
@@ -75,6 +93,7 @@ impl Remote {
                 }
                 Ok(json!({ "playing": notes.iter().map(|&n| note_name(n)).collect::<Vec<_>>(), "ms": ms.min(MAX_PLAY_MS) }))
             }
+            Ask::Scratch { .. } => Ok(b.remote(ask, h, o)?.0), // the undo list goes (`epoch`)
             ask => {
                 let at = b.pos;
                 let what = describe(&ask);
@@ -131,6 +150,8 @@ fn describe(a: &Ask) -> String {
         Ask::SetPatch { song, step, .. } => format!("program-change row for song {song} step {step}"),
         Ask::PickDeviceSound { layer, item } => format!("'{item}' on sound {layer}"),
         Ask::SetSettings(_) => "global settings".into(),
+        Ask::SetParts(_) => "the song's parts".into(),
+        Ask::SetPads(e) => format!("the {} pads", if e.song { "song's" } else { "step's" }),
         other => format!("{other:?}"),
     }
 }
@@ -200,15 +221,28 @@ impl Brain {
                     .collect();
                 (json!({ "plugins": list, "dir": self.paths.plugins }), None)
             }
+            Ask::Meters { reset } => (self.remote_meters(reset), None),
             Ask::FxTypes => {
                 let list: Vec<Value> = fxunits::TYPES.iter().enumerate().map(|(i, t)| json!({ "index": i, "name": t.label, "family": fxunits::FAMILIES[t.family as usize].name })).collect();
                 (json!({ "types": list, "units_per_chain": fxunits::UNITS }), None)
+            }
+            Ask::Scratch { on } => {
+                if on {
+                    self.scratch_begin(h, o)?;
+                } else {
+                    if self.scratch.is_none() {
+                        return Err("Not on the scratch step".into());
+                    }
+                    self.scratch_end(h, o);
+                }
+                (json!({ "scratch": self.scratch.is_some(), "step": self.remote_step(self.pos.song, self.pos.step, h)? }), None)
             }
             Ask::Goto { song, step } => {
                 let p = self.set.step_position(song, step).ok_or_else(|| format!("No step {step} in song {song}"))?;
                 self.go(p, h, o);
                 (self.remote_step(song, step, h)?, None)
             }
+            Ask::Save if self.scratch.is_some() => return Err("The scratch step is never saved: save_preset keeps what is on it, scratch off gives the step back".into()),
             Ask::Save => {
                 let g = self.song().map(|s| s.song_id.clone()).ok_or("No song")?;
                 if self.save_mode == SaveMode::Auto {
@@ -308,7 +342,7 @@ impl Brain {
                 let p = library::load(&self.library_dir(), kind_of(&kind)?, &name)?;
                 (preset_json(&p, true), None)
             }
-            Ask::SavePreset { kind, name, layer, notes, tags, replace } => (self.save_preset(&kind, name, layer, notes.unwrap_or_default(), tags.unwrap_or_default(), replace, h)?, None),
+            Ask::SavePreset { kind, name, layer, notes, tags, replace, layers } => (self.save_preset(&kind, name, layer, layers.as_deref(), notes.unwrap_or_default(), tags.unwrap_or_default(), replace, h)?, None),
             Ask::UpdatePreset { kind, layer } => (self.update_preset(&kind, layer, h)?, None),
             Ask::EditPreset { kind, name, new_name, notes, tags, layer, settings } => {
                 let dir = self.library_dir();
@@ -373,6 +407,7 @@ impl Brain {
             | Ask::DeviceSounds { .. }
             | Ask::PickDeviceSound { .. }
             | Ask::SetSettings(_)) => self.remote_perform(a, h, o)?,
+            a @ (Ask::AddSong { .. } | Ask::PartFiles | Ask::SetParts(_) | Ask::RestoreParts { .. } | Ask::SampleList | Ask::SetPads(_) | Ask::RestorePads { .. }) => self.remote_songs(a, h, o)?,
             Ask::Undo | Ask::Play { .. } => return Err("answered by Remote".into()),
         })
     }
@@ -430,6 +465,7 @@ impl Brain {
                 if self.selected != layer || !self.editing_insert {
                     self.select(layer, h, o);
                     self.editing_insert = true;
+                    self.editing_fx = None;
                     self.sections_for = None;
                     self.refresh(h);
                 }
@@ -437,6 +473,7 @@ impl Brain {
             Target::Rack { rack } => {
                 if self.editing_rack != Some(rack) {
                     self.editing_insert = false;
+                    self.editing_fx = None;
                     self.editing_rack = Some(rack);
                     self.sections_for = None;
                     self.presets.clear();
@@ -477,6 +514,7 @@ impl Brain {
             None => Vec::new(),
         };
         json!({
+            "scratch": self.scratch.is_some(),
             "song": { "index": self.pos.song, "title": song.map(|s| s.title.clone()), "key": song.and_then(|s| s.key.clone()), "tempo": song.and_then(|s| s.tempo) },
             "step": { "index": self.pos.step, "name": step_name, "plays_sounds_of": self.shared_name() },
             "sounds": sounds,
@@ -485,6 +523,8 @@ impl Brain {
             "message": self.message,
             "autosave": self.save_mode == SaveMode::Auto,
             "save_mode": self.save_mode.as_str(),
+            "simple": self.simple,
+            "sequencer": self.sequencer,
             "vocoder_voice": self.voice_in.as_str(),
             "usb_audio_in": self.usb_audio,
             "unsaved_songs": self.unsaved_titles(),
@@ -536,7 +576,13 @@ impl Brain {
                         json!({ "index": k, "name": song.step(id).and_then(|s| s.name.clone()).unwrap_or_else(|| id.clone()), "own_sounds": own, "plays_sounds_of": from })
                     })
                     .collect();
-                json!({ "index": i, "title": song.title, "key": song.key, "tempo": song.tempo, "transpose": ss.as_ref().map_or(0, |s| s.transpose), "steps": steps })
+                // Added on the MPC (Jam, NEW, play next), the sequencer's parts and the song's
+                // sample pads: read-only, so Claude knows what the player built on the unit.
+                let parts: Vec<&str> = ss.as_ref().map(|s| s.parts.list.iter().map(|p| p.name.as_str()).collect()).unwrap_or_default();
+                json!({
+                    "index": i, "title": song.title, "key": song.key, "tempo": song.tempo, "transpose": ss.as_ref().map_or(0, |s| s.transpose), "steps": steps,
+                    "added_on_mpc": song.is_extra(), "jam": song.is_jam(), "parts": parts, "pads": ss.as_ref().map_or(0, |s| s.pads.len()),
+                })
             })
             .collect();
         json!({ "name": self.set.name, "current": { "song": self.pos.song, "step": self.pos.step }, "songs": songs })
@@ -728,9 +774,19 @@ impl Brain {
                 None => inv.no_expression = Some(true),
             }
         }
+        let fx_off = e.step_fx_off;
         self.edit_layer_at(layer, o, move |l| {
             let _ = edit_fields(l, &e);
         });
+        if let Some((reverb, delay)) = fx_off {
+            // An undo: off again, the units the send switched on, and only those (one switched
+            // on since on the screen stays on).
+            self.edit_step_fx(|f| {
+                f.reverb &= !reverb;
+                f.delay &= !delay;
+            });
+            self.render_fx(o);
+        }
         self.message = format!("Claude changed {}", old.name);
         if scene.is_some() {
             self.apply(h, o);
@@ -740,18 +796,46 @@ impl Brain {
         let now = self.cur_layers().unwrap().0[layer].sends;
         let fx = self.step_fx();
         let on = [now[0] > old.sends[0] && !fx.reverb, now[1] > old.sends[1] && !fx.delay];
+        let mut switched = Vec::new();
         if on.iter().any(|&x| x) {
+            // Said in the answer, and the undo puts them back as they were.
+            inv.step_fx_off = Some((on[0], on[1]));
             self.edit_step_fx(|f| {
                 f.reverb |= on[0];
                 f.delay |= on[1];
             });
             self.render_fx(o);
+            switched = [("reverb", on[0]), ("delay", on[1])].iter().filter(|(_, x)| *x).map(|(n, _)| *n).collect();
         }
         let now = &self.cur_layers().unwrap().0[layer];
-        Ok((
-            json!({ "layer": layer, "name": now.name, "level_db": now.level_db, "keys": format!("{}-{}", note_name(now.lo), note_name(now.hi)), "transpose": now.transpose, "mute": now.mute, "velocity": [now.vel_lo, now.vel_hi], "curve": now.curve.label().to_lowercase(), "channel": now.channel, "reverb_send": r2(now.sends[0]), "delay_send": r2(now.sends[1]), "fade": now.fade, "sustain": now.sustain, "scene": perform::scene_label(now), "expression_heel_db": now.expression }),
-            Some(Ask::SetSound { layer, edit: inv }),
-        ))
+        let mut v = json!({ "layer": layer, "name": now.name, "level_db": now.level_db, "keys": format!("{}-{}", note_name(now.lo), note_name(now.hi)), "transpose": now.transpose, "mute": now.mute, "velocity": [now.vel_lo, now.vel_hi], "curve": now.curve.label().to_lowercase(), "channel": now.channel, "reverb_send": r2(now.sends[0]), "delay_send": r2(now.sends[1]), "fade": now.fade, "sustain": now.sustain, "scene": perform::scene_label(now), "expression_heel_db": now.expression });
+        if !switched.is_empty() {
+            v["step_fx_switched_on"] = json!(switched);
+        }
+        Ok((v, Some(Ask::SetSound { layer, edit: inv })))
+    }
+
+    /// `Ask::Meters`: dBFS, null for silence (below -120 dB).
+    fn remote_meters(&mut self, reset: bool) -> Value {
+        let db = |v: f32| if v > 1e-6 { json!((20.0 * v.log10() * 10.0).round() / 10.0) } else { Value::Null };
+        let ii = self.on_ii();
+        let held = self.held.slots.clone();
+        let mut sounds = Vec::new();
+        if let Some((ls, slots)) = self.cur_layers() {
+            for (i, (l, &s)) in ls.iter().zip(slots).enumerate() {
+                sounds.push(json!({ "layer": i, "name": l.name, "peak_db": db(self.layer_peak(l, s, ii, &held)) }));
+            }
+        }
+        let v = json!({
+            "sounds": sounds,
+            "out_peak_db": db(self.held.out),
+            "limiter_db": if self.held.limit_db > 0.0 { json!(-((self.held.limit_db * 10.0).round() / 10.0)) } else { json!(0.0) },
+            "reset": reset,
+        });
+        if reset {
+            self.held = super::HeldMeters::default();
+        }
+        v
     }
 
     fn remote_set_fx(&mut self, e: FxEdit, o: &mut dyn Out) -> Result<(Value, Option<Ask>), String> {
@@ -804,15 +888,33 @@ impl Brain {
     /// The current step's sound `layer` (a sound preset) or all its sounds (a step preset) saved
     /// in the library, with the plugins' sounds as they are now.
     /// The sound (or step) then comes from that preset (`sounds::PresetRef`), unchanged.
+    /// `pick`: a step preset of only these sounds; the step then keeps no link to it, since it
+    /// is not that preset. Ours (2026-12-12).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn save_preset(&mut self, kind: &str, name: String, layer: Option<usize>, notes: String, tags: Vec<String>, replace: bool, h: &mut dyn Hosts) -> Result<Value, String> {
+    pub(super) fn save_preset(&mut self, kind: &str, name: String, layer: Option<usize>, pick: Option<&[usize]>, notes: String, tags: Vec<String>, replace: bool, h: &mut dyn Hosts) -> Result<Value, String> {
         let kind = kind_of(kind)?;
-        let p = self.build_preset(kind, name, layer, notes, tags, h)?;
+        let mut p = self.build_preset(kind, name, layer, notes, tags, h)?;
+        if let Some(pick) = pick {
+            if kind != Kind::Step {
+                return Err("layers picks sounds for a step preset; a sound preset takes layer".into());
+            }
+            let n = p.layers.len();
+            let mut want = pick.to_vec();
+            want.sort_unstable();
+            want.dedup();
+            if want.is_empty() || want.len() != pick.len() || want.iter().any(|&i| i >= n) {
+                return Err(format!("layers must name different sounds of this step, 0..{}", n.saturating_sub(1)));
+            }
+            let all = std::mem::take(&mut p.layers);
+            p.layers = all.into_iter().enumerate().filter(|(i, _)| want.contains(i)).map(|(_, l)| l).collect();
+        }
         let f = library::save(&self.library_dir(), &p, replace)?;
-        self.link_preset(kind, layer, &p.name);
+        if pick.is_none() {
+            self.link_preset(kind, layer, &p.name);
+        }
         self.message = format!("Saved preset {}", p.name);
         self.read_library();
-        Ok(json!({ "saved": p.name, "kind": kind, "file": f }))
+        Ok(json!({ "saved": p.name, "kind": kind, "file": f, "sounds": p.layers.len() }))
     }
 
     /// The preset the current step's sound `layer` (kind "sound") or the step itself ("step")
@@ -1064,6 +1166,7 @@ impl Brain {
     fn replace_step(&mut self, own: bool, layers: &[Layer], scene_ii: bool, fx: &sounds::StepFx, h: &mut dyn Hosts, o: &mut dyn Out) -> Result<(), String> {
         self.editing_rack = None;
         self.editing_insert = false;
+        self.editing_fx = None;
         if own && !self.step_is_own() && self.source().is_some() {
             self.own_sounds(h, o);
         }

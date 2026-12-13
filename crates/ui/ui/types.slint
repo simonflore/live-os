@@ -185,6 +185,13 @@ export struct PluginItem {
     maker: string,
 }
 
+/// One of the selected sound's FX plugins (effect plugins it plays through, in order).
+export struct FxChip {
+    name: string,
+    maker: string,
+    on: bool,
+}
+
 // A preset of the library (step or sound) as the sheet shows it.
 export struct PresetItem {
     name: string,

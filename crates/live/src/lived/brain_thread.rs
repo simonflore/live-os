@@ -117,6 +117,12 @@ fn brain_run(args: Args, base: PathBuf, parent: libc::pid_t) -> Result<u8, Strin
     }
 
     let mut brain = Brain::new(Paths { sounds: args.sounds.clone(), plugins: args.plugins.clone(), set: args.set.clone() }, set, pos);
+    let model = common::device::Model::read();
+    brain.set_keyless(model.keyless());
+    brain.set_pads_keyless(model.keyless());
+    if let Some(note) = model.untested_note() {
+        brain.say(&note);
+    }
     if let Some(why) = set_error {
         brain.say(&why);
     }
@@ -170,6 +176,11 @@ fn brain_run(args: Args, base: PathBuf, parent: libc::pid_t) -> Result<u8, Strin
                 force |= c == Cmd::Hello;
                 brain.command(c, &mut hosts, &mut out);
             }
+            // This pass's peaks: held for the control socket's meters (whether or not a screen
+            // watches) before a question is answered, so a reset clears what came before it.
+            let pass: [f32; SLOTS + MAX_OUT] = std::array::from_fn(|i| Meters::take(&meters.slots[i]));
+            let (pass_out, pass_limit) = (Meters::take(&meters.out), Meters::take(&meters.limit));
+            brain.hold_meters(&pass, pass_out, pass_limit);
             live::control::answer_next(&asks, |ask| remote.answer(&mut brain, ask, &mut hosts, &mut out));
             let now = Instant::now();
             remote.tick(&mut out, now);
@@ -205,12 +216,13 @@ fn brain_run(args: Args, base: PathBuf, parent: libc::pid_t) -> Result<u8, Strin
                     eprintln!("lived: position not kept: {e}");
                 }
             }
-            for (i, p) in peaks.iter_mut().enumerate() {
-                *p = p.max(Meters::take(&meters.slots[i]));
+            // Kept at their highest for the next view.
+            for (p, &x) in peaks.iter_mut().zip(&pass) {
+                *p = p.max(x);
             }
             line = line.max(Meters::take(&meters.line));
-            outp = outp.max(Meters::take(&meters.out));
-            limit = limit.max(Meters::take(&meters.limit));
+            outp = outp.max(pass_out);
+            limit = limit.max(pass_limit);
             brain.set_limit_db(-limit);
             load = load.max(Meters::take(&meters.load));
             mix = mix.max(Meters::take(&meters.mix));
@@ -298,6 +310,7 @@ fn brain_run(args: Args, base: PathBuf, parent: libc::pid_t) -> Result<u8, Strin
     // The engine waits while this moves (`engine_link::SaveWait`): each host call and link ask
     // beats.
     sh.beat();
+    brain.leave_scratch(&mut hosts, &mut out); // the song's own sounds are what is saved
     brain.save_all(&mut hosts);
     sh.beat();
     volume.save();

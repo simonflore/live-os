@@ -70,11 +70,11 @@ fn title_key_and_tempo_draw_in_the_top_bar() {
 
 #[test]
 fn the_current_step_is_amber_and_moves_with_next() {
-    // Strip cells: 24 + i * 1232/6 wide, at y 72+152 .. 72+188.
+    // Strip cells: 24 + i * 1232/6 wide, at y 72+92 .. 72+128 (under the slim band, 2026-12-12).
     let cell = |i: u32| (24 + i * 1232 / 6 + 4, 24 + (i + 1) * 1232 / 6 - 10);
     let amber_in = |snap: &Snapshot, i: u32| {
         let (x0, x1) = cell(i);
-        count(snap, AMBER_RGB, x0, 72 + 156, x1, 72 + 184)
+        count(snap, AMBER_RGB, x0, 72 + 96, x1, 72 + 124)
     };
     let mut st = stage(Position::start());
     let a = render(&st, Page::Perform).unwrap();
@@ -83,6 +83,36 @@ fn the_current_step_is_amber_and_moves_with_next() {
     save(&b, "perform-step2.ppm");
     assert!(amber_in(&a, 0) > 2000 && amber_in(&a, 1) < 200, "step 1 lit first");
     assert!(amber_in(&b, 1) > 2000 && amber_in(&b, 0) < 200, "step 2 lit after Next");
+}
+
+/// The demo song 1 with only its "Default" step, as a song with no parts in the setlist app arrives.
+fn one_step_song() -> Stage {
+    let mut set = demo_set();
+    if let setlist::Entry::Song(s) = &mut set.entries[0] {
+        s.steps.truncate(1);
+        s.steps[0].name = Some("Default".into());
+        let id = s.steps[0].step_id.clone();
+        s.step_sequence = vec![id];
+    }
+    Stage::new(set, Source::Cached, Position::start())
+}
+
+#[test]
+fn a_song_with_one_step_gives_the_step_band_back_to_the_songs() {
+    // Ours, 2026-12-12: a song with only its Default step ate a lot of screen. The band is now
+    // half as high (60 px) with no step name; a song with one step (or none) shows only Next over
+    // the right column, no strip: its songs start at y 58, a song with steps has its band, strip
+    // and songs at y 190. Where the band and strip would be, a one-step song draws nothing amber.
+    let tile_edge = |s: &Snapshot, y: u32| count(s, AMBER_RGB, 24, 72 + y + 20, 28, 72 + y + 40);
+    let many = render(&stage(Position::start()), Page::Perform).unwrap();
+    // Song 5 has no steps at all; its tile is on the second line, 70 px down.
+    for (name, st, line) in [("one", one_step_song(), 0), ("none", stage(Position { song: 4, step: 0 }), 70)] {
+        let one = render(&st, Page::Perform).unwrap();
+        save(&one, &format!("perform-{name}-step.ppm"));
+        assert!(tile_edge(&one, 58 + line) > 40 && tile_edge(&one, 190 + line) == 0, "{name}: songs at y 58");
+        assert!(count(&one, AMBER_RGB, 256, 72 + 18, 936, 72 + 128) < 50, "{name}: no now, no strip");
+    }
+    assert!(tile_edge(&many, 190) > 40, "steps: songs at y 190");
 }
 
 #[test]
@@ -158,10 +188,11 @@ fn a_resync_keeps_the_player_on_the_same_song() {
 
 #[test]
 fn a_touched_button_lights_up_and_shrinks() {
-    // The Next box (landscape x 996..1256, y 90..210: the page starts under the 72 px top bar); a press shows on it and nowhere else.
+    // The Next box (landscape x 948..1256, y 90..150: the page starts under the 72 px top bar, the band is 60 px since
+    // 2026-12-12); a press shows on it and nowhere else.
     let st = stage(Position::start());
     let idle = render(&st, Page::Perform).unwrap();
-    let held = render_pressed(&st, Page::Perform, 1126.0, 150.0).unwrap();
+    let held = render_pressed(&st, Page::Perform, 1126.0, 120.0).unwrap();
     save(&held, "perform-pressed.ppm");
     let differ = |x0: u32, y0: u32, x1: u32, y1: u32| {
         let mut n = 0;
@@ -175,7 +206,7 @@ fn a_touched_button_lights_up_and_shrinks() {
         }
         n
     };
-    assert!(differ(1000, 94, 1252, 206) > 5000, "the Next box did not change while pressed");
+    assert!(differ(952, 94, 1252, 146) > 2500, "the Next box did not change while pressed");
     assert_eq!(differ(24, 300, 900, 700), 0, "the press changed the chords area");
 }
 
@@ -283,8 +314,8 @@ fn the_light_look_turns_the_screen_light_and_keeps_now_amber() {
 fn perform_opens_on_the_songs_with_the_current_one_lit() {
     let snap = render(&stage(Position { song: 3, step: 2 }), Page::Perform).unwrap();
     save(&snap, "perform-songs.ppm");
-    // Four tiles a line, 227 px apart, from (24, 72 + 250): song 4 ends the first line.
-    let tile = |i: u32| count(&snap, AMBER_RGB, 24 + (i % 4) * 227, 322 + (i / 4) * 70, 24 + (i % 4) * 227 + 219, 322 + (i / 4) * 70 + 62);
+    // Four tiles a line, 227 px apart, from (24, 72 + 190): song 4 ends the first line.
+    let tile = |i: u32| count(&snap, AMBER_RGB, 24 + (i % 4) * 227, 262 + (i / 4) * 70, 24 + (i % 4) * 227 + 219, 262 + (i / 4) * 70 + 62);
     // The current song's tile has the amber edge (design system, 2026-12-09), the others none.
     assert!(tile(3) > 400, "the current song's tile is lit amber: {}", tile(3));
     assert!(tile(0) < 50 && tile(4) < 50);
@@ -379,4 +410,26 @@ fn the_name_and_save_sheets_close_when_going_to_a_page() {
         let differ = tapped.pixels.iter().zip(&perform.pixels).filter(|(a, b)| a != b).count();
         assert!(differ < tapped.pixels.len() / 100, "the {sheet} sheet stayed up: {differ} pixels differ from the Perform page");
     }
+}
+
+#[test]
+fn the_last_song_tile_adds_a_song() {
+    // Ours (2026-12-12): adding a song to the set wasn't clear. The Perform grid ends with an
+    // ADD A SONG tile, the size of a song, that opens the NEW song sheet (a Jam when left empty,
+    // the library from there).
+    use std::{cell::RefCell, rc::Rc};
+    let st = stage(Position::start());
+    let songs = st.set.entries.iter().filter(|e| matches!(e, setlist::Entry::Song(_))).count();
+    let snap = render(&st, Page::Perform).unwrap();
+    save(&snap, "perform-add-song.ppm");
+    // The tile's centre: the grid starts at (24, 72 + 190), tiles 227 px apart, lines 70 px.
+    let (x, y) = (24 + (songs % 4) as u32 * 227 + 110, 72 + 190 + (songs / 4) as u32 * 70 + 31);
+    let opened = Rc::new(RefCell::new(None::<i32>));
+    let rec = opened.clone();
+    ui::render_tapped_extra(&st, Page::Perform, x as f32, y as f32, move |app| {
+        let rec = rec.clone();
+        app.on_name_open(move |layer, _| *rec.borrow_mut() = Some(layer));
+    })
+    .unwrap();
+    assert_eq!(*opened.borrow(), Some(-1), "the tile at ({x}, {y}) opens the new song sheet");
 }

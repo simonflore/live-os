@@ -192,6 +192,9 @@ impl Brain {
 
     /// Whether a Sound page edit of `param` needs its value before (`morph_edit`).
     pub(super) fn morph_watch(&self, param: i32) -> bool {
+        if self.editing_fx.is_some() {
+            return false; // an FX plugin has no morphs
+        }
         let on = self.morph_on();
         self.morph_learn.is_some() || self.edit_morphs().iter().any(|m| m.same_target(on, param))
     }

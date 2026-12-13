@@ -5,6 +5,21 @@
 use super::*;
 
 impl Brain {
+    /// A sound's peak as heard, from the render loop's per-slot peaks (`take_view`, `Ask::Meters`).
+    pub(super) fn layer_peak(&self, l: &Layer, s: usize, ii: bool, peaks: &[f32]) -> f32 {
+        match self.out_slot_of(l) {
+            Some(k) => peaks.get(SLOTS + k).copied().unwrap_or(0.0),
+            None if l.is_midi_out() => 0.0,
+            // Peaks are taken before a slot's level (`Engine::slot_pre_peak`): a sound
+            // with its own chain is heard as the chain's output, which has its level.
+            None => match self.inserts.get(&s) {
+                Some(&(r, _)) if l.insert.is_some() => peaks.get(r).copied().unwrap_or(0.0),
+                _ if l.muted(ii) => 0.0,
+                _ => peaks.get(s).copied().unwrap_or(0.0) * 10f32.powf(l.level_db / 20.0),
+            },
+        }
+    }
+
     /// The view, if anything changed since the last call. `peaks` are per slot; line and out peaks too.
     pub fn take_view(&mut self, h: &dyn Hosts, peaks: &[f32], line_peak: f32, out_peak: f32, force: bool) -> Option<View> {
         if !(self.changed || force) {
@@ -15,10 +30,10 @@ impl Brain {
         let library = std::mem::take(&mut self.library_send).then(|| self.library.clone());
         let samples_view = self.desk.take_view(false);
         let wave = self.desk.take_wave(false);
-        let lists = (&self.plugins, &self.presets);
-        let lists_same = self.lists_sent.as_ref().is_some_and(|(a, b)| (a, b) == lists);
+        let lists = (&self.plugins, &self.presets, &self.effects);
+        let lists_same = self.lists_sent.as_ref().is_some_and(|(a, b, c)| (a, b, c) == lists);
         if !lists_same {
-            self.lists_sent = Some((self.plugins.clone(), self.presets.clone()));
+            self.lists_sent = Some((self.plugins.clone(), self.presets.clone(), self.effects.clone()));
         }
         let step_fx = self.step_fx();
         let song = self.song();
@@ -27,7 +42,6 @@ impl Brain {
         let mut layers = Vec::new();
         if let Some((ls, slots)) = self.cur_layers() {
             for (i, (l, &s)) in ls.iter().zip(slots).enumerate() {
-                let out_slot = self.out_slot_of(l);
                 let status = match h.status(s) {
                     _ if l.is_midi_out() => "midi",
                     SlotStatus::Ok => "ok",
@@ -55,22 +69,13 @@ impl Brain {
                     solo: self.solo.contains(&solo_key(i, l, s)),
                     channel: l.channel,
                     status: status.into(),
-                    peak: match out_slot {
-                        Some(k) => peaks.get(SLOTS + k).copied().unwrap_or(0.0),
-                        None if l.is_midi_out() => 0.0,
-                        // Peaks are taken before a slot's level (`Engine::slot_pre_peak`): a sound
-                        // with its own chain is heard as the chain's output, which has its level.
-                        None => match self.inserts.get(&s) {
-                            Some(&(r, _)) if l.insert.is_some() => peaks.get(r).copied().unwrap_or(0.0),
-                            _ if l.muted(ii) => 0.0,
-                            _ => peaks.get(s).copied().unwrap_or(0.0) * 10f32.powf(l.level_db / 20.0),
-                        },
-                    },
+                    peak: self.layer_peak(l, s, ii, peaks),
                     vel_lo: l.vel_lo,
                     vel_hi: l.vel_hi,
                     curve: l.curve.label().to_lowercase(),
                     sends: l.sends.iter().copied().chain((0..self.rack_slot.len()).map(|r| l.rack_sends.get(r).copied().unwrap_or(0.0))).collect(),
                     insert: l.insert.as_ref().map(|_| self.inserts.get(&s).and_then(|(r, _)| self.insert_names.get(r)).cloned().unwrap_or_default()),
+                    fx_plugins: l.fx_plugins.iter().map(|p| rig::proto::FxPluginView { plugin: p.plugin.clone(), on: !p.off }).collect(),
                     expression: l.expression,
                     sustain: l.sustain,
                     fade: l.fade,
@@ -198,6 +203,7 @@ impl Brain {
             clock_out: self.clock_out,
             footswitch_reversed: self.footswitch_reversed,
             chord_detect: self.chord_detect,
+            pads: self.pads_view(),
             heard_key: self.harmony_view().1,
             step_tempo: self.step_tempo().as_str().into(),
             follow: self.follow_label().into(),
@@ -206,8 +212,10 @@ impl Brain {
             tempo_source_label: self.tempo_source.label().into(),
             chord: self.harmony_view().2,
             keys_as_aux: self.keys_as_aux(),
-            keybed_aux: self.midi.keybed_aux(),
-            keybed_auto: self.midi.main_keyboard(),
+            // No keys of its own (`MidiState::keyless`): nothing to swap, so the top bar's KEYS
+            // key doesn't show "AUX" for a keyboard that is simply the keys.
+            keybed_aux: self.midi.keybed_aux() && !self.midi.keyless,
+            keybed_auto: self.midi.main_keyboard() && !self.midi.keyless,
             aux_device: self.midi.aux_device.clone(),
             aux_channel: self.midi.aux_channel,
             aux_present: self.aux_present(),
@@ -232,7 +240,11 @@ impl Brain {
             voice_in: self.voice_in.as_str().into(),
             usb_audio: self.usb_audio.clone(),
             usb_peak,
-            message: self.message.clone(),
+            // On the scratch step the screen always says so: whatever else it reports comes after.
+            message: match (&self.scratch, self.message.as_str()) {
+                (Some(_), m) if !m.starts_with(scratch::SCRATCH_MSG) => if m.is_empty() { scratch::SCRATCH_MSG.to_string() } else { format!("{} · {m}", scratch::SCRATCH_MSG) },
+                _ => self.message.clone(),
+            },
             screen: self.screen_ask.clone(),
             screen_seq: self.screen_seq,
             section_rgb: (0..self.sections.len()).map(|i| self.section_rgb(i)).collect(),
@@ -266,6 +278,9 @@ impl Brain {
             racks: self.rack_names.clone(),
             editing_rack: self.editing_rack,
             editing_insert: self.editing_insert,
+            editing_fx: self.editing_fx,
+            effects: list(&self.effects),
+            has_rack_plugin: self.devtab.rack_name().is_some_and(|r| self.devtab.installed(&self.paths.plugins, r)),
             sequencer: self.sequencer,
             parts: self.parts_view(),
         };

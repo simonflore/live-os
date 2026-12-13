@@ -163,6 +163,7 @@ impl Brain {
                 self.changed = true;
             }
             FromRender::Pad { .. } => {}
+            FromRender::NotePad { pad, down } => self.note_pad(pad, down, o),
             FromRender::Retire(addr) => self.retire_kit(addr),
             // SAFETY: the render loop hands back each box of parts it got from `tell_parts` once.
             FromRender::RetireParts(addr) => drop(unsafe { crate::parts::from_addr(addr) }),
@@ -220,7 +221,11 @@ impl Brain {
                     }
                     Button::Stop if self.sample_hands() => self.samples_op(rig::samples::SampleOp::Stop, o),
                     Button::KeyRanges => self.command(Cmd::LearnZone, h, o),
+                    // SHIFT + 16 LEVELS: the pads play notes, as MPC OS's Notes (Pad Perform).
+                    Button::Levels16 if self.shift => self.toggle_pads(o),
                     Button::Levels16 => self.command(Cmd::KeybedAux, h, o),
+                    Button::BankA | Button::BankB | Button::BankC | Button::BankD
+                        if self.note_bank_button([Button::BankA, Button::BankB, Button::BankC, Button::BankD].iter().position(|&x| x == button).unwrap_or(4), o) => {}
                     // The keybed by octaves (2026-12-08); SHIFT: the selected sound.
                     Button::OctDown if self.shift => self.command(Cmd::Transpose { delta: -12 }, h, o),
                     Button::OctUp if self.shift => self.command(Cmd::Transpose { delta: 12 }, h, o),
@@ -361,13 +366,14 @@ impl Brain {
     pub(super) fn ask_screen(&mut self, name: &str, o: &mut dyn Out) {
         self.screen_ask = name.into();
         self.screen_seq = self.screen_seq.wrapping_add(1);
-        if name == "global" || name == "jam" {
+        if matches!(name, "global" | "jam" | "set" | "pads" | "pads-off") {
             // A sheet over whatever page is up.
         } else if name != "setlist" && name != "perform" && name != "mixer" {
             self.screen = "sound".into();
         } else {
             self.screen = name.into();
         }
-        self.pad_lights(o);
+        // What the pads do follows the page (samples and notes leave the Sound page alone).
+        self.refresh_pads(false, o);
     }
 }

@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::desk::Effect;
-use crate::pads::{kit_from_addr, kit_to_addr, PadRole};
+use crate::pads::{kit_from_addr, kit_to_addr, PadLayout, PadRole};
 use rig::samples::{PadAssign, SampleOp};
 
 /// The screens that edit a sample: the pads play its slices there.
@@ -59,6 +59,10 @@ impl Brain {
             PadRole::Steps
         } else if editing_screen(&self.screen) && self.desk.editing().is_some() {
             PadRole::Chop
+        } else if self.pads_playing() && self.screen != "sound" {
+            // The pads play notes (SHIFT + 16 LEVELS, or an MPC without keys): on every page
+            // but the Sound page, whose pads and banks pick sounds and sections; over a kit too.
+            PadRole::Notes
         } else if !pads.is_empty() && self.screen != "sound" {
             PadRole::Samples
         } else {
@@ -74,6 +78,13 @@ impl Brain {
             self.pad_role = role;
             self.pad_role_sent = true;
             o.render(ToRender::Pads(role.code()));
+        }
+        if role == PadRole::Notes {
+            let layout = self.pad_layout();
+            if self.pad_layout_sent != Some(layout) {
+                self.pad_layout_sent = Some(layout);
+                o.render(ToRender::PadLayout(layout));
+            }
         }
         let want = (pads, role == PadRole::Chop);
         if force || self.kit_sent.as_ref() != Some(&want) {
@@ -122,11 +133,194 @@ impl Brain {
         drop(unsafe { kit_from_addr(addr) });
     }
 
+    /// The pads play notes: the player's pick, else the MPC's default (on without keys).
+    pub(super) fn pads_playing(&self) -> bool {
+        self.pads_on.unwrap_or(self.pads_keyless)
+    }
+
+    /// The root and scale the pads play in: the PADS window's, else the song's key as played
+    /// (C major without one). Ours: MPC OS sets them in its Pad Perform window only.
+    pub(super) fn pad_key(&self) -> (u8, rig::harmony::Scale) {
+        let song = self.song_key();
+        let tonic = self.pads.root.or(song.map(|k| k.tonic)).unwrap_or(0);
+        let scale = match self.pads.scale {
+            rig::harmony::Scale::Key => song.map_or(rig::harmony::Scale::Major, |k| k.scale()),
+            s => s,
+        };
+        (tonic, scale)
+    }
+
+    /// The pads' layout, as the render loop plays it.
+    pub(super) fn pad_layout(&self) -> PadLayout {
+        let (tonic, scale) = self.pad_key();
+        let mut l = PadLayout::new(self.pads.kind, tonic, scale.steps());
+        l.set_chord(self.pads.chord, self.pads.chromatic_chord);
+        l.octave = self.pads.octave;
+        l.bank = self.note_bank;
+        l
+    }
+
+    /// SHIFT + 16 LEVELS, MPC OS's Notes key on the MPC Key 37: the pads play notes, or go back
+    /// to what they did. On, the PADS window opens (MPC OS's Pad Perform window); off, it closes.
+    pub(super) fn toggle_pads(&mut self, o: &mut dyn Out) {
+        self.pads_on = Some(!self.pads_playing());
+        self.note_pads_held = 0;
+        self.refresh_pads(false, o);
+        if !self.pads_playing() {
+            self.ask_screen("pads-off", o);
+            self.say("PADS: back to steps · SHIFT + 16 LEVELS: notes");
+        } else {
+            self.ask_screen("pads", o);
+            self.say_note_bank();
+        }
+        self.save_global();
+    }
+
+    /// The PADS window: `field` ("on", "kind", "root", "scale", "octave", "chord") steps by
+    /// `delta`.
+    pub(super) fn pad_perform_edit(&mut self, field: &str, delta: i32, o: &mut dyn Out) {
+        use rig::sounds::{cycle, ChromaticChord, PadChord, PadKind};
+        let p = &mut self.pads;
+        match field {
+            "on" => return self.toggle_pads(o),
+            "kind" => p.kind = cycle(&PadKind::ALL, p.kind, delta),
+            // None (the song's key), then C to B.
+            "root" => {
+                let now = p.root.map_or(0, |r| r as i32 + 1);
+                let next = (now + delta).rem_euclid(13);
+                p.root = (next > 0).then(|| (next - 1) as u8);
+            }
+            "scale" => p.scale = cycle(&rig::harmony::Scale::ALL, p.scale, delta),
+            "octave" => p.octave = (p.octave as i32 + delta).clamp(-2, 4) as i8,
+            "chord" if p.kind == PadKind::ChromaticChords => p.chromatic_chord = cycle(&ChromaticChord::ALL, p.chromatic_chord, delta),
+            "chord" => p.chord = cycle(&PadChord::ALL, p.chord, delta),
+            _ => return,
+        }
+        self.refresh_pads(false, o);
+        if self.pad_role == PadRole::Notes {
+            self.say_note_bank();
+        }
+        self.save_global();
+        self.changed = true;
+    }
+
+    /// PAD BANK while the pads play notes: A-D, SHIFT for E-H. True when it was taken.
+    pub(super) fn note_bank_button(&mut self, b: usize, o: &mut dyn Out) -> bool {
+        if self.pad_role != PadRole::Notes || b >= 4 {
+            return false;
+        }
+        self.note_bank = crate::pads::note_bank(b as u8, self.shift);
+        self.refresh_pads(false, o);
+        self.say_note_bank();
+        true
+    }
+
+    /// A pad playing notes went down or up (the render loop tells): it lights while held.
+    pub(super) fn note_pad(&mut self, pad: u8, down: bool, o: &mut dyn Out) {
+        let bit = 1u16 << (pad.clamp(1, 16) - 1);
+        if down {
+            self.note_pads_held |= bit;
+        } else {
+            self.note_pads_held &= !bit;
+        }
+        if self.pad_role == PadRole::Notes {
+            self.pad_lights(o);
+        }
+    }
+
+    /// What the pads play, in words ("Chords 1-3-5 in E minor").
+    pub(super) fn pads_label(&self) -> String {
+        use rig::sounds::PadKind;
+        let (tonic, scale) = self.pad_key();
+        let key = format!("{} {}", rig::harmony::NAMES[tonic as usize % 12], scale.label().to_lowercase());
+        match self.pads.kind {
+            PadKind::Chromatic => format!("Chromatic from {}", rig::harmony::NAMES[tonic as usize % 12]),
+            PadKind::Notes => format!("Notes in {key}"),
+            PadKind::Chords => format!("Chords {} in {key}", self.pads.chord.label()),
+            PadKind::ChromaticChords => format!("{} chords on {key}", self.pads.chromatic_chord.label()),
+        }
+    }
+
+    /// What each pad of the bank plays, for the PADS window: a note name, or a chord's name.
+    pub(super) fn pad_names(&self) -> Vec<String> {
+        let l = self.pad_layout();
+        (1..=16)
+            .map(|p| {
+                let n = l.notes(self.note_bank, p);
+                match n.as_slice() {
+                    [] => String::new(),
+                    [one] => super::note_name(*one),
+                    many => rig::harmony::Chord::of_notes(many).map_or_else(|| super::note_name(many[0]), |c| c.name()),
+                }
+            })
+            .collect()
+    }
+
+    /// The PADS window's view.
+    pub(super) fn pads_view(&self) -> rig::proto::PadsView {
+        use rig::sounds::PadKind;
+        let p = &self.pads;
+        rig::proto::PadsView {
+            on: self.pads_playing(),
+            kind: p.kind.label().into(),
+            root: p.root.map_or("Song".into(), |r| rig::harmony::NAMES[r as usize % 12].into()),
+            scale: p.scale.label().into(),
+            octave: p.octave,
+            chord: match p.kind {
+                PadKind::Chords => p.chord.label().into(),
+                PadKind::ChromaticChords => p.chromatic_chord.label().into(),
+                _ => String::new(),
+            },
+            label: self.pads_label(),
+            bank: self.note_bank,
+            names: self.pad_names(),
+        }
+    }
+
+    fn say_note_bank(&mut self) {
+        let (l, bank) = (self.pad_layout(), self.note_bank);
+        let roots: Vec<u8> = (1..=16).filter_map(|p| l.notes(bank, p).first()).collect();
+        let range = match (roots.first(), roots.last()) {
+            (Some(&lo), Some(&hi)) => format!("{}–{}", super::note_name(lo), super::note_name(hi)),
+            _ => "no notes".into(),
+        };
+        let letter = (b'A' + bank) as char;
+        let what = self.pads_label();
+        self.say(&format!("PADS: {what} · bank {letter}: {range} · SHIFT + pad: the page's own"));
+    }
+
+    /// The pads in Pad Perform's way: the root in the selected sound's colour, the rest of the
+    /// scale dim (Chromatic: the notes outside it nearly dark), a pad held white, pads past 127
+    /// dark.
+    fn note_pad_lights(&self, o: &mut dyn Out) {
+        let c = rig::proto::LAYER_RGB[self.selected % rig::proto::LAYER_RGB.len()];
+        let l = self.pad_layout();
+        for i in 0..16u8 {
+            let rgb = match l.notes(self.note_bank, i + 1).first() {
+                None => [0, 0, 0],
+                Some(_) if self.note_pads_held & (1 << i) != 0 => [127, 127, 127],
+                Some(n) if l.is_root(n) => c,
+                Some(n) if !l.in_scale(n) => [2, 2, 2],
+                Some(_) => [c[0] / 6, c[1] / 6, c[2] / 6],
+            };
+            o.led(Led::Pad { index: i, rgb });
+        }
+        for (b, button) in [Button::BankA, Button::BankB, Button::BankC, Button::BankD].into_iter().enumerate() {
+            o.led(Led::Button { note: button.note(), value: if self.note_bank as usize % 4 == b { 3 } else { 1 } });
+        }
+        o.led(Led::Button { note: Button::KeyRanges.note(), value: if self.learning.is_some() { 3 } else { 1 } });
+        self.button_lights(o);
+    }
+
     /// Pads lit for samples: assigned pads of bank A in their slice colours (dim), the rest dark.
     /// Returns false when the pads are not showing samples.
     pub(super) fn sample_pad_lights(&self, o: &mut dyn Out) -> bool {
         let lit: Vec<u8> = match self.pad_role {
             PadRole::Steps => return false,
+            PadRole::Notes => {
+                self.note_pad_lights(o);
+                return true;
+            }
             PadRole::Samples => self.kit_sent.as_ref().map(|(p, _)| p.iter().map(|a| a.pad).filter(|&p| p < 16).collect()).unwrap_or_default(),
             PadRole::Chop => {
                 let n = self.desk.slices_len().min(16);

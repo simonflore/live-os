@@ -1393,7 +1393,7 @@ fn last_gain(o: &Rec, s: usize) -> Option<f32> {
     o.render.iter().rev().find_map(|c| match c { ToRender::Gain { slot, gain } if *slot as usize == s => Some(*gain), _ => None })
 }
 
-fn last_sends(o: &Rec, s: usize) -> Option<[f32; 16]> {
+fn last_sends(o: &Rec, s: usize) -> Option<[f32; live::brain::SENDS]> {
     o.render.iter().rev().find_map(|c| match c { ToRender::Sends { slot, sends } if *slot as usize == s => Some(*sends), _ => None })
 }
 
@@ -4726,4 +4726,336 @@ fn give_racks_retries_set_state_when_host_call_fails() {
     h.loading.remove(&rack_slot);
     b.command(Cmd::Goto { song: 0, step: 0 }, &mut h, &mut o);
     assert!(h.set_states.contains(&rack_slot), "give_racks must retry SetState after earlier failure");
+}
+
+/// An Open MPC package's folder: `plugin.json` with its kind, and a library.
+fn install_plugin(dir: &Path, folder: &str, kind: &str) {
+    let plug = dir.join("plugins").join(folder);
+    std::fs::create_dir_all(&plug).unwrap();
+    std::fs::write(plug.join("plugin.json"), format!(r#"{{"name": "{folder}", "kind": "{kind}", "numInputs": 2}}"#)).unwrap();
+    std::fs::write(plug.join("p.so"), b"").unwrap();
+}
+
+const CHORUS: &str = "Acme - VST - Chorus";
+const DRIVE: &str = "Acme - VST - Drive";
+
+/// The slots that take a bus as their audio in, by the order they were started, with the bus.
+fn fx_inputs(o: &Rec) -> Vec<(usize, usize)> {
+    let mut v: Vec<(usize, usize)> = Vec::new();
+    for (s, b) in rack_slots(o) {
+        if !v.iter().any(|&(x, _)| x == s as usize) {
+            v.push((s as usize, b as usize));
+        }
+    }
+    v
+}
+
+#[test]
+fn effect_plugins_are_offered_as_fx_not_as_instruments() {
+    let d = tmp("fx-offer");
+    install_plugin(&d, CHORUS, "effect");
+    install_plugin(&d, "Acme - VST - Synth", "instrument");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.plugins, vec!["Acme - VST - Synth".to_string()], "an effect is no instrument");
+    assert_eq!(v.effects, vec![CHORUS.to_string()]);
+    assert!(!v.has_rack_plugin);
+}
+
+#[test]
+fn a_sound_plays_through_its_fx_plugins_in_order_and_saves_them() {
+    let d = tmp("fx-chain");
+    install_plugin(&d, CHORUS, "effect");
+    install_plugin(&d, DRIVE, "effect");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    let piano = o.last_current().unwrap().trailing_zeros() as usize;
+    b.command(Cmd::Level { delta_db: -6.0 }, &mut h, &mut o);
+    b.command(Cmd::Send { unit: 0, delta: 0.5 }, &mut h, &mut o);
+    let g = 10f32.powf(-6.0 / 20.0);
+
+    b.command(Cmd::AddFx { plugin: CHORUS.into() }, &mut h, &mut o);
+    b.command(Cmd::AddFx { plugin: DRIVE.into() }, &mut h, &mut o);
+    let hosts = fx_inputs(&o);
+    assert_eq!(hosts.len(), 2, "one host per effect");
+    let ((chorus, b1), (drive, b2)) = (hosts[0], hosts[1]);
+    assert!(h.slots[&chorus].0.ends_with(CHORUS));
+    assert!(b1 >= 8 && b2 >= 8 && b1 != b2, "the chain buses, after the units' and the racks'");
+    // Piano -> Chorus -> Drive -> the mix and the sends.
+    assert_eq!(last_gain(&o, piano), Some(0.0));
+    assert!((last_sends(&o, piano).unwrap()[b1] - g).abs() < 1e-6, "the first effect gets the sound at its level");
+    assert_eq!(last_gain(&o, chorus), Some(0.0));
+    assert_eq!(last_sends(&o, chorus).unwrap()[b2], 1.0);
+    assert_eq!(last_gain(&o, drive), Some(1.0));
+    assert_eq!(last_sends(&o, drive).unwrap()[0], 0.5, "the last effect has the sound's reverb send");
+    let strips = o.render.iter().rev().find_map(|c| if let ToRender::UsbStrips(s) = c { Some(*s) } else { None }).unwrap();
+    assert_eq!(strips[0] as usize, drive, "the sound's mixer strip is what comes out of its last effect");
+
+    // The Sound page edits the effect just added: its knobs turn it, not the piano.
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.editing_fx, Some(1));
+    assert_eq!(v.layers[0].fx_plugins.iter().map(|p| p.plugin.as_str()).collect::<Vec<_>>(), vec![CHORUS, DRIVE]);
+    let before = h.params[&piano].clone();
+    b.command(Cmd::Knob { knob: 1, delta: 10 }, &mut h, &mut o);
+    assert_eq!(h.params[&piano], before);
+    assert!(h.params[&drive][0] > 0.5);
+    b.save_all(&mut h);
+    let saved = rig::sounds::load(&d.join("sounds"), "s1", "Song s1").unwrap();
+    let fx = saved.steps.values().flat_map(|s| &s.layers).map(|l| l.fx_plugins.clone()).find(|f| !f.is_empty()).expect("saved with the sound");
+    assert_eq!(fx.len(), 2);
+    assert!(fx[1].state.params[0].1 > 0.5, "the effect's settings are the sound's");
+
+    // Bypassed, the sound goes around the chorus straight into the drive.
+    b.command(Cmd::BypassFx { index: 0 }, &mut h, &mut o);
+    assert!((last_sends(&o, piano).unwrap()[b2] - g).abs() < 1e-6);
+    assert_eq!(last_sends(&o, piano).unwrap()[b1], 0.0);
+    assert_eq!(last_gain(&o, chorus), Some(0.0));
+    assert_eq!(last_sends(&o, chorus).unwrap(), [0.0; live::brain::SENDS]);
+    assert!(h.slots.contains_key(&chorus), "still loaded, so it is back at once");
+    b.command(Cmd::BypassFx { index: 0 }, &mut h, &mut o);
+
+    // Moved, the same hosts play in the other order: nothing reloads.
+    let started = fx_inputs(&o).len();
+    b.command(Cmd::MoveFx { index: 1, delta: -1 }, &mut h, &mut o);
+    assert_eq!(fx_inputs(&o).len(), started);
+    assert!((last_sends(&o, piano).unwrap()[b2] - g).abs() < 1e-6, "drive first now");
+    assert_eq!(last_sends(&o, drive).unwrap()[b1], 1.0);
+    assert_eq!(last_gain(&o, chorus), Some(1.0));
+
+    // Without them it plays straight to the mix again and the hosts stop.
+    b.command(Cmd::RemoveFx { index: 0 }, &mut h, &mut o);
+    b.command(Cmd::RemoveFx { index: 0 }, &mut h, &mut o);
+    assert!((last_gain(&o, piano).unwrap() - g).abs() < 1e-6);
+    assert!((last_sends(&o, piano).unwrap()[0] - 0.5 * g).abs() < 1e-6, "its reverb send after its level again");
+    assert!(!h.slots.contains_key(&chorus) && !h.slots.contains_key(&drive));
+}
+
+#[test]
+fn a_sound_takes_three_fx_plugins_at_most_and_only_installed_effects() {
+    let d = tmp("fx-limits");
+    install_plugin(&d, CHORUS, "effect");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::AddFx { plugin: "Piano".into() }, &mut h, &mut o);
+    assert!(fx_inputs(&o).is_empty(), "an instrument is not an effect");
+    for _ in 0..4 {
+        b.command(Cmd::AddFx { plugin: CHORUS.into() }, &mut h, &mut o);
+    }
+    assert_eq!(fx_inputs(&o).len(), rig::sounds::MAX_FX_PLUGINS);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.layers[0].fx_plugins.len(), rig::sounds::MAX_FX_PLUGINS);
+    assert!(v.message.contains("at most"), "{}", v.message);
+}
+
+#[test]
+fn a_shared_sound_keeps_its_fx_plugins_on_every_step_that_has_them() {
+    let d = tmp("fx-steps");
+    install_plugin(&d, CHORUS, "effect");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    let piano = o.last_current().unwrap().trailing_zeros() as usize;
+    b.command(Cmd::AddFx { plugin: CHORUS.into() }, &mut h, &mut o);
+    let (chorus, bus) = fx_inputs(&o)[0];
+    // The chorus step plays the same sound (no sounds of its own): through the same chorus.
+    b.command(Cmd::Goto { song: 0, step: 1 }, &mut h, &mut o);
+    assert_eq!(last_gain(&o, piano), Some(0.0));
+    assert!(last_sends(&o, piano).unwrap()[bus] > 0.0);
+    assert_eq!(last_gain(&o, chorus), Some(1.0));
+    assert_eq!(fx_inputs(&o).len(), 1, "no second chorus");
+    // A song far away lets it go; coming back starts it again with its settings.
+    b.command(Cmd::Goto { song: 2, step: 0 }, &mut h, &mut o);
+    assert!(!h.slots.contains_key(&piano));
+    assert!(!h.slots.contains_key(&chorus), "the effect goes with its sound");
+}
+
+#[test]
+fn an_effects_preset_its_place_and_a_swap_keep_what_the_player_set() {
+    let d = tmp("fx-keep");
+    install_plugin(&d, CHORUS, "effect");
+    install_plugin(&d, DRIVE, "effect");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    let _ = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    // A later view still has the effects to pick from (the UI keeps the lists it had).
+    b.command(Cmd::Level { delta_db: -1.0 }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, false).unwrap();
+    assert!(v.lists_same || v.effects == vec![CHORUS.to_string(), DRIVE.to_string()]);
+    install_plugin(&d, "Acme - VST - Echo", "effect");
+    b.command(Cmd::Rescan, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, false).unwrap();
+    assert!(!v.lists_same && v.effects.len() == 3, "a new effect is sent: {:?}", v.effects);
+
+    b.command(Cmd::AddFx { plugin: CHORUS.into() }, &mut h, &mut o);
+    b.command(Cmd::AddFx { plugin: DRIVE.into() }, &mut h, &mut o);
+    let (chorus, drive) = (fx_inputs(&o)[0].0, fx_inputs(&o)[1].0);
+    // A preset picked on the wheel for the drive is the drive's settings in the song.
+    b.command(Cmd::SetProgram { index: 2 }, &mut h, &mut o);
+    b.rest_tick(&mut h, &mut o, std::time::Instant::now() + std::time::Duration::from_secs(1));
+    assert_eq!(h.programs.get(&drive), Some(&2));
+    b.save_all(&mut h);
+    let saved = rig::sounds::load(&d.join("sounds"), "s1", "Song s1").unwrap();
+    let fx = saved.steps.values().flat_map(|s| &s.layers).map(|l| l.fx_plugins.clone()).find(|f| !f.is_empty()).unwrap();
+    assert_eq!(fx[1].state.program, 2, "the preset is saved with the sound");
+
+    // Editing the drive (place 1) while the chorus moves after it: the page stays on the drive.
+    b.command(Cmd::MoveFx { index: 0, delta: 1 }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.editing_fx, Some(0));
+    assert_eq!(v.layers[0].fx_plugins[0].plugin, DRIVE);
+    let before = h.params[&chorus].clone();
+    b.command(Cmd::Knob { knob: 1, delta: 10 }, &mut h, &mut o);
+    assert_eq!(h.params[&chorus], before, "the chorus is not the one edited");
+
+    // Another instrument for the sound keeps its effects.
+    b.command(Cmd::SelectLayer { layer: 0 }, &mut h, &mut o);
+    b.command(Cmd::SetPlugin { plugin: "Organ".into() }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.layers[0].plugin, "Organ");
+    assert_eq!(v.layers[0].fx_plugins.len(), 2, "SWAP keeps the sound's effects");
+}
+
+#[test]
+fn on_an_mpc_without_keys_a_usb_keyboard_plays_the_sounds_at_once() {
+    let d = tmp("keyless");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.set_keyless(true);
+    b.start(&mut h, &mut o);
+    b.set_ports(usb_ports(), &mut o);
+    let kb = usb_ports().iter().find(|p| p.name == "KB").unwrap().id;
+    assert_eq!(roles_of(&o, kb), Some((true, false, true, false)), "KEYS and a controller, nothing to set first");
+    assert_eq!(roles_of(&o, live::zone::PORT_DIN), Some((false, false, false, true)), "DIN as on the Key 37");
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(!v.keybed_aux && !v.keybed_auto, "no MPC keys to send to aux");
+    // The player's own pick still wins.
+    b.command(Cmd::MidiRole { device: "KB".into(), role: "keys".into() }, &mut h, &mut o);
+    assert_eq!(roles_of(&o, kb), Some((false, false, true, false)));
+}
+
+fn pad_role(o: &Rec) -> Option<u8> {
+    o.render.iter().rev().find_map(|c| if let ToRender::Pads(r) = c { Some(*r) } else { None })
+}
+
+fn pad_rgb(o: &Rec, index: u8) -> Option<[u8; 3]> {
+    o.leds.iter().rev().find_map(|l| if let Led::Pad { index: i, rgb } = l { (*i == index).then_some(*rgb) } else { None })
+}
+
+fn pad_layout(o: &Rec) -> Option<live::pads::PadLayout> {
+    o.render.iter().rev().find_map(|c| if let ToRender::PadLayout(l) = c { Some(*l) } else { None })
+}
+
+#[test]
+fn shift_16_levels_makes_the_pads_play_notes_as_mpc_os() {
+    use engine::controls::Button;
+    use live::pads::PadKind;
+    let d = tmp("pads-notes");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    let press = |b: &mut Brain, button, h: &mut FakeHosts, o: &mut Rec| {
+        b.surface(FromRender::Button { button, down: true }, h, o);
+        b.surface(FromRender::Button { button, down: false }, h, o);
+    };
+    let shift_16 = |b: &mut Brain, h: &mut FakeHosts, o: &mut Rec| {
+        b.surface(FromRender::Button { button: Button::Shift, down: true }, h, o);
+        b.surface(FromRender::Button { button: Button::Levels16, down: true }, h, o);
+        b.surface(FromRender::Button { button: Button::Levels16, down: false }, h, o);
+        b.surface(FromRender::Button { button: Button::Shift, down: false }, h, o);
+    };
+    assert_eq!(pad_role(&o), Some(0), "the pads start on steps on the Key 37");
+    // SHIFT + 16 LEVELS (the Key 37's Notes): Chromatic, the PADS window opens, the keys stay.
+    shift_16(&mut b, &mut h, &mut o);
+    assert_eq!(pad_role(&o), Some(3), "the pads play notes");
+    assert_eq!(pad_layout(&o).map(|l| l.kind), Some(PadKind::Chromatic));
+    assert!(!levels16_lit(&o), "the keys did not swap to aux");
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.screen, "pads", "the PADS window opens");
+    assert!(v.message.contains("bank C"), "{}", v.message);
+    assert!(v.pads.on && v.pads.kind == "Chromatic" && v.pads.root == "Song");
+    assert_eq!(v.pads.names[4], live::brain::note_name(60), "pad 5 of bank C: middle C");
+    // Bank C on C: pad 5 is middle C (60), lit in the sound's colour; pad 6 (C#) nearly dark.
+    assert_eq!(pad_rgb(&o, 4), Some(rig::proto::LAYER_RGB[0]));
+    assert_eq!(pad_rgb(&o, 5), Some([2, 2, 2]));
+    // A pad held lights white, and goes back on its release.
+    b.surface(FromRender::NotePad { pad: 6, down: true }, &mut h, &mut o);
+    assert_eq!(pad_rgb(&o, 5), Some([127, 127, 127]));
+    b.surface(FromRender::NotePad { pad: 6, down: false }, &mut h, &mut o);
+    assert_eq!(pad_rgb(&o, 5), Some([2, 2, 2]));
+    // BANK A: notes 24-39, the C on pad 1.
+    press(&mut b, Button::BankA, &mut h, &mut o);
+    assert_eq!(pad_rgb(&o, 0), Some(rig::proto::LAYER_RGB[0]));
+    assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().message.contains("bank A"));
+    assert_eq!(pad_layout(&o).map(|l| l.bank), Some(0), "the bank goes to the render loop with the layout");
+    // The Sound page keeps its pads and banks (sounds, sections); back on stage, notes again.
+    press(&mut b, Button::Sounds, &mut h, &mut o);
+    assert_eq!(pad_role(&o), Some(0));
+    press(&mut b, Button::Main, &mut h, &mut o);
+    assert_eq!(pad_role(&o), Some(3));
+    // The PADS window: Chords 1-3-5-7 in D dorian, an octave up.
+    let edit = |b: &mut Brain, field: &str, delta: i32, h: &mut FakeHosts, o: &mut Rec| b.command(Cmd::PadPerform { field: field.into(), delta }, h, o);
+    edit(&mut b, "kind", 2, &mut h, &mut o);
+    edit(&mut b, "chord", 1, &mut h, &mut o);
+    edit(&mut b, "root", 3, &mut h, &mut o);
+    while b.take_view(&h, &[], 0.0, 0.0, true).unwrap().pads.scale != "Dorian" {
+        edit(&mut b, "scale", 1, &mut h, &mut o);
+    }
+    edit(&mut b, "octave", 1, &mut h, &mut o);
+    let l = pad_layout(&o).unwrap();
+    assert_eq!((l.kind, l.tonic, l.octave), (PadKind::Chords, 2, 1));
+    assert_eq!(l.notes(0, 1).as_slice(), &[38, 41, 45, 48], "Dm7 on pad 1 of bank A");
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!((v.pads.chord.as_str(), v.pads.names[0].as_str()), ("1-3-5-7", "Dm7"));
+    // Saved: a restart keeps the pads on notes, as set.
+    let g = rig::sounds::Global::load(&d.join("sounds"));
+    assert_eq!((g.pads_on, g.pads.kind, g.pads.root, g.pads.octave), (Some(true), PadKind::Chords, Some(2), 1));
+    let mut o2 = Rec::default();
+    brain(&d).start(&mut FakeHosts::default(), &mut o2);
+    assert_eq!(pad_role(&o2), Some(3));
+    assert_eq!(pad_layout(&o2).map(|l| l.kind), Some(PadKind::Chords));
+    // SHIFT + 16 LEVELS again: back to steps, the window closes.
+    shift_16(&mut b, &mut h, &mut o);
+    assert_eq!(pad_role(&o), Some(0));
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().screen, "pads-off");
+    assert_eq!(rig::sounds::Global::load(&d.join("sounds")).pads_on, Some(false));
+}
+
+#[test]
+fn note_pads_follow_the_songs_key() {
+    use live::pads::PadKind;
+    let d = tmp("pads-key");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_in_key(&d, Some("Em"));
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::PadPerform { field: "on".into(), delta: 1 }, &mut h, &mut o);
+    b.command(Cmd::PadPerform { field: "kind".into(), delta: 1 }, &mut h, &mut o);
+    let l = pad_layout(&o).unwrap();
+    assert_eq!((l.kind, l.tonic), (PadKind::Notes, 4), "Notes in E minor");
+    assert_eq!(l.notes(0, 1).first(), Some(28), "pad 1 of bank A: E0");
+    assert_eq!(l.notes(0, 3).first(), Some(31), "the minor third");
+    assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().message.contains("Notes in E minor"));
+}
+
+#[test]
+fn an_mpc_without_keys_starts_with_the_pads_on_notes() {
+    use live::pads::PadKind;
+    let d = tmp("pads-keyless");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.set_pads_keyless(true);
+    b.start(&mut h, &mut o);
+    assert_eq!(pad_role(&o), Some(3));
+    assert_eq!(pad_layout(&o).map(|l| l.kind), Some(PadKind::Chromatic));
+    assert_eq!(rig::sounds::Global::load(&d.join("sounds")).pads_on, None, "nothing picked, nothing saved");
 }

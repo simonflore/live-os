@@ -17,6 +17,9 @@ pub struct Orient {
     pub swap: bool,
     pub flip_x: bool,
     pub flip_y: bool,
+    /// The panel itself is landscape (`crate::kms_rotation` "0"), so raw X runs along its 1280 px:
+    /// the touch maps straight onto the landscape screen. Ours (2026-12-13), for other Gen 2 models.
+    pub landscape: bool,
 }
 
 impl Orient {
@@ -27,6 +30,7 @@ impl Orient {
                 "swap" => o.swap = true,
                 "flipx" => o.flip_x = true,
                 "flipy" => o.flip_y = true,
+                "landscape" => o.landscape = true,
                 "none" => {}
                 _ => return None,
             }
@@ -61,6 +65,9 @@ pub fn map(raw_x: i32, raw_y: i32, rx: Range, ry: Range, o: Orient) -> (f32, f32
     }
     if o.flip_y {
         v = 1.0 - v;
+    }
+    if o.landscape {
+        return (u * (crate::LANDSCAPE_W - 1) as f32, v * (crate::LANDSCAPE_H - 1) as f32);
     }
     let px = u * (crate::PANEL_W - 1) as f32;
     let py = v * (crate::PANEL_H - 1) as f32;
@@ -291,7 +298,11 @@ mod tests {
 
     #[test]
     fn orient_options_flip_and_swap() {
-        assert_eq!(Orient::parse("swap,flipy"), Some(Orient { swap: true, flip_x: false, flip_y: true }));
+        assert_eq!(Orient::parse("swap,flipy"), Some(Orient { swap: true, flip_y: true, ..Default::default() }));
+        let r = Range { min: 0, max: 2047 };
+        let l = Orient::parse("landscape").unwrap();
+        assert_eq!(map(0, 0, r, r, l), (0.0, 0.0));
+        assert_eq!(map(2047, 2047, r, r, l), (1279.0, 799.0), "a landscape panel's touch maps straight");
         assert_eq!(Orient::parse(""), Some(Orient::default()));
         assert_eq!(Orient::parse("sideways"), None);
         let o = Orient { flip_x: true, ..Default::default() };

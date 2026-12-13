@@ -98,6 +98,11 @@ pub struct SoundEdit {
     /// Stops following the expression pedal.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_expression: Option<bool>,
+    /// Undo only, never read from a request: the step's units (reverb, delay) that a send
+    /// turned up switched on, to switch off again and leave the other as it is now
+    /// (`Brain::remote_set_sound`).
+    #[serde(skip)]
+    pub step_fx_off: Option<(bool, bool)>,
 }
 
 impl SoundEdit {
@@ -166,6 +171,41 @@ pub struct SongEdit {
     /// Percent, 50 (straight) ..= 75.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub swing: Option<f32>,
+}
+
+/// A change to the current song's sequencer parts (docs/sequencer.md). One of: `import` (file
+/// `import` of `Ask::PartFiles`, replacing the parts), `clear`, or part `part`'s `target` (the
+/// step's sound it plays into, by place) and/or `launch`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PartsEdit {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub import: Option<usize>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub clear: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<usize>,
+    /// "now", "beat", "bar" or "two_bars" (`parts::Launch`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub launch: Option<String>,
+}
+
+/// Sample pads of the current song (`song` true) or of the step playing now. `sample` (a library
+/// id or name) goes on pads from `pad` (0..64, A1 is 0): as its slices, one per pad, or `as`
+/// "one" (the whole sample) or "loop"; `clear` takes pads off first.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PadsEdit {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample: Option<String>,
+    pub pad: u8,
+    #[serde(rename = "as", skip_serializing_if = "Option::is_none")]
+    pub as_: Option<String>,
+    pub song: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub clear: Vec<u8>,
 }
 
 /// Global settings (`sounds::Global`); the ones left out stay as they are.
@@ -256,7 +296,16 @@ pub enum Ask {
         #[serde(default)]
         category: Option<String>,
     },
+    /// Each sound's peak, the output's and the limiter's deepest reduction since the last
+    /// reset (`reset` clears them after answering). Ours (2026-12-12).
+    Meters {
+        #[serde(default)]
+        reset: bool,
+    },
     // Editing.
+    /// on: the current step lends itself empty as a scratch step for building sounds: nothing
+    /// on it is ever written to the song. off: the step comes back as it was. Ours (2026-12-12).
+    Scratch { on: bool },
     Goto { song: usize, step: usize },
     SetParams { target: Target, params: Vec<ParamValue> },
     SetPreset { target: Target, index: i32 },
@@ -404,6 +453,9 @@ pub enum Ask {
         tags: Option<Vec<String>>,
         #[serde(default)]
         replace: bool,
+        /// A step preset of only these sounds (places on the step), not the whole step.
+        #[serde(default)]
+        layers: Option<Vec<usize>>,
     },
     /// The preset the current step's sound `layer` ("sound") or the step ("step") came from,
     /// written over with how it is now (its name, notes and tags kept).
@@ -431,6 +483,26 @@ pub enum Ask {
     LoadPreset { kind: String, name: String },
     /// Moved to the library's trash.
     DeletePreset { kind: String, name: String },
+    /// A new song right after the song playing, kept across syncs as the screen's NEW and JAM
+    /// keep theirs: named `title`, or a Jam without one. The set stays where it is.
+    AddSong {
+        #[serde(default)]
+        title: Option<String>,
+    },
+    /// The MIDI files that can become the song's parts (USB stick, SD card, the midi folder).
+    PartFiles,
+    /// The current song's parts changed (`PartsEdit`).
+    SetParts(PartsEdit),
+    /// The current song's parts put back (how `Undo` takes back `SetParts`).
+    #[serde(skip_deserializing)]
+    RestoreParts { parts: crate::parts::Parts },
+    /// The samples in the library.
+    SampleList,
+    /// Sample pads put on or taken off (`PadsEdit`).
+    SetPads(PadsEdit),
+    /// Pads put back (how `Undo` takes back `SetPads`): the song's, or the step's own.
+    #[serde(skip_deserializing)]
+    RestorePads { song: bool, pads: Vec<crate::samples::PadAssign> },
     /// The current step's sounds put back as they were (how `Undo` takes back a step preset or a
     /// removed sound): its own `layers`, or none of its own (`own` false: it plays another step's).
     #[serde(skip_deserializing)]
@@ -455,7 +527,7 @@ fn ms() -> u32 {
 impl Ask {
     /// It changes something (refused by a read-only client).
     pub fn writes(&self) -> bool {
-        !matches!(self, Ask::Status | Ask::Set | Ask::Step { .. } | Ask::Params { .. } | Ask::Presets { .. } | Ask::Plugins | Ask::FxTypes | Ask::Library { .. } | Ask::Preset { .. } | Ask::ArpPatterns | Ask::Midi | Ask::DeviceSounds { .. })
+        !matches!(self, Ask::Status | Ask::Set | Ask::Step { .. } | Ask::Params { .. } | Ask::Presets { .. } | Ask::Plugins | Ask::FxTypes | Ask::Library { .. } | Ask::Preset { .. } | Ask::ArpPatterns | Ask::Midi | Ask::DeviceSounds { .. } | Ask::Meters { .. } | Ask::PartFiles | Ask::SampleList)
     }
 }
 

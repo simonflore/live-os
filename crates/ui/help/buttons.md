@@ -132,19 +132,23 @@ The step's arps keep playing after you let go of the keys. A new chord takes ove
 
 ## BankA
 label: BANK A
-On the Sound page: the first eight sections of the sound on pads 9-16.
+On the Sound page: the first eight sections of the sound on pads 9-16. While the pads play notes: pad bank A, the next 16 pads.
+shift: while the pads play notes, pad bank E.
 
 ## BankB
 label: BANK B
-On the Sound page: sections 9-16 on pads 9-16, when the sound has more than eight.
+On the Sound page: sections 9-16 on pads 9-16, when the sound has more than eight. While the pads play notes: pad bank B, the next 16 pads.
+shift: while the pads play notes, pad bank F.
 
 ## BankC
 label: BANK C
-On the Sound page: sections 17-24 on pads 9-16, when the sound has that many.
+On the Sound page: sections 17-24 on pads 9-16, when the sound has that many. While the pads play notes: pad bank C, the next 16 pads.
+shift: while the pads play notes, pad bank G.
 
 ## BankD
 label: BANK D
-On the Sound page: sections 25-32 on pads 9-16, when the sound has that many.
+On the Sound page: sections 25-32 on pads 9-16, when the sound has that many. While the pads play notes: pad bank D, the next 16 pads.
+shift: while the pads play notes, pad bank H.
 
 ## Automation
 label: AUTOMATION
@@ -153,6 +157,7 @@ Not used by Live OS yet.
 ## Levels16
 label: 16 LEVELS
 Swaps what the MPC's own keys play: the main sounds, or the aux sounds as your aux keyboard would. Lit: the keys are on aux. Plug in a keyboard with the KEYS role and the keys go to aux by themselves.
+shift: the pads play notes, as Notes (Pad Perform) in MPC OS, and the PADS window opens: Chromatic, Notes, Chords or Chromatic chords, root, scale, octave. Again: the pads go back to their own jobs.
 try: Press it on a step with an aux sound and play the keys.
 
 ## GridEdit
@@ -177,7 +182,7 @@ In a song with sequenced parts: the parts start now, from bar 1, with no count-i
 
 ## Pads
 label: PADS
-On stage the pads are this song's steps: tap one to jump there. They light in the colour of the kind of part (verse, chorus, bridge...), the step playing bright.
+On stage the pads are this song's steps: tap one to jump there. They light in the colour of the kind of part (verse, chorus, bridge...), the step playing bright. SHIFT + 16 LEVELS makes the pads play the step's sounds, on every page but the Sound page, as Pad Perform in MPC OS: Chromatic, Notes, Chords or Chromatic chords, in the song's key or a root and scale of your own (the PADS window), PAD BANK A-D (SHIFT: E-H) for the next 16. The root lights in the sound's colour, a pad you hold white. Hold SHIFT and a pad does its usual job meanwhile (a step on stage). They play as the MPC's keys do, aux included, and press harder for aftertouch. On an MPC without keys they start this way.
 when sound: Pads 1-8 pick the sound to shape, in its colour. Pads 9-16 pick a section of its parameters; tap the same pad again for the section's next four.
 when chain: Pads 9-16 pick a unit of the chain, lit in its family's colour.
 when sound-arp: The pads edit the lane of the arp: tap a step for a note, again for a rest or a tie.

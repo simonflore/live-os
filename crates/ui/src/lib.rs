@@ -51,6 +51,34 @@ pub const PANEL_H: u32 = 1280;
 /// Value for `SLINT_KMS_ROTATION`: Slint's "rotate 90° to the left", which puts the landscape top edge
 /// on the panel's left edge, as the MPC app does. The rotation test checks this mapping.
 pub const KMS_ROTATION: &str = "270";
+
+/// `SLINT_KMS_ROTATION` for a panel whose modes (`/sys/class/drm/*/modes`) are `modes`: the
+/// Key 37's portrait 800x1280 turns (`KMS_ROTATION`), a landscape panel does not ("0"). Ours
+/// (2026-12-13): other Gen 2 models' panels are not seen; this keeps a landscape one upright.
+pub fn kms_rotation_for(modes: &str) -> &'static str {
+    let first = modes.lines().next().unwrap_or("");
+    let size = first.split_once('x').and_then(|(w, h)| Some((w.trim().parse::<u32>().ok()?, h.trim().trim_end_matches(|c: char| !c.is_ascii_digit()).parse::<u32>().ok()?)));
+    match size {
+        Some((w, h)) if w > h => "0",
+        _ => KMS_ROTATION,
+    }
+}
+
+/// `kms_rotation_for` this unit's connected panel (the first connected DRM connector).
+pub fn kms_rotation() -> &'static str {
+    let mut dirs: Vec<_> = std::fs::read_dir("/sys/class/drm").map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+    dirs.sort();
+    for d in dirs {
+        if std::fs::read_to_string(d.join("status")).is_ok_and(|s| s.trim() == "connected") {
+            return kms_rotation_for(&std::fs::read_to_string(d.join("modes")).unwrap_or_default());
+        }
+    }
+    KMS_ROTATION
+}
+
+/// Where the touch orientation can be set when `MPC_UI_TOUCH` is not (the same words: swap,
+/// flipx, flipy, landscape), for a model whose touch lands in the wrong place.
+pub const TOUCH_FILE: &str = "/storage/mpc-live-os/live/touch";
 /// The current step's colour, `Palette.amber` in ui/app.slint (tests count it).
 pub const AMBER_RGB: [u8; 3] = [0xff, 0x6a, 0x13];
 /// The chord chart area on the Perform screen, as placed in ui/app.slint.
@@ -62,11 +90,16 @@ pub fn section_is_current(section: &str, step: &str) -> bool {
     let (a, b) = (section.trim().to_lowercase(), step.trim().to_lowercase());
     !a.is_empty() && (a == b || b.strip_prefix(&a).is_some_and(|r| r.trim().chars().all(|c| c.is_ascii_digit()) && !r.trim().is_empty()))
 }
-pub const CHORD_Y: u32 = 72 + 246;
+pub const CHORD_Y: u32 = 72 + 246 - 60;
 pub const CHORD_W: f32 = 900.0;
 pub const CHORD_H: f32 = 400.0;
 /// The chart's height when the Perform Q-Links take the bottom of the area.
 pub const CHORD_H_WITH_KNOBS: f32 = 284.0;
+/// How far the chart (and the rest under the steps band) sits higher than in the old 120 px band
+/// (`lift` in ui/app.slint): the slim band, and for a song with one step or none no band on the
+/// left and no strip. The chart grows by as much.
+pub const CHORD_LIFT: f32 = 60.0;
+pub const CHORD_LIFT_ONE_STEP: f32 = 192.0;
 
 /// Something is pinned to a Perform Q-Link on this step: the page shows them under the chords.
 pub fn has_perform_knobs(stage: &Stage) -> bool {
@@ -277,7 +310,8 @@ pub fn apply(app: &App, stage: &Stage) {
 
     let knobs = has_perform_knobs(stage);
     app.set_show_perform_knobs(knobs);
-    let lay = chords::layout(&v.chords, CHORD_W, if knobs { CHORD_H_WITH_KNOBS } else { CHORD_H });
+    let lift = if v.steps.len() <= 1 { CHORD_LIFT_ONE_STEP } else { CHORD_LIFT };
+    let lay = chords::layout(&v.chords, CHORD_W, if knobs { CHORD_H_WITH_KNOBS } else { CHORD_H } + lift);
     let items = chord_items(&lay, &v.cur_name);
     app.set_chords(keep(app.get_chords(), items));
     app.set_chords_cut(lay.cut);
@@ -360,6 +394,10 @@ pub fn play_extras(v: &rig::proto::View) -> Vec<String> {
         let name = layer_title(l);
         if l.arp.is_some() {
             out.push(format!("Arp on {name}"));
+        }
+        // A scale lock changes which notes sound, and Simple has no Touch page to show it.
+        if l.scale.is_some() {
+            out.push(format!("Scale lock on {name}"));
         }
         if !l.morphs.is_empty() {
             out.push(format!("Morph on {name}"));
@@ -622,7 +660,9 @@ pub fn apply_sound(app: &App, v: Option<&rig::proto::View>) {
     app.set_layers(keep(app.get_layers(), layers));
     app.set_selected(v.selected.min(v.layers.len().saturating_sub(1)) as i32);
     let sound_name = sel.map(layer_title).unwrap_or_default();
+    let fx_name = v.editing_fx.and_then(|i| sel.and_then(|l| l.fx_plugins.get(i))).map(|p| sound::plugin_names(&p.plugin).0);
     match v.editing_rack {
+        _ if fx_name.is_some() => app.set_plugin_name(s(fx_name.as_deref().unwrap_or(""))),
         _ if v.editing_insert => app.set_plugin_name(s(&format!("{sound_name} FX"))),
         Some(r) => app.set_plugin_name(s(&format!("FX Rack {}", r + 1))),
         None => app.set_plugin_name(s(&sound_name)),
@@ -630,6 +670,12 @@ pub fn apply_sound(app: &App, v: Option<&rig::proto::View>) {
     app.set_has_insert(sel.is_some_and(|l| l.insert.is_some()));
     app.set_insert_text(s(sel.and_then(|l| l.insert.as_deref()).unwrap_or("")));
     app.set_editing_insert(v.editing_insert);
+    app.set_editing_fx(v.editing_fx.map_or(-1, |i| i as i32));
+    app.set_has_rack_plugin(v.has_rack_plugin);
+    let chips: Vec<FxChip> = sel
+        .map(|l| l.fx_plugins.iter().map(|p| { let (name, maker) = sound::plugin_names(&p.plugin); FxChip { name: s(&name), maker: s(&maker), on: p.on } }).collect())
+        .unwrap_or_default();
+    app.set_fx_plugins(keep(app.get_fx_plugins(), chips));
     app.set_preset_name(s(&sel.map(|l| l.preset.clone()).unwrap_or_default()));
     app.set_zone_text(s(&sel.map(sound::zone_text).unwrap_or_default()));
     app.set_mem_text(s(&v.mem_free_mb.map(|mb| format!("{:.1} GB FREE", mb as f32 / 1024.0)).unwrap_or_default()));
@@ -804,6 +850,16 @@ pub fn apply_sound(app: &App, v: Option<&rig::proto::View>) {
     app.set_clock_out(v.clock_out);
     app.set_footswitch_reversed(v.footswitch_reversed);
     app.set_chord_detect(v.chord_detect);
+    let p = &v.pads;
+    app.set_pads_on(p.on);
+    app.set_pads_kind(s(&p.kind));
+    app.set_pads_root(s(&p.root));
+    app.set_pads_scale(s(&p.scale));
+    app.set_pads_octave(p.octave as i32);
+    app.set_pads_chord(s(&p.chord));
+    app.set_pads_label(s(&p.label));
+    app.set_pads_bank(p.bank.min(7) as i32);
+    app.set_pads_names(keep(app.get_pads_names(), p.names.iter().map(|n| s(n)).collect()));
     app.set_heard_key(s(&v.heard_key));
     app.set_chord(s(&v.chord));
     app.set_save_mode(s(v.save_mode.as_str()));
@@ -845,6 +901,15 @@ pub fn apply_sound(app: &App, v: Option<&rig::proto::View>) {
         })
         .collect();
     app.set_plugins(keep(app.get_plugins(), plugins));
+    let effects: Vec<PluginItem> = v
+        .effects
+        .iter()
+        .map(|p| {
+            let (name, maker) = sound::plugin_names(p);
+            PluginItem { name: s(&name), maker: s(&maker) }
+        })
+        .collect();
+    app.set_effects(keep(app.get_effects(), effects));
     apply_presets(app, v.library.as_deref().unwrap_or(&[]));
     app.set_presets(keep(app.get_presets(), v.presets.iter().map(|p| s(p)).collect::<Vec<_>>()));
     app.set_program(v.program);
@@ -1287,7 +1352,7 @@ pub fn s4_drawbar_pull(x: f32, y: f32) -> Option<(i32, f32)> {
 /// The selected sound's panel: drawn again only when its page or values changed.
 fn apply_panel(app: &App, v: &rig::proto::View) {
     let sel = v.layers.get(v.selected);
-    app.set_panel_available(v.editing_rack.is_none() && !v.editing_insert && sel.is_some_and(|l| l.panel));
+    app.set_panel_available(v.editing_rack.is_none() && !v.editing_insert && v.editing_fx.is_none() && sel.is_some_and(|l| l.panel));
     let Some(p) = &v.panel else {
         app.set_panel_open(false);
         PANEL_LAST.with(|l| *l.borrow_mut() = None);
@@ -1392,13 +1457,19 @@ pub fn apply_store(app: &App, st: &store::Store, thumbs: &std::collections::Hash
         store::Tab::Discover => 0,
         store::Tab::Installed => 1,
         store::Tab::Updates => 2,
+        store::Tab::Stage => 3,
     });
+    app.set_store_stage_missing(st.stage_missing().len() as i32);
     app.set_store_updates(st.updates() as i32);
     app.set_store_installed(st.installed.len() as i32);
     let status = if st.loading {
         "Fetching the catalog…".to_string()
     } else if !st.status.is_empty() {
         st.status.clone()
+    } else if st.tab == store::Tab::Stage {
+        let missing = st.stage_missing();
+        let bytes: u64 = missing.iter().filter_map(|id| st.entry(id)).map(|e| e.size).sum();
+        if missing.is_empty() { "Free stage plugins: all installed".to_string() } else { format!("Free stage plugins: {} to get, {}", missing.len(), store::mb_text(bytes)) }
     } else {
         format!("{} plugins for this MPC", st.shown().len())
     };
@@ -2321,3 +2392,14 @@ mod safety_tests {
     }
 }
 
+
+#[cfg(test)]
+mod rotation_tests {
+    #[test]
+    fn a_landscape_panel_is_not_turned() {
+        assert_eq!(super::kms_rotation_for("800x1280\n"), "270", "the Key 37's portrait panel (Seen 2026-12-06)");
+        assert_eq!(super::kms_rotation_for("1280x800\n"), "0");
+        assert_eq!(super::kms_rotation_for("1920x1200i\n1280x800\n"), "0");
+        assert_eq!(super::kms_rotation_for(""), "270", "nothing read: as on the Key 37");
+    }
+}

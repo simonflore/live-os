@@ -1,0 +1,65 @@
+name: My MPC is not a Key 37 G2
+description: Live OS on an MPC One G2, Live III or XL. Tell us what works, so the model can be supported.
+title: "[Model] "
+labels: ["other model"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Live OS is made and tested on the MPC Key 37 G2 only. On other Gen 2 models it should install, start and play,
+        but buttons, pads and lights may do the wrong thing. Your report is how that gets fixed.
+        See docs/OTHER-MODELS.md for what is expected and how to capture your controls.
+  - type: dropdown
+    id: model
+    attributes:
+      label: Model
+      options:
+        - MPC One G2
+        - MPC Live III
+        - MPC XL
+        - Other (say which below)
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: MPC OS and Live OS versions
+      placeholder: "MPC OS 3.10.1, Live OS 0.3.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: start
+    attributes:
+      label: Did Live OS start?
+      options:
+        - "Yes"
+        - "No: it said the MPC's software is not a version it was tested on"
+        - "No: something else (describe below)"
+    validations:
+      required: true
+  - type: checkboxes
+    id: works
+    attributes:
+      label: What works
+      options:
+        - label: Sound from the main outputs
+        - label: Touch lands where I tap
+        - label: Screen is the right way up
+        - label: A USB keyboard plays the sounds
+        - label: Pads
+        - label: Buttons do what the screen says
+        - label: Q-Links / knobs
+        - label: Lights
+  - type: textarea
+    id: notes
+    attributes:
+      label: What happened
+      description: What you tried, what you expected, what you got. Photos welcome.
+  - type: textarea
+    id: log
+    attributes:
+      label: Unmapped controls (optional, needs SSH)
+      description: |
+        Output of `journalctl -u mpc-live | grep unmapped` after pressing each control once, in reading order
+        (say the order). Or attach the surface log from docs/OTHER-MODELS.md.
+      render: text
