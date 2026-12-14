@@ -65,6 +65,10 @@ export struct WifiNet {
 
 export struct StepCell {
     label: string,
+    // Another song of the medley beside the steps (a tap goes there), -1 for a step.
+    song: int,
+    // The step a tap goes to.
+    step: int,
     // 0 past, 1 current, 2 upcoming
     state: int,
     // rig::kind index: Palette.kind(k)
@@ -84,6 +88,21 @@ export struct Row {
     done: bool,
     // A song's steps as rig::kind indexes: its map in the kind colours.
     kinds: [int],
+    // A change to this song is not gapless (Gapless off, or no memory for its own device copies).
+    not-gapless: bool,
+    // Perform grid: column and top of the song's tile.
+    col: int,
+    gy: length,
+}
+
+// A medley's mark over its song tiles on one line of the Perform grid.
+export struct MedleyBand {
+    col: int,
+    cols: int,
+    y: length,
+    // The medley's name on its first line, "" on a line it wraps onto.
+    name: string,
+    current: bool,
 }
 
 export struct ChordItem {
@@ -119,6 +138,8 @@ export struct LayerItem {
     selected: bool,
     // The sources its morphs follow, short ("WHL·PED"), "" for none.
     morphs: string,
+    // Played by the aux keyboard (AUX on the Sound page's KEYS tab), not the main keys.
+    aux: bool,
 }
 
 // One morph of what the Sound page edits: its source ("WHL"), its parameter, start → end.
@@ -127,6 +148,10 @@ export struct MorphItem {
     source: string,
     name: string,
     range: string,
+    // Its source as the engine names it ("wheel", "pedal", "q1"), and its start and end 0..1.
+    src: string,
+    from: float,
+    to: float,
 }
 
 export struct KnobItem {
@@ -257,4 +282,22 @@ export struct SelKeys {
     to: float,
     win-from: float,
     win-to: float,
+}
+
+// The split glimpse on Perform (src/sound.rs `boards`): a sound's zone on one keyboard.
+export struct ZoneBar {
+    from: float,
+    to: float,
+    color: color,
+}
+
+// One keyboard of the glimpse: its keys from a white key, its white keys, and the white keys
+// of the boards before it (they sit side by side at one key width).
+export struct BoardItem {
+    label: string,
+    lo: int,
+    count: int,
+    whites: int,
+    before: int,
+    zones: [ZoneBar],
 }

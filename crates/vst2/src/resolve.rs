@@ -18,14 +18,31 @@ fn libraries_in(dir: &Path) -> Vec<PathBuf> {
     v
 }
 
-/// A file is returned as is. A folder must hold exactly one `.so`/`.dylib`, directly or one
-/// level down. Hidden files (`._x.so` AppleDouble files on exFAT) are ignored.
+/// The library plugin.json names for this host, as the MPC reads it: `file64` on a 64-bit
+/// host, `file32` on a 32-bit one. Only a relative path to a library inside the folder counts.
+fn named_by_plugin_json(dir: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(dir.join("plugin.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let key = if cfg!(target_pointer_width = "64") { "file64" } else { "file32" };
+    let rel = Path::new(v.get(key)?.as_str()?);
+    let inside = rel.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+    let p = dir.join(rel);
+    (inside && is_library(&p)).then_some(p)
+}
+
+/// A file is returned as is. A folder's plugin.json names its library first, as the MPC reads it
+/// (`file64`/`file32`, at any depth inside the folder); without one that names a library here,
+/// the folder must hold exactly one `.so`/`.dylib`, directly or one level down. Hidden files
+/// (`._x.so` AppleDouble files on exFAT) are ignored.
 pub fn library_path(p: &Path) -> Result<PathBuf, PluginError> {
     if p.is_file() {
         return Ok(p.to_path_buf());
     }
     if !p.is_dir() {
         return Err(PluginError::NotFound);
+    }
+    if let Some(named) = named_by_plugin_json(p) {
+        return Ok(named);
     }
     let mut found = libraries_in(p);
     if found.is_empty() {

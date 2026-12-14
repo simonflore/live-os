@@ -44,6 +44,65 @@ pub fn key_view(layers: &[LayerView], octave: i8) -> (u8, u8) {
     (lo as u8, hi as u8)
 }
 
+/// One keyboard of the split glimpse on Perform (ours, 2026-12-13): the keys it shows, lowest and
+/// highest, and each sound it plays now as its zone on those keys (0..1) with the sound's index.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Board {
+    pub label: String,
+    pub lo: u8,
+    pub hi: u8,
+    pub zones: Vec<(f32, f32, usize)>,
+}
+
+impl Board {
+    /// Its white keys, for sizing the boards side by side at one key width.
+    pub fn whites(&self) -> usize {
+        (self.lo..=self.hi).filter(|&n| !is_black(n)).count()
+    }
+}
+
+/// The split glimpse: a board per keyboard that plays a sound now, the main keys first, then
+/// the aux keyboard, then any other input. A muted sound (or one the scene mutes) is left out;
+/// a keyboard left with no sound is not drawn.
+pub fn boards(v: &View) -> Vec<Board> {
+    // `mute` is already the scene shown's (`View::scene`).
+    let plays = |l: &LayerView| !l.mute;
+    // Keys → Aux: the MPC's keys play it, so it sits on the keys' board.
+    let group = |l: &LayerView| -> (u8, String) {
+        if l.aux && !l.aux_keys {
+            (1, "AUX".into())
+        } else if l.channel == 0 || l.aux {
+            (0, "KEYS".into())
+        } else if l.input.is_empty() {
+            (2, format!("CH {}", l.channel))
+        } else {
+            (2, format!("{} CH {}", l.input.to_uppercase(), l.channel))
+        }
+    };
+    let mut keys: Vec<(u8, String)> = v.layers.iter().filter(|l| plays(l)).map(group).collect();
+    keys.sort();
+    keys.dedup();
+    keys.into_iter()
+        .map(|k| {
+            let own: Vec<(usize, &LayerView)> = v.layers.iter().enumerate().filter(|(_, l)| plays(l) && group(l) == k).collect();
+            let set: Vec<LayerView> = own.iter().map(|(_, l)| (*l).clone()).collect();
+            // A keyboard of known size is drawn as it is; else the keys the sounds reach.
+            let span = set
+                .iter()
+                .filter_map(|l| l.keyboard)
+                .map(|(a, b)| (if is_black(a) { a - 1 } else { a }, if is_black(b) { b.saturating_add(1).min(127) } else { b }))
+                .reduce(|x, y| (x.0.min(y.0), x.1.max(y.1)))
+                .unwrap_or_else(|| key_view(&set, v.keybed_octave));
+            Board {
+                label: k.1,
+                lo: span.0,
+                hi: span.1,
+                zones: own.iter().map(|(i, l)| (on_keys(l.lo, span), on_keys(l.hi, span), *i)).collect(),
+            }
+        })
+        .collect()
+}
+
 fn is_black(n: u8) -> bool {
     matches!(n % 12, 1 | 3 | 6 | 8 | 10)
 }
@@ -139,6 +198,51 @@ pub fn banks(v: &View) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sound(lo: u8, hi: u8) -> LayerView {
+        LayerView { lo, hi, ..Default::default() }
+    }
+
+    #[test]
+    fn the_split_glimpse_draws_a_board_per_keyboard() {
+        // A split on a full-size main keyboard, and a pad on the aux one.
+        let mut aux = sound(0, 127);
+        aux.aux = true;
+        aux.keyboard = Some((28, 100));
+        let mut bass = sound(21, 59);
+        bass.keyboard = Some((21, 108));
+        let mut piano = sound(60, 108);
+        piano.keyboard = Some((21, 108));
+        let v = View { layers: vec![aux, bass, piano], ..Default::default() };
+        let b = boards(&v);
+        assert_eq!(b.len(), 2);
+        assert_eq!((b[0].label.as_str(), b[0].lo, b[0].hi), ("KEYS", 21, 108));
+        assert_eq!(b[0].whites(), 52);
+        assert_eq!(b[0].zones.iter().map(|z| z.2).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(b[0].zones[1].1, 1.0);
+        assert!((b[0].zones[1].0 - 39.0 / 87.0).abs() < 1e-6);
+        assert_eq!((b[1].label.as_str(), b[1].lo, b[1].hi), ("AUX", 28, 100));
+        assert_eq!(b[1].zones, vec![(0.0, 1.0, 0)]);
+    }
+
+    #[test]
+    fn the_split_glimpse_leaves_out_what_plays_nothing() {
+        let mut muted = sound(0, 127);
+        muted.aux = true;
+        muted.mute = true;
+        // Keys → Aux: the MPC's keys play it, so it shows on the keys' board.
+        let mut keys_aux = sound(48, 60);
+        keys_aux.aux = true;
+        keys_aux.aux_keys = true;
+        let mut ch = sound(0, 127);
+        ch.channel = 3;
+        let v = View { layers: vec![muted, keys_aux, ch], ..Default::default() };
+        let b = boards(&v);
+        assert_eq!(b.iter().map(|b| b.label.as_str()).collect::<Vec<_>>(), vec!["KEYS", "CH 3"]);
+        // Without a keyboard size: the MPC's 37 keys.
+        assert_eq!((b[0].lo, b[0].hi), (KEYBED_LO, KEYBED_HI));
+        assert!(boards(&View::default()).is_empty());
+    }
 
     #[test]
     fn meters_and_names() {
@@ -319,6 +423,10 @@ pub fn demo_view() -> View {
         delay_ms: 360.0,
         delay_feedback: 0.35,
         racks: vec!["Compressor · Twin Amp 1 · Chorus".into(), String::new()],
+        buses: vec![
+            rig::proto::BusView { pedals: vec![demo_plugin(0, "gmorb - VST - Dragonfly Hall", true)], return_db: -4.0, peak: 0.3 },
+            rig::proto::BusView { pedals: vec![demo_unit(0, "Comp Normal", true), demo_unit(1, "Amp Twin Type I", true), demo_unit(2, "Mod2 Phaser Type I", true)], return_db: 0.0, peak: 0.0 },
+        ],
         expression_cc: 11,
         expression: 0.6,
         save_mode: rig::sounds::SaveMode::Auto,
@@ -354,17 +462,22 @@ pub fn health(v: &View) -> (String, bool) {
         1 => words.push("1 dropout".to_string()),
         n => words.push(format!("{n} dropouts")),
     }
+    if v.step_heavy_pct > 0 {
+        words.push(format!("step too heavy ({}%)", v.step_heavy_pct));
+    }
     if v.late_recent {
         words.push(if v.late_who.is_empty() { "a plugin is late".to_string() } else { format!("{} is late", v.late_who) });
     }
-    (words.join("  ·  "), v.dropout_recent || v.late_recent || v.load_pct >= 90)
+    (words.join("  ·  "), v.dropout_recent || v.late_recent || v.load_pct >= 90 || v.step_heavy_pct > 0)
 }
 
-/// The engine tile's value in the top bar when it warns: recent dropouts first, then a plugin
-/// that is late, else the load.
+/// The engine tile's value in the top bar when it warns: recent dropouts first, then a step too
+/// heavy (steady: it stays until the step is edited), then a plugin that is late, else the load.
 pub fn engine_short(v: &View) -> String {
     if v.dropout_recent {
         format!("{} DROP", v.dropouts)
+    } else if v.step_heavy_pct > 0 {
+        "HEAVY".to_string()
     } else if v.late_recent {
         // A plugin missing its blocks: a gap in that sound the load figure never shows.
         format!("{} LATE", v.late)
@@ -376,6 +489,19 @@ pub fn engine_short(v: &View) -> String {
 #[cfg(test)]
 mod health_tests {
     use super::*;
+
+    #[test]
+    fn a_step_too_heavy_shows_steadily_after_dropouts() {
+        let mut v = View { load_pct: 20, step_heavy_pct: 130, ..Default::default() };
+        assert_eq!(engine_short(&v), "HEAVY");
+        assert_eq!(health(&v), ("step too heavy (130%)".to_string(), true));
+        v.late = 5;
+        v.late_recent = true;
+        assert_eq!(engine_short(&v), "HEAVY", "the steady warning before the passing one");
+        v.dropouts = 2;
+        v.dropout_recent = true;
+        assert_eq!(engine_short(&v), "2 DROP");
+    }
 
     #[test]
     fn the_engine_tile_says_dropouts_before_load() {
@@ -407,6 +533,37 @@ mod health_tests {
         assert_eq!(health(&v), ("load 75%  ·  3 dropouts".to_string(), true));
         v.dropout_recent = false;
         assert_eq!(health(&v).1, false);
+    }
+}
+
+/// A demo pedal: unit `u` of the rack plugin, type `name`.
+pub fn demo_unit(u: i32, name: &str, on: bool) -> rig::proto::PedalView {
+    let kind = rig::fxunits::by_name(name).unwrap_or(0);
+    rig::proto::PedalView { unit: u, plugin: -1, kind: kind as u16, name: rig::fxunits::TYPES[kind].label.into(), maker: String::new(), on, selected: false, panel: false }
+}
+
+/// A demo pedal: effect plugin `i`, from folder `folder`.
+pub fn demo_plugin(i: i32, folder: &str, on: bool) -> rig::proto::PedalView {
+    let (name, maker) = plugin_names(folder);
+    rig::proto::PedalView { unit: -1, plugin: i, kind: 0, name, maker, on, selected: false, panel: true }
+}
+
+/// The selected sound's effects board in the demo: its own chain's units, then two plugins.
+pub fn demo_board(v: &mut View) {
+    v.has_rack_plugin = true;
+    v.fx_pedals = vec![
+        demo_unit(0, "Comp Normal", true),
+        demo_unit(1, "Amp Twin Type I", true),
+        demo_plugin(0, "Proxi - VST - TriPhase Chorus", true),
+        demo_plugin(1, "GreasyCratez - VST - Wobblez", false),
+    ];
+    let sel = v.selected;
+    if let Some(l) = v.layers.get_mut(sel) {
+        l.insert = Some("Compressor · Twin Amp 1".into());
+        l.fx_plugins = vec![
+            rig::proto::FxPluginView { plugin: "Proxi - VST - TriPhase Chorus".into(), on: true },
+            rig::proto::FxPluginView { plugin: "GreasyCratez - VST - Wobblez".into(), on: false },
+        ];
     }
 }
 

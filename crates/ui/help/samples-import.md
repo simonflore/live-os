@@ -1,9 +1,10 @@
 # Samples: import
 lead: Bring samples in from a USB stick, an SD card or a phone or laptop on Wi-Fi, then chop and clean them and send them to the pads.
+covers: footer
 
-## The four screens
-area: 28 118 472 64
-[IMPORT] brings samples in, [CHOP] cuts one into slices, [CLEAN] trims and tidies it, [SEND] puts the slices on pads.
+## The five screens
+area: 28 118 592 64
+[IMPORT] brings samples in, [CHOP] cuts one into slices, [CLEAN] trims and tidies it, [SEND] puts the slices on pads, [PADS] sets how each pad plays.
 
 ## Sources
 area: 28 198 220 328

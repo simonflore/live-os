@@ -1079,6 +1079,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "stretch",
  "vst2",
 ]
 
@@ -4365,6 +4366,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fe895eb47f22e2ddd4dabc02bce419d2e643c8e3b585c78158b349195bc24d82"
 
 [[package]]
+name = "stretch"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "strict-num"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5111,6 +5119,7 @@ dependencies = [
  "libc",
  "libloading 0.8.9",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

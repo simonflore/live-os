@@ -5,7 +5,7 @@
 use ui::view::{Row, RowKind};
 
 fn row(kind: RowKind, title: &str, detail: &str) -> Row {
-    Row { kind, number: String::new(), title: title.into(), detail: detail.into(), medley: String::new(), song: None, current: false, done: false, kinds: Vec::new() }
+    Row { kind, number: String::new(), title: title.into(), detail: detail.into(), medley: String::new(), song: None, current: false, done: false, kinds: Vec::new(), not_gapless: false, run: None }
 }
 
 #[test]

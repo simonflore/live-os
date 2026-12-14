@@ -10,7 +10,7 @@ impl Brain {
             self.message = format!("Global settings not saved: {e} could not be read. Fix or remove it, then restart.");
             return;
         }
-        let g = rig::sounds::Global { line_db: self.line_db, limiter: self.limiter, pedals: self.pedals.bindings.clone(), eq: self.eq, devices: Some(self.devices_cfg.clone()), fx: self.fx, racks: self.racks_cfg.clone(), rack_kept: self.rack_kept.clone(), expression_cc: self.expression_cc, light: self.light, scenes: self.scenes, clock_out: self.clock_out, autosave: self.save_mode == SaveMode::Auto, save_mode: Some(self.save_mode), aux_device: self.midi.aux_device.clone(), aux_channel: self.midi.aux_channel, voice_in: self.voice_in, midi_roles: self.midi.roles.clone(), follow_pc: self.midi.follow_pc, patches: self.midi.patches.clone(), simple: self.simple, notes_songs: self.notes_songs.clone(), sequencer: self.sequencer, hide_help: self.hide_help, keybed_aux: self.midi.keybed_aux, pads_on: self.pads_on, pads: self.pads, footswitch_reversed: self.footswitch_reversed, chord_detect: self.chord_detect, tempo_source: self.tempo_source };
+        let g = rig::sounds::Global { line_db: self.line_db, limiter: self.limiter, pedals: self.pedals.bindings.clone(), eq: self.eq, devices: Some(self.devices_cfg.clone()), fx: self.fx, racks: self.racks_cfg.clone(), rack_kept: self.rack_kept.clone(), expression_cc: self.expression_cc, light: self.light, text_size: self.text_size, scenes: self.scenes, clock_out: self.clock_out, autosave: self.save_mode == SaveMode::Auto, save_mode: Some(self.save_mode), aux_device: self.midi.aux_device.clone(), aux_channel: self.midi.aux_channel, voice_in: self.voice_in, midi_roles: self.midi.roles.clone(), follow_pc: self.midi.follow_pc, patches: self.midi.patches.clone(), simple: self.simple, notes_songs: self.notes_songs.clone(), sequencer: self.sequencer, hide_help: self.hide_help, keybed_aux: self.midi.keybed_aux, pads_on: self.pads_on, pads: self.pads, footswitch_reversed: self.footswitch_reversed, chord_detect: self.chord_detect, tempo_source: self.tempo_source };
         if let Err(e) = g.save(&self.paths.sounds) {
             self.message = format!("Not saved: {e}");
         }
@@ -183,7 +183,7 @@ impl Brain {
         self.message = "Back to the saved sounds".into();
     }
 
-    /// Asks every running host of the song for its sound and writes the song's file. False only
+    /// Asks every running host whose sound was edited for it and writes the song's file. False only
     /// when the file could not be written: the edits stay, and autosave tries again (`tick`).
     pub(super) fn save_song(&mut self, song_id: &str, h: &mut dyn Hosts) -> bool {
         if self.trying.as_ref().is_some_and(|t| t.song_id == song_id) {
@@ -222,7 +222,8 @@ impl Brain {
         }
     }
 
-    /// Takes every running host's sound into the song's layers; false when it has no edits.
+    /// Takes every edited running host's sound into the song's layers (one not edited since its
+    /// sound was given keeps the layer as it is); false when the song has no edits.
     pub(super) fn capture(&mut self, song_id: &str, h: &mut dyn Hosts) -> bool {
         let Some(l) = self.loaded.get_mut(song_id) else { return false };
         if !l.edited {
@@ -234,6 +235,12 @@ impl Brain {
                 let is_device = self.used[s] && self.device_slot.contains(&s);
                 if is_device && self.device_owner.get(&s) != Some(&(song_id.to_string(), step.clone())) {
                     continue; // the device holds another step's sound; this one's is in the layer
+                }
+                if !is_device && self.shapes.get(&s).is_some_and(|(p, st)| *p == layer.plugin && *st == layer.state) {
+                    // Not edited since it was given this sound: written as it is, without asking
+                    // the plugin, which may still be loading it and answer with another
+                    // (seen 2026-12-14: a piano saved as the plugin's default organ).
+                    continue;
                 }
                 if h.status(s) == SlotStatus::Ok {
                     if let Some(Resp::State { state }) = h.call(s, Req::GetState) {

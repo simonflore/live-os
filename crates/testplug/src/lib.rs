@@ -26,6 +26,8 @@ struct Instance {
     note: Option<u8>,
     phase: f32,
     calls: u64,
+    /// TESTPLUG_BUSY_US: every process call takes at least this long (a busy plugin).
+    busy_us: u64,
     // Test hooks, read from the environment at creation.
     sched_file: Option<String>,
     crash_on_close: bool,
@@ -100,6 +102,7 @@ pub unsafe extern "C" fn VSTPluginMain(host: HostCallback) -> *mut AEffect {
         note: None,
         phase: 0.0,
         calls: 0,
+        busy_us: std::env::var("TESTPLUG_BUSY_US").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
         sched_file: std::env::var("TESTPLUG_SCHED_FILE").ok(),
         crash_on_close: std::env::var_os("TESTPLUG_CRASH_ON_CLOSE").is_some(),
         // Act like a real plugin: CC 118 and 119 are ordinary controllers, not fault triggers.
@@ -319,6 +322,12 @@ unsafe extern "C" fn process_replacing(e: *mut AEffect, _in: *mut *mut f32, out:
             std::thread::sleep(std::time::Duration::from_millis(100));
         },
         None => {}
+    }
+    if me.busy_us > 0 {
+        let until = std::time::Instant::now() + std::time::Duration::from_micros(me.busy_us);
+        while std::time::Instant::now() < until {
+            std::hint::spin_loop();
+        }
     }
     if me.params[1] > 0.0 && me.calls % 100 == 0 {
         let until = std::time::Instant::now() + std::time::Duration::from_micros((me.params[1] * 2000.0) as u64);

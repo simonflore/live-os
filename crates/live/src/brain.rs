@@ -29,6 +29,7 @@ use rig::pedals::Action;
 
 mod remote;
 mod pads;
+mod board;
 mod devpanel;
 mod midi;
 mod accel;
@@ -38,6 +39,7 @@ mod command;
 mod devices;
 mod fx;
 mod fxplugins;
+mod buses;
 mod health;
 mod knobs;
 mod layers;
@@ -61,6 +63,7 @@ mod parts;
 mod stats;
 mod harmony;
 mod follow;
+mod gapless;
 pub use stats::{RawSlot, RawStats};
 pub use follow::FollowInput;
 pub use remote::Remote;
@@ -115,6 +118,9 @@ pub const USB_REVERB: u8 = 254;
 pub const USB_DELAY: u8 = 253;
 pub const USB_NONE: u8 = 255;
 pub const USB_LINE: u8 = 252;
+
+/// What else a kit depends on: the song's bar (its bits) and the ports of the MIDI pads' devices.
+pub(crate) type PadTimeKey = (u64, Vec<(String, Option<u8>)>);
 
 /// What the render thread is told.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -241,6 +247,8 @@ pub enum FromRender {
     Tap { pad: u8, velocity: u8, at: Option<u64> },
     /// A pad playing notes went down or up (1..=16), for its light.
     NotePad { pad: u8, down: bool },
+    /// A sample pad was hit (0..64, its bank counted), so the pad board can show it.
+    SamplePad(u8),
     /// Where the preview plays now (None: stopped).
     Playhead(Option<u64>),
     /// MAIN VOLUME is away from the level that plays and waits to be turned to it (that knob
@@ -248,6 +256,8 @@ pub enum FromRender {
     VolumeWaiting(Option<u8>),
     /// Sequencer parts the render loop no longer uses, to be freed off the audio thread.
     RetireParts(usize),
+    /// The slots the keys still sound (held notes, a held sustain pedal), when that changes.
+    Held(u64),
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -265,6 +275,12 @@ pub trait Hosts {
     /// `assign`, with extra environment for the host (a device's kind).
     fn assign_with(&mut self, slot: usize, plugin: &Path, state: &PluginState, _env: &[(String, String)]) {
         self.assign(slot, plugin, state)
+    }
+    /// `assign_with`, saying whether the host is light: an effect (an FX rack, a sound's own
+    /// chain, an effect plugin), not an instrument. Light hosts run beside the engine, so the big
+    /// cores are the instruments' (2026-12-13).
+    fn assign_as(&mut self, slot: usize, plugin: &Path, state: &PluginState, env: &[(String, String)], _light: bool) {
+        self.assign_with(slot, plugin, state, env)
     }
     fn release(&mut self, slot: usize);
     fn status(&self, slot: usize) -> SlotStatus;
@@ -286,6 +302,11 @@ pub trait Hosts {
     fn engine_stats(&self) -> Option<RawStats> {
         None
     }
+    /// The block's length and each slot's 99th-percentile time per block, µs: the cheap part
+    /// of `engine_stats`, looked at every second.
+    fn host_times(&self) -> Option<(u32, Vec<u32>)> {
+        self.engine_stats().map(|r| (r.period_us, r.slots.iter().map(|s| s.p99_us).collect()))
+    }
 }
 
 /// Seen 2026-12-08: browsing twelve presets of a large stage-keyboard plugin grew its host from about 570 MB to 1.2 GB
@@ -295,6 +316,9 @@ pub const TIDY_GROWTH_MB: u64 = 300;
 /// ...is restarted once it has not played the current step for this long (its tail is done)...
 pub const TIDY_QUIET: Duration = Duration::from_secs(15);
 /// ...looked at this often.
+/// How long a shared send's effect plugin the next step does not use rings out (a long reverb or
+/// delay) before its host stops. Ours (2026-12-14: send 3/4 tails were cut at a change).
+pub const BUS_TAIL: Duration = Duration::from_secs(12);
 const TIDY_EVERY: Duration = Duration::from_secs(5);
 
 /// Seen 2026-12-07: one such host takes about 480 MB with its first program and grows to
@@ -303,11 +327,24 @@ const TIDY_EVERY: Duration = Duration::from_secs(5);
 /// other plugins' instances. Seen: three devices leave about 0.7-0.9 GB. Ours: the song before is
 /// kept warm only with this much free...
 pub const WARM_NEEDS_MB: u64 = 800;
+/// After the guard let songs go, they are loaded again (`Brain::rewarm`) no sooner than this...
+pub const REWARM_AFTER: Duration = Duration::from_secs(60);
+/// ...doubled each time the guard lets songs go again on the same song, up to this (a song
+/// around that keeps running memory short would otherwise load and drop every minute).
+pub const REWARM_MAX: Duration = Duration::from_secs(16 * 60);
+/// ...and it looks this often.
+pub const REWARM_EVERY: Duration = Duration::from_secs(30);
 /// ...and below this, checked every tick, the warm songs are let go (the song before first).
 pub const LOW_MB: u64 = 350;
 /// A new sound first lets go of the warm songs, and is refused, when what it takes would leave
 /// less than this free (9 Dec: a flat 500 MB refused a 50 MB MeowSynth on the song being played with 395 MB free)...
 pub const FLOOR_MB: u64 = 150;
+/// A gapless second copy of a device starts only when this much stays free after it (and after
+/// the copies still loading). Seen 13 Dec: Domino's six second copies left about 250 MB and the
+/// OOM killer took a piano. A margin, not a share of the unit's memory: 8 GB units get more copies.
+pub const GAPLESS_MARGIN_MB: u64 = 600;
+/// A slot stopped for crash-looping is started again (`Brain::revive`) no more often than this.
+pub const REVIVE_EVERY: Duration = Duration::from_secs(30);
 /// ...what it takes being what a running instance of its plugin holds, or else this.
 pub const NEW_SOUND_MB: u64 = 150;
 
@@ -441,6 +478,7 @@ pub struct Brain {
     line_db: f32,
     limiter: bool,
     light: bool,
+    text_size: u8,
     /// Scenes in use (`sounds::Global::scenes`).
     scenes: bool,
     /// Simple mode (`sounds::Global::simple`) and the songs whose Play page shows their chords.
@@ -508,16 +546,33 @@ pub struct Brain {
     dropout_at: Option<Instant>,
     /// Blocks each slot's host has missed so far, as the render loop counts them.
     late: [u64; SLOTS],
+    /// Of those, the ones heard (`Engine::missed_heard`): what the warning and the screen count.
+    late_heard: [u64; SLOTS],
     /// Of those, the ones since `late_at`'s minute began, and when a host was last late.
     late_lately: [u64; SLOTS],
     late_at: Option<Instant>,
     late_who: String,
     /// The engine stats sheet, while it is open.
     stats_sheet: Option<stats::StatsSheet>,
+    /// The too-heavy watch (`stats::Heavy`).
+    heavy: stats::Heavy,
     /// What the current step plays (the render thread's mask).
     current_mask: u64,
     /// When each slot last played the current step.
     heard_at: HashMap<usize, Instant>,
+    /// The slots the keys still sound (`FromRender::Held`): kept in the mix by `quiet_idle`.
+    keys_held: u64,
+    /// When the memory guard last let songs go (`rewarm` waits a while after it).
+    short_at: Option<Instant>,
+    /// How often in a row the guard let songs go on the song `short_pos` (`rewarm` waits longer each time).
+    short_count: u32,
+    short_pos: Option<usize>,
+    rewarm_checked: Option<Instant>,
+    /// When each crash-looped slot was last started again (`revive`).
+    revived_at: HashMap<usize, Instant>,
+    /// Songs that share a device with a gapless neighbour for want of memory (`free_device`):
+    /// their change is not gapless.
+    gapless_shared: std::collections::HashSet<String>,
     /// Slots set to no level and no sends by `quiet_idle`, until a step plays them again.
     muted: u64,
     /// Each running host's lean size, MB: measured after it starts, before it is browsed.
@@ -564,6 +619,17 @@ pub struct Brain {
     /// The FX plugin hosts of each sound's slot, in its chain's order.
     /// Per sound slot, aligned with its `fx_plugins` (None: one that could not start).
     fx_hosts: HashMap<usize, Vec<Option<fxplugins::FxHost>>>,
+    /// The Sound page shows shared send `fx_bus`'s effects board (send 3 is 0) instead of the
+    /// selected sound's: `editing_fx` and `editing_rack` are that send's then.
+    fx_bus: Option<usize>,
+    /// The FX plugin hosts of each shared send, aligned with its `StepFx::bus_plugins`.
+    bus_hosts: Vec<Vec<Option<fxplugins::FxHost>>>,
+    /// Shared sends' FX plugin hosts the step no longer uses, ringing out their tails until the
+    /// time beside each (`BUS_TAIL`), then stopped (`end_tails`).
+    bus_tails: Vec<(fxplugins::FxHost, Instant)>,
+    /// The FX rack plugin's unit types (`fxunits::TYPES`, 0 Off) on each rack or own-chain slot,
+    /// as last read, for the boards.
+    unit_kinds: HashMap<usize, Vec<usize>>,
     /// Whose sound each device holds now: (song, step).
     device_owner: HashMap<usize, (String, String)>,
     /// Devices edited since they took their owner's sound: read back before they move on.
@@ -571,6 +637,9 @@ pub struct Brain {
     /// Devices whose host could not take their owner's sound yet (still loading): it is sent
     /// once the host is in (`poll_hosts`).
     device_pending: HashMap<usize, PluginState>,
+    /// When each slot was last heard above `HEARD_LEVEL` (`hold_meters`): a device still
+    /// sounding keeps its sound (`gapless`).
+    sounded: Vec<Option<Instant>>,
     load_pct: u32,
     /// The song the Perform Q-Links were last read in (Keep value works within a song).
     perform_song: Option<usize>,
@@ -669,7 +738,12 @@ pub struct Brain {
     /// kit (with whether it was the chop kit).
     pad_role: crate::pads::PadRole,
     pad_role_sent: bool,
-    kit_sent: Option<(Vec<rig::samples::PadAssign>, bool)>,
+    kit_sent: Option<(Vec<rig::samples::PadAssign>, bool, PadTimeKey)>,
+    /// The sample pads playing and waiting for their boundary (a bit per pad), the bank the pads
+    /// show, and whether waiting pads are lit in this half of their blink.
+    pad_state: ([u64; 2], u8, bool),
+    /// The pad the pad board shows (0..64).
+    board_selected: u8,
     /// MIDI devices, the aux keyboard and the MIDI out layers (`midi`).
     midi: midi::MidiState,
 }
@@ -729,6 +803,7 @@ impl Brain {
             line_db: global.line_db,
             limiter: global.limiter,
             light: global.light,
+            text_size: global.text_size.min(2),
             scenes: global.scenes,
             simple: global.simple,
             notes_songs: global.notes_songs.clone(),
@@ -766,12 +841,21 @@ impl Brain {
             dropouts: 0,
             dropout_at: None,
             late: [0; SLOTS],
+            late_heard: [0; SLOTS],
             late_lately: [0; SLOTS],
             late_at: None,
             late_who: String::new(),
             stats_sheet: None,
+            heavy: stats::Heavy::default(),
             current_mask: 0,
             heard_at: HashMap::new(),
+            keys_held: 0,
+            short_at: None,
+            short_count: 0,
+            short_pos: None,
+            rewarm_checked: None,
+            revived_at: HashMap::new(),
+            gapless_shared: Default::default(),
             muted: 0,
             rss_base: HashMap::new(),
             tidy_checked: None,
@@ -797,9 +881,14 @@ impl Brain {
             editing_insert: false,
             editing_fx: None,
             fx_hosts: HashMap::new(),
+            fx_bus: None,
+            bus_hosts: Vec::new(),
+            bus_tails: Vec::new(),
+            unit_kinds: HashMap::new(),
             device_owner: HashMap::new(),
             device_dirty: std::collections::HashSet::new(),
             device_pending: HashMap::new(),
+            sounded: vec![None; SLOTS],
             load_pct: 0,
             perform_song: None,
             learning_cc: false,
@@ -857,6 +946,8 @@ impl Brain {
             pad_role: crate::pads::PadRole::Steps,
             pad_role_sent: false,
             kit_sent: None,
+            pad_state: ([0; 2], 0, false),
+            board_selected: 0,
             midi: midi::MidiState::new(&global),
         }
     }
@@ -936,7 +1027,7 @@ impl Brain {
         let layer = &layer;
         // A sound heard only through the racks (a layer whose effects a rack runs) plays dry
         // when none of the racks it sends to runs, instead of going silent.
-        let racks_only = layer.racks_only && layer.rack_sends.iter().take(self.rack_slot.len()).any(|&g| g > 0.0);
+        let racks_only = layer.racks_only && layer.rack_sends.iter().enumerate().any(|(r, &g)| g > 0.0 && self.bus_live(r));
         o.render(ToRender::Trim { slot: s as u8, gain: layer.expression_gain(self.expression) });
         o.render(ToRender::Input { slot: s as u8, bus: self.audio_bus(layer) });
         // The stages after the sound, each taking the one before as its audio in: its own chain
@@ -1084,6 +1175,8 @@ impl Brain {
         }
         match self.editing_rack {
             Some(r) => self.rack_slot.get(r).copied(),
+            // A shared send's board with no pedal picked: nothing (not the sound behind it).
+            None if self.fx_bus.is_some() => None,
             None => self.layer_slot(),
         }
     }
@@ -1102,6 +1195,7 @@ impl Brain {
             self.scratch_end(h, o); // so is the scratch step's
         }
         let song_changed = p.song != self.pos.song;
+        let cut = song_changed && p != self.pos && !self.gapless_between(self.pos.song, p.song);
         if p != self.pos {
             self.scene_ii = false;
             self.solo.clear();
@@ -1113,13 +1207,7 @@ impl Brain {
             }
         }
         self.pos = p;
-        // Warm: the song before (its tails ring out, going back is instant), this one and the next.
-        let keep: Vec<String> = [p.song.checked_sub(1), Some(p.song), Some(p.song + 1)]
-            .iter()
-            .flatten()
-            .filter_map(|&i| self.set.song(i))
-            .map(|s| s.song_id.clone())
-            .collect();
+        let keep = self.warm_songs(p);
         // The new step plays first. Writing the songs that leave (reading every sound back, an
         // fsync) and loading the next one wait until it does, so they never hold up a change
         // inside the warm songs. Only a jump to a song not held yet frees and loads first, so it
@@ -1131,6 +1219,9 @@ impl Brain {
         if !here_held {
             self.hold_around(p, &keep, h, o);
         }
+        if cut {
+            self.cut_held(o); // Gapless off: the notes held end before the new sound plays
+        }
         if song_changed {
             self.selected = 0;
         }
@@ -1139,6 +1230,7 @@ impl Brain {
             self.hold_around(p, &keep, h, o);
         }
         self.quiet_idle(o, Instant::now()); // what was just loaded ahead is not heard
+        self.ready_ahead(h, Instant::now());
     }
 
     /// The current step's slots and their own chains.
@@ -1154,7 +1246,29 @@ impl Brain {
                 }
             }
         }
+        for x in self.bus_hosts.iter().flatten().flatten().chain(self.bus_tails.iter().map(|(x, _)| x)) {
+            m |= 1 << x.slot;
+        }
         m
+    }
+
+    /// Takes every sound the step does not play off the mix now, tails included (PANIC, ERASE).
+    pub(super) fn quiet_left(&mut self, o: &mut dyn Out) {
+        self.keys_held = 0; // the panic let every key go
+        // Send tails too: silent now, stopped at the next `end_tails`.
+        let at = Instant::now();
+        for (x, until) in &mut self.bus_tails {
+            o.render(ToRender::Gain { slot: x.slot as u8, gain: 0.0 });
+            o.render(ToRender::Sends { slot: x.slot as u8, sends: [0.0; SENDS] });
+            *until = at;
+        }
+        let far = Instant::now() + TIDY_QUIET;
+        for s in 0..SLOTS {
+            if self.playing_mask() & (1 << s) == 0 {
+                self.heard_at.remove(&s);
+            }
+        }
+        self.quiet_idle(o, far);
     }
 
     /// Mutes the sounds no step plays: those loaded ahead for the songs around, at once, and
@@ -1167,7 +1281,12 @@ impl Brain {
         let keep = self.playing_mask();
         for s in 0..SLOTS {
             let bit = 1u64 << s;
-            if keep & bit != 0 || self.muted & bit != 0 || !self.used[s] || self.is_rack(s) {
+            if keep & bit != 0 || self.muted & bit != 0 || !self.used[s] || self.is_rack(s) || self.is_bus_host(s) {
+                continue;
+            }
+            if self.keys_held & bit != 0 {
+                // Held over a song change: it rings for as long as it is held, then its tail.
+                self.heard_at.insert(s, now);
                 continue;
             }
             if self.heard_at.get(&s).is_some_and(|t| now.saturating_duration_since(*t) < TIDY_QUIET) {
@@ -1180,6 +1299,7 @@ impl Brain {
     }
 
     fn load_song(&mut self, song: &Song, h: &mut dyn Hosts) {
+        self.gapless_shared.remove(&song.song_id); // found again as it loads
         let kept = self.unsaved.remove(&song.song_id);
         let edited = kept.is_some();
         let sounds = match kept.map(Ok).unwrap_or_else(|| sounds::load(&self.paths.sounds, &song.song_id, &song.title)) {
@@ -1206,7 +1326,7 @@ impl Brain {
                 if self.devtab.kind(&plugin).is_some() {
                     let taken: Vec<Layer> = st.layers[..i].to_vec();
                     let state = st.layers[i].state.clone();
-                    st.layers[i].device = match self.free_device(&plugin, &state, &taken, h) {
+                    st.layers[i].device = match self.free_device(&plugin, &state, &taken, &song.song_id, h) {
                         Ok(d) => {
                             self.claimed.extend(d.map(usize::from));
                             d
@@ -1292,17 +1412,23 @@ impl Brain {
         if let Some(r) = self.editing_rack {
             return self.rack_slot.get(r).copied();
         }
+        if self.fx_bus.is_some() {
+            return None;
+        }
         let s = self.layer_slot()?;
         if self.is_device(s) {
             self.device_dirty.insert(s);
             return Some(s);
         }
-        self.shapes.remove(&s); // about to change
+        let known = self.shapes.remove(&s); // about to change
         if self.refs(s) <= 1 {
             return Some(s);
         }
         let mut layer = self.cur_layers()?.0.get(self.selected)?.clone();
-        if let Some(Resp::State { state }) = h.call(s, Req::GetState) {
+        if known.as_ref().is_some_and(|(p, st)| *p == layer.plugin && *st == layer.state) {
+            // Plays the layer's sound as given: not asked, as a plugin still loading may answer
+            // with another (`capture`).
+        } else if let Some(Resp::State { state }) = h.call(s, Req::GetState) {
             layer.state = state;
         }
         let shape = (layer.plugin.clone(), layer.state.clone());
@@ -1312,14 +1438,16 @@ impl Brain {
         if let Some(v) = self.loaded.get_mut(&g).and_then(|l| l.slots.get_mut(&src)) {
             v[sel] = own;
         }
-        self.shapes.remove(&own);
         self.edited();
         let page = (self.section, self.page);
         self.apply(h, o); // plays the copy now
         (self.section, self.page) = page;
         if h.status(own) == SlotStatus::Ok {
+            self.shapes.remove(&own); // about to change
             Some(own)
         } else {
+            // Holds the copied sound until an edit lands (then the next `edit_slot` clears it), so a
+            // save meanwhile writes that, not what the copy answers while it loads.
             self.message = format!("{}: this step gets its own copy, a moment", layer.name);
             None
         }
@@ -1362,6 +1490,7 @@ impl Brain {
         o.render(ToRender::Current(mask | out_mask));
         o.render(ToRender::UsbStrips(self.usb_strips()));
         self.give_racks(h);
+        self.give_bus_plugins(h, o);
         // A step's sounds start from where the wheel, the pedal and its Q-Links are now.
         self.apply_morphs_of(true, h);
         self.render_fx(o);
@@ -1465,6 +1594,7 @@ impl Brain {
                 let values: Vec<f32> = params.iter().map(|p| p.value).collect();
                 if values.len() == fxunits::UNITS * fxunits::PER_UNIT {
                     self.chain_types = fxunits::unit_types(&values);
+                    self.unit_kinds.insert(s, self.chain_types.clone());
                 }
             }
         }
@@ -1510,7 +1640,7 @@ impl Brain {
     /// The plugin the Sound page edits now: the selected sound's, or a rack's.
     fn sel_plugin(&self) -> Option<String> {
         if let Some(i) = self.editing_fx {
-            return self.sel_layer().and_then(|l| l.fx_plugins.get(i)).map(|p| p.plugin.clone());
+            return self.board_plugins().get(i).map(|p| p.plugin.clone());
         }
         if self.editing_rack.is_some() || self.editing_insert {
             return self.devtab.rack_name().map(str::to_string);
@@ -1531,6 +1661,9 @@ impl Brain {
         }
         let devs: Vec<usize> = self.cur_layers().map(|(_, s)| s.iter().copied().filter(|&s| self.is_device(s)).collect()).unwrap_or_default();
         self.device_dirty.extend(devs);
+        if let Some(k) = self.heavy_key() {
+            self.heavy.forget(&k); // measured again as it is now
+        }
         if let Some(g) = self.song().map(|s| s.song_id.clone()) {
             if let Some(l) = self.loaded.get_mut(&g) {
                 l.edited = true;
@@ -1559,6 +1692,7 @@ impl Brain {
 
     /// Every ~10 ms: writes edits that have rested long enough.
     pub fn tick(&mut self, h: &mut dyn Hosts, now: Instant) {
+        self.ready_ahead(h, now);
         if self.power.tick(now) == crate::power::Step::Closed {
             self.changed = true;
         }
@@ -1588,6 +1722,9 @@ impl Brain {
             let before = self.loaded.len();
             self.free_memory(LOW_MB, h);
             if self.loaded.len() < before {
+                self.short_at = Some(now);
+                self.short_count = if self.short_pos == Some(self.pos.song) { self.short_count.saturating_add(1) } else { 1 };
+                self.short_pos = Some(self.pos.song);
                 self.message = "Memory low: songs around this one let go".into();
                 self.changed = true;
             }
@@ -1656,11 +1793,13 @@ impl Brain {
 
     fn select(&mut self, layer: usize, h: &mut dyn Hosts, o: &mut dyn Out) {
         let n = self.cur_layers().map_or(0, |(l, _)| l.len());
-        if layer < n {
+        // From a shared send's board, back to the sounds even when the step has none.
+        if layer < n || self.fx_bus.is_some() {
             self.editing_rack = None;
             self.editing_insert = false;
             self.editing_fx = None;
-            self.selected = layer;
+            self.fx_bus = None;
+            self.selected = layer.min(n.saturating_sub(1));
             self.page = 0;
             self.presets.clear();
             self.refresh(h);
@@ -1733,6 +1872,17 @@ impl Brain {
                     self.names.insert(s, program_name);
                     self.changed = true;
                 }
+            }
+        }
+        // A sound's own chain started by a step: what its units are, once its host runs.
+        let unread: Vec<usize> = self
+            .cur_layers()
+            .map(|(_, slots)| slots.iter().filter_map(|s| self.inserts.get(s)).map(|&(r, _)| r).filter(|r| !self.unit_kinds.contains_key(r)).collect())
+            .unwrap_or_default();
+        for r in unread {
+            if h.status(r) == SlotStatus::Ok {
+                self.read_insert_name(r, h);
+                self.changed = true;
             }
         }
         if !self.racks_read && !self.rack_slot.is_empty() && self.rack_slot.iter().all(|&s| h.status(s) == SlotStatus::Ok) {

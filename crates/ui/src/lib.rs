@@ -15,6 +15,7 @@ pub mod enginestats;
 pub mod help;
 pub mod library;
 pub mod setups;
+pub mod shortcuts;
 pub mod panel;
 pub mod s4;
 pub mod s4draw;
@@ -248,17 +249,24 @@ fn row(r: &view::Row) -> Row {
         current: r.current,
         done: r.done,
         kinds: slint::ModelRc::new(slint::VecModel::from(r.kinds.clone())),
+        not_gapless: r.not_gapless,
+        col: 0,
+        gy: 0.0,
     }
 }
 
 /// `keep` for setlist rows: a row whose step kinds are unchanged keeps its old `kinds` model,
 /// since Slint compares models by pointer and a new one would make every row count as changed
 /// (and be redrawn) on each view.
-fn keep_rows<'a>(current: ModelRc<Row>, rows: impl Iterator<Item = &'a view::Row>) -> ModelRc<Row> {
+/// `at` places the rows in the Perform song grid (column, y); empty for the other lists.
+fn keep_rows<'a>(current: ModelRc<Row>, rows: impl Iterator<Item = &'a view::Row>, at: &[(usize, f32)]) -> ModelRc<Row> {
     let new: Vec<Row> = rows
         .enumerate()
         .map(|(i, r)| {
             let mut row = row(r);
+            if let Some((col, y)) = at.get(i) {
+                (row.col, row.gy) = (*col as i32, *y);
+            }
             if let Some(old) = current.row_data(i) {
                 if old.kinds.iter().eq(r.kinds.iter().copied()) {
                     row.kinds = old.kinds;
@@ -293,29 +301,35 @@ pub fn apply(app: &App, stage: &Stage) {
     app.set_next_is_song(v.next_is_song);
     app.set_at_end(v.at_end);
     app.set_next_song(s(&v.next_song));
-    let steps: Vec<StepCell> = v
-        .steps
-        .iter()
-        .map(|c| StepCell {
-            label: s(&c.label),
-            kind: c.kind,
-            state: match c.state {
-                view::StepState::Past => 0,
-                view::StepState::Current => 1,
-                view::StepState::Upcoming => 2,
-            },
-        })
-        .collect();
-    app.set_steps(keep(app.get_steps(), steps));
+    let cells = |cells: &[view::StepCell]| -> Vec<StepCell> {
+        cells
+            .iter()
+            .map(|c| StepCell {
+                label: s(&c.label),
+                kind: c.kind,
+                state: match c.state {
+                    view::StepState::Past => 0,
+                    view::StepState::Current => 1,
+                    view::StepState::Upcoming => 2,
+                },
+                song: c.song.map_or(-1, |i| i as i32),
+                step: c.step as i32,
+            })
+            .collect()
+    };
+    app.set_steps(keep(app.get_steps(), cells(&v.steps)));
+    app.set_strip(keep(app.get_strip(), cells(&v.strip)));
+    app.set_medley_line(s(&v.medley_line));
+    app.set_medley_no(v.medley_no as i32);
 
     let knobs = has_perform_knobs(stage);
     app.set_show_perform_knobs(knobs);
-    let lift = if v.steps.len() <= 1 { CHORD_LIFT_ONE_STEP } else { CHORD_LIFT };
+    let lift = if v.strip.len() <= 1 { CHORD_LIFT_ONE_STEP } else { CHORD_LIFT };
     let lay = chords::layout(&v.chords, CHORD_W, if knobs { CHORD_H_WITH_KNOBS } else { CHORD_H } + lift);
     let items = chord_items(&lay, &v.cur_name);
     app.set_chords(keep(app.get_chords(), items));
     app.set_chords_cut(lay.cut);
-    app.set_coming(keep_rows(app.get_coming(), v.coming.iter()));
+    app.set_coming(keep_rows(app.get_coming(), v.coming.iter(), &[]));
     // Play (simple mode): the chords over the whole left column, under the steps strip when the
     // song has more than one step; the next song, and whether a break comes first.
     let play_h = if v.steps.len() > 1 { PLAY_CHORD_H_STEPS } else { PLAY_CHORD_H };
@@ -325,13 +339,27 @@ pub fn apply(app: &App, stage: &Stage) {
     let (title, detail) = next_song_line(&v.coming);
     app.set_play_next_title(s(&title));
     app.set_play_next_detail(s(&detail));
+    let not_gapless: &[usize] = stage.sound.as_ref().map_or(&[], |v| &v.not_gapless);
+    app.set_play_next_not_gapless(not_gapless.contains(&(stage.pos.song + 1)));
 
-    let rows = view::setlist_rows(&stage.set, stage.pos);
+    let mut rows = view::setlist_rows(&stage.set, stage.pos);
+    view::mark_not_gapless(&mut rows, not_gapless);
     app.set_current_row(rows.iter().position(|r| r.current).unwrap_or(0) as i32);
-    app.set_rows(keep_rows(app.get_rows(), rows.iter()));
-    let songs: Vec<&view::Row> = rows.iter().filter(|r| r.kind == view::RowKind::Song).collect();
+    app.set_rows(keep_rows(app.get_rows(), rows.iter(), &[]));
+    let songs: Vec<view::Row> = rows.iter().filter(|r| r.kind == view::RowKind::Song).cloned().collect();
     app.set_current_song(songs.iter().position(|r| r.current).unwrap_or(0) as i32);
-    app.set_songs(keep_rows(app.get_songs(), songs.into_iter()));
+    let grid = view::song_grid(&songs);
+    app.set_songs(keep_rows(app.get_songs(), songs.iter(), &grid.tiles));
+    let bands: Vec<MedleyBand> = grid
+        .bands
+        .iter()
+        .map(|b| MedleyBand { col: b.col as i32, cols: b.cols as i32, y: b.y, name: s(&b.name), current: b.current })
+        .collect();
+    app.set_medley_bands(keep(app.get_medley_bands(), bands));
+    app.set_add_col(grid.add.0 as i32);
+    app.set_add_y(grid.add.1);
+    app.set_grid_h(grid.height);
+    app.set_current_song_y(grid.current_y);
 
     app.set_set_name(s(&stage.set.name));
     app.set_set_detail(s(&stage.set_detail()));
@@ -426,7 +454,7 @@ pub fn play_extras(v: &rig::proto::View) -> Vec<String> {
 pub fn screen_name(shown: i32, simple: bool) -> &'static str {
     match shown {
         0 if simple => "play",
-        p => ["perform", "setlist", "sound", "mixer", "samples", "chop", "clean", "send"].get(p as usize).copied().unwrap_or("perform"),
+        p => ["perform", "setlist", "sound", "mixer", "samples", "chop", "clean", "send", "padboard"].get(p as usize).copied().unwrap_or("perform"),
     }
 }
 
@@ -537,6 +565,87 @@ fn apply_play(app: &App, v: &rig::proto::View) {
     if v.touched != 0 && !v.layers.is_empty() && (new_touch || turned) {
         app.set_play_open(true);
     }
+}
+
+/// A pedal of an effects board as the screen draws it: a unit in its family's colour, a
+/// plugin in the colour of the family its name says (a reverb, a delay...), else the rack's.
+fn pedal_item(p: &rig::proto::PedalView) -> PedalItem {
+    use rig::fxunits::{FAMILIES, TYPES};
+    let fam = if p.unit >= 0 {
+        TYPES[(p.kind as usize).min(TYPES.len() - 1)].family as usize
+    } else {
+        plugin_family(&p.name)
+    };
+    let f = FAMILIES[fam.min(FAMILIES.len() - 1)];
+    let (icon, tone) = if fam == 0 { ("fx", [127, 61, 24]) } else { (f.icon, f.rgb) };
+    PedalItem {
+        unit: p.unit,
+        plugin: p.plugin,
+        name: s(&p.name),
+        maker: s(&p.maker),
+        icon: s(icon),
+        color: rgb(sound::pad_to_screen(tone)),
+        on: p.on,
+        selected: p.selected,
+        panel: p.panel,
+    }
+}
+
+/// The FX family (`fxunits::FAMILIES`) an effect plugin's name says it is in, 0 when it says none.
+pub fn plugin_family(name: &str) -> usize {
+    // Whole words that start with a keyword: "Compressor" is a comp, "Champ" is no amp.
+    let n = name.to_lowercase();
+    let words: Vec<&str> = n.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let has = |keys: &[&str]| words.iter().any(|w| keys.iter().any(|k| w.starts_with(k)));
+    // Delays before reverbs: a "Space Echo" is a delay.
+    if has(&["delay", "echo"]) {
+        2
+    } else if has(&["reverb", "hall", "plate", "room", "verb", "space"]) {
+        1
+    } else if has(&["chorus", "phaser", "flang", "ensemble", "vibe"]) {
+        3
+    } else if has(&["trem", "wah", "wobble", "autopan", "pan"]) {
+        4
+    } else if has(&["amp", "drive", "overdrive", "dist", "fuzz", "rodent", "crunch", "tube"]) {
+        5
+    } else if has(&["comp", "limit", "fet", "dynamic"]) {
+        6
+    } else if has(&["eq", "filter"]) {
+        7
+    } else if has(&["rotary", "leslie"]) {
+        8
+    } else {
+        0
+    }
+}
+
+/// The effects board the Sound page shows (a sound's or a shared send's), and the shared sends
+/// for the FX page.
+fn apply_pedal_board(app: &App, v: &rig::proto::View) {
+    let pedals: Vec<PedalItem> = v.fx_pedals.iter().map(pedal_item).collect();
+    let plugins = v.fx_pedals.iter().filter(|p| p.plugin >= 0).count();
+    let units = v.fx_pedals.iter().filter(|p| p.unit >= 0).count();
+    let rack_here = v.has_rack_plugin && v.board_bus.is_none_or(|r| r < v.racks.len());
+    app.set_board_add_plugin(plugins < rig::sounds::MAX_FX_PLUGINS);
+    app.set_board_add_unit(rack_here && units < rig::fxunits::UNITS);
+    app.set_board_bus(v.board_bus.map_or(-1, |r| r as i32));
+    app.set_board_pick(v.fx_pedals.iter().position(|p| p.selected).map_or(-1, |i| i as i32));
+    app.set_pedal_board(keep(app.get_pedal_board(), pedals));
+    let buses: Vec<BusItem> = v
+        .buses
+        .iter()
+        .map(|b| {
+            let pedals: Vec<PedalItem> = b.pedals.iter().map(pedal_item).collect();
+            let on: Vec<&str> = b.pedals.iter().filter(|p| p.on).map(|p| p.name.as_str()).collect();
+            BusItem {
+                name: s(&if on.is_empty() { "Empty".to_string() } else { on.join(" · ") }),
+                live: !on.is_empty(),
+                pedals: std::rc::Rc::new(slint::VecModel::from(pedals)).into(),
+                return_db: b.return_db,
+            }
+        })
+        .collect();
+    app.set_buses(keep(app.get_buses(), buses));
 }
 
 /// The chain the Sound page edits, as a pedalboard: the units in use, the unit a new one goes
@@ -654,19 +763,40 @@ pub fn apply_sound(app: &App, v: Option<&rig::proto::View>) {
             color: rgb(sound::layer_rgb(i)),
             selected: i == v.selected && v.editing_rack.is_none(),
             morphs: s(&sound::morph_badge(&l.morphs)),
+            aux: l.aux,
         })
         .collect();
     let sel = v.layers.get(v.selected);
     app.set_layers(keep(app.get_layers(), layers));
+    // A board's zones keep their model while they don't change, so the glimpse isn't redrawn
+    // with every view.
+    let old_boards = app.get_boards();
+    let mut before = 0;
+    let boards: Vec<BoardItem> = sound::boards(v)
+        .into_iter()
+        .enumerate()
+        .map(|(n, b)| {
+            let whites = b.whites() as i32;
+            let zones: Vec<ZoneBar> = b.zones.iter().map(|&(from, to, i)| ZoneBar { from, to, color: rgb(sound::layer_rgb(i)) }).collect();
+            let zones = match old_boards.row_data(n) {
+                Some(o) if o.zones.iter().eq(zones.iter().cloned()) => o.zones,
+                _ => ModelRc::new(VecModel::from(zones)),
+            };
+            let item = BoardItem { label: s(&b.label), lo: b.lo as i32, count: (b.hi - b.lo) as i32 + 1, whites, before, zones };
+            before += whites;
+            item
+        })
+        .collect();
+    app.set_boards(keep(app.get_boards(), boards));
     app.set_selected(v.selected.min(v.layers.len().saturating_sub(1)) as i32);
     let sound_name = sel.map(layer_title).unwrap_or_default();
-    let fx_name = v.editing_fx.and_then(|i| sel.and_then(|l| l.fx_plugins.get(i))).map(|p| sound::plugin_names(&p.plugin).0);
-    match v.editing_rack {
-        _ if fx_name.is_some() => app.set_plugin_name(s(fx_name.as_deref().unwrap_or(""))),
-        _ if v.editing_insert => app.set_plugin_name(s(&format!("{sound_name} FX"))),
-        Some(r) => app.set_plugin_name(s(&format!("FX Rack {}", r + 1))),
+    // The effects boards keep the sound's (or the send's) name on top: the pedal edited is
+    // named on the board (2026-12-13).
+    match v.board_bus {
+        Some(r) => app.set_plugin_name(s(&format!("Send {}", r + 3))),
         None => app.set_plugin_name(s(&sound_name)),
     }
+    apply_pedal_board(app, v);
     app.set_has_insert(sel.is_some_and(|l| l.insert.is_some()));
     app.set_insert_text(s(sel.and_then(|l| l.insert.as_deref()).unwrap_or("")));
     app.set_editing_insert(v.editing_insert);
@@ -713,6 +843,7 @@ pub fn apply_sound(app: &App, v: Option<&rig::proto::View>) {
     let pass: Vec<bool> = mo.map(|m| m.pass.clone()).unwrap_or_default();
     app.set_midi_pass(keep(app.get_midi_pass(), pass));
     app.set_song_transpose(v.song_transpose as i32);
+    app.set_song_gapless(!v.song_gapless_off);
     app.set_expression_cc(v.expression_cc as i32);
     app.set_expression_pos(v.expression);
     app.set_expression_learning(v.expression_learning);
@@ -786,7 +917,15 @@ pub fn apply_sound(app: &App, v: Option<&rig::proto::View>) {
     let morphs: Vec<MorphItem> = v
         .morphs
         .iter()
-        .map(|m| MorphItem { index: m.index as i32, source: s(&sound::source_tag(&m.source)), name: s(&m.name), range: s(&format!("{:.0} → {:.0}", m.from * 100.0, m.to * 100.0)) })
+        .map(|m| MorphItem {
+            index: m.index as i32,
+            source: s(&sound::source_tag(&m.source)),
+            name: s(&m.name),
+            range: s(&format!("{:.0} → {:.0}", m.from * 100.0, m.to * 100.0)),
+            src: s(&m.source),
+            from: m.from,
+            to: m.to,
+        })
         .collect();
     app.set_morphs(keep(app.get_morphs(), morphs));
     // A MIDI controller being learned, or learned, lights MIDI.
@@ -875,6 +1014,7 @@ pub fn apply_sound(app: &App, v: Option<&rig::proto::View>) {
     app.set_out_meter(sound::meter(v.out_peak));
     app.set_limiter_on(v.limiter);
     app.global::<Palette>().set_light(v.light);
+    app.global::<Type>().set_size(i32::from(v.text_size.min(2)));
     app.set_help_key(!v.hide_help);
     app.set_learning_cc(v.learning_cc);
     app.set_pedals(keep(app.get_pedals(), v.pedals.iter().map(|p| s(p)).collect::<Vec<_>>()));
@@ -917,6 +1057,41 @@ pub fn apply_sound(app: &App, v: Option<&rig::proto::View>) {
     apply_s4(app, v);
     apply_mixer(app, v);
     apply_samples(app, v);
+    apply_board(app, v);
+}
+
+/// The pad board (ui/samples.slint, PADS): all 64 pads, the picked pad and its settings. A new
+/// pick shows its bank.
+fn apply_board(app: &App, v: &rig::proto::View) {
+    let Some(b) = v.board.as_ref() else { return };
+    let s = |t: &str| SharedString::from(t);
+    let mut pads = vec![BoardPadItem::default(); rig::samples::PADS as usize];
+    for p in &b.pads {
+        if let Some(it) = pads.get_mut(p.pad as usize) {
+            *it = BoardPadItem { label: s(&p.label), midi: p.midi, looping: p.looping, follows: p.follows, step: p.step, playing: false, waiting: false };
+        }
+    }
+    for (i, it) in pads.iter_mut().enumerate() {
+        it.playing = b.playing >> i & 1 == 1;
+        it.waiting = b.waiting >> i & 1 == 1 && !it.playing;
+    }
+    app.set_board_pads(keep(app.get_board_pads(), pads));
+    let fields: Vec<BoardFieldItem> = b
+        .rows
+        .iter()
+        .enumerate()
+        .flat_map(|(r, row)| row.iter().enumerate().map(move |(c, f)| (r, c, f)))
+        .map(|(r, c, f)| BoardFieldItem { key: s(&f.key), label: s(&f.label), value: s(&f.value), row: r as i32, col: c as i32 })
+        .collect();
+    app.set_board_fields(keep(app.get_board_fields(), fields));
+    let info = BoardInfo { selected: b.selected as i32, kind: s(&b.kind), title: s(&b.title), detail: s(&b.detail), place: s(&b.place) };
+    let old = app.get_board();
+    if old.selected != info.selected {
+        app.set_board_bank(info.selected / 16);
+    }
+    if old != info {
+        app.set_board(info);
+    }
 }
 
 /// The sample screens (ui/samples.slint): the view, the waveform and the playhead.
@@ -1135,6 +1310,7 @@ fn apply_s4(app: &App, v: &rig::proto::View) {
         slint::ModelRc::new(slint::VecModel::from(v.iter().map(opt).collect::<Vec<_>>()))
     };
     app.set_s4_kind(s(&l.look));
+    app.set_s4_device(s(&p.kind.to_lowercase()));
     app.set_s4_title(s(&l.title));
     app.set_s4_playing(s(&p.playing));
     app.set_s4_status(s(&p.status));
@@ -1352,7 +1528,9 @@ pub fn s4_drawbar_pull(x: f32, y: f32) -> Option<(i32, f32)> {
 /// The selected sound's panel: drawn again only when its page or values changed.
 fn apply_panel(app: &App, v: &rig::proto::View) {
     let sel = v.layers.get(v.selected);
-    app.set_panel_available(v.editing_rack.is_none() && !v.editing_insert && v.editing_fx.is_none() && sel.is_some_and(|l| l.panel));
+    // An effect plugin's panel too, where it has one (2026-12-13: "no way to open an fx VST").
+    let fx_panel = v.editing_fx.is_some() && v.fx_pedals.iter().any(|p| p.selected && p.plugin >= 0 && p.panel);
+    app.set_panel_available(fx_panel || (v.editing_rack.is_none() && !v.editing_insert && v.editing_fx.is_none() && v.board_bus.is_none() && sel.is_some_and(|l| l.panel)));
     let Some(p) = &v.panel else {
         app.set_panel_open(false);
         PANEL_LAST.with(|l| *l.borrow_mut() = None);
@@ -1522,6 +1700,8 @@ fn apply_mixer(app: &App, v: &rig::proto::View) {
                 clip: st.level.clip,
                 send_r: st.sends[0],
                 send_d: st.sends[1],
+                send_3: st.sends[2],
+                send_4: st.sends[3],
                 in_ii: st.in_ii,
                 in_i: st.in_i,
                 solo: st.solo,
@@ -1658,6 +1838,31 @@ pub fn render_extra(stage: &Stage, page: Page, extra: impl Fn(&App) + 'static) -
 
 thread_local! {
     static EXTRA: RefCell<Option<Box<dyn Fn(&App)>>> = RefCell::new(None);
+    static THEN: RefCell<Option<Box<dyn Fn(&App, &slint::Window)>>> = RefCell::new(None);
+}
+
+/// Renders a page with `extra` set on the app, then `then` done after a first frame (a sheet's
+/// elements exist by then): a drag or a turn of the wheel on what shows.
+pub fn render_then(stage: &Stage, page: Page, extra: impl Fn(&App) + 'static, then: impl Fn(&App, &slint::Window) + 'static) -> Result<Snapshot, PlatformError> {
+    EXTRA.with(|e| *e.borrow_mut() = Some(Box::new(extra)));
+    THEN.with(|e| *e.borrow_mut() = Some(Box::new(then)));
+    let r = render_with(stage, page, RenderingRotation::NoRotation, None);
+    EXTRA.with(|e| *e.borrow_mut() = None);
+    THEN.with(|e| *e.borrow_mut() = None);
+    r
+}
+
+/// A finger dragged on the window from one point to another, in small moves, and held there.
+pub fn drag(window: &slint::Window, from: (f32, f32), to: (f32, f32)) {
+    use slint::platform::{PointerEventButton, WindowEvent};
+    let at = |t: f32| slint::LogicalPosition::new(from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+    window.dispatch_event(WindowEvent::PointerMoved { position: at(0.0) });
+    window.dispatch_event(WindowEvent::PointerPressed { position: at(0.0), button: PointerEventButton::Left });
+    for i in 1..=20 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        slint::platform::update_timers_and_animations();
+        window.dispatch_event(WindowEvent::PointerMoved { position: at(i as f32 / 20.0) });
+    }
 }
 
 /// Wires the typed Slint command callbacks so runtime strings (MIDI device names, sample ids,
@@ -1725,6 +1930,10 @@ fn render_with(
     let window = WINDOW.with(|cell| cell.borrow().clone()).ok_or(PlatformError::NoPlatform)?;
     window.set_size(PhysicalSize::new(LANDSCAPE_W, LANDSCAPE_H));
     apply(&app, stage);
+    // SHOTS_TEXT=1 or 2: the shots at a larger text size (Settings > TEXT), whatever the view says.
+    if let Some(t) = std::env::var("SHOTS_TEXT").ok().and_then(|t| t.parse::<i32>().ok()) {
+        app.global::<Type>().set_size(t.clamp(0, 2));
+    }
     set_page(&app, page);
     EXTRA.with(|e| {
         if let Some(f) = e.borrow().as_ref() {
@@ -1732,6 +1941,20 @@ fn render_with(
         }
     });
     app.show()?;
+    if THEN.with(|t| t.borrow().is_some()) {
+        window.draw_if_needed(|renderer| {
+            let mut scratch = vec![Rgb8Pixel::new(0, 0, 0); (LANDSCAPE_W * LANDSCAPE_H) as usize];
+            renderer.render(&mut scratch, LANDSCAPE_W as usize);
+        });
+        THEN.with(|t| {
+            if let Some(f) = t.borrow().as_ref() {
+                f(&app, &window);
+            }
+        });
+        // Let what moved settle.
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        slint::platform::update_timers_and_animations();
+    }
     if let Some((x, y)) = press {
         use slint::platform::{PointerEventButton, WindowEvent};
         // Lay the window out once (a first frame) so the press finds its target.
@@ -2014,6 +2237,25 @@ mod chart_tests {
         assert!(!section_is_current("Verse", "Verse Two"));
         assert!(!section_is_current("Intro", "Verse"));
         assert!(!section_is_current("", "Verse"));
+    }
+}
+
+#[cfg(test)]
+mod pedal_tests {
+    use super::plugin_family;
+
+    #[test]
+    fn a_plugins_pedal_colour_comes_from_whole_words_of_its_name() {
+        assert_eq!(plugin_family("Roland Space Echo"), 2, "a delay");
+        assert_eq!(plugin_family("Dragonfly Hall Reverb"), 1);
+        assert_eq!(plugin_family("TriPhase Chorus"), 3);
+        assert_eq!(plugin_family("FET Compressor"), 6);
+        assert_eq!(plugin_family("EQ Artist"), 7);
+        assert_eq!(plugin_family("Rodent Drive"), 5);
+        assert_eq!(plugin_family("Champ"), 0, "no amp in Champ");
+        assert_eq!(plugin_family("Spanish Guitar"), 0, "no pan in Spanish");
+        assert_eq!(plugin_family("Frequency Shifter"), 0, "no eq in Frequency");
+        assert_eq!(plugin_family("Mushroom"), 0, "no room in Mushroom");
     }
 }
 

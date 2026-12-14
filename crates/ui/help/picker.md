@@ -4,7 +4,7 @@ lead: Adds a sound to this step (or swaps the selected one). It then plays on th
 ## Instruments
 area: 24 168 1232 216
 hands: BROWSER
-Every instrument plugin on the MPC. Tap one: it loads and plays on the whole keyboard. An instrument split into single-layer devices (piano, organ, synth) stays loaded all night.
+Every instrument plugin on the MPC. Tap one: it loads and plays on the whole keyboard. More than fit: drag the list or turn the wheel. An instrument split into single-layer devices (piano, organ, synth) stays loaded all night.
 
 ## MIDI out
 area: 312 94 200 44

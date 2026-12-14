@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Gigmeister
+//
+// The effects boards (2026-12-13, "one board everywhere"): a sound's chain and a shared send's
+// are one row of pedals, the FX rack's units and effect plugins alike, in the flat instrument
+// panel style. A pedal: its family's colour on top, what it is, and its footswitch (the lamp
+// row at the bottom: on or bypassed).
+
+import { Palette, Label, Pressable, Key, Type, Shape } from "theme.slint";
+import { Icon } from "icons.slint";
+
+// One pedal: a rack unit (`unit` >= 0) or an effect plugin (`plugin` >= 0).
+export struct PedalItem {
+    unit: int,
+    plugin: int,
+    name: string,
+    maker: string,
+    icon: string,
+    color: color,
+    on: bool,
+    selected: bool,
+    panel: bool,
+}
+
+// One shared send after the reverb and the delay (send 3 is 0): what is on it, its pedals, its
+// return level.
+export struct BusItem {
+    name: string,
+    pedals: [PedalItem],
+    return-db: float,
+    live: bool,
+}
+
+export component PedalTile inherits Rectangle {
+    in property <PedalItem> pedal;
+    // Tapped: its knobs on the Q-Links (tapped again: a unit's type picker).
+    callback pick();
+    // Its footswitch: bypassed, or on again.
+    callback stomp();
+    border-radius: Shape.key;
+    background: root.pedal.selected ? Palette.key-on : Palette.key;
+    border-width: root.pedal.selected ? 2px : 1px;
+    border-color: root.pedal.selected ? Palette.edit : Palette.key-edge;
+    clip: true;
+    Pressable {
+        width: parent.width;
+        height: parent.height - 34px;
+        background: transparent;
+        clicked => { root.pick(); }
+        Rectangle { x: 0; y: 0; width: parent.width; height: 5px; background: root.pedal.on ? root.pedal.color : Palette.lamp-off; }
+        Icon {
+            x: 10px;
+            y: 14px;
+            width: 18px;
+            height: 18px;
+            stroke: 2.2px;
+            name: root.pedal.icon;
+            tint: root.pedal.on ? root.pedal.color : Palette.over;
+        }
+        Label {
+            x: 32px;
+            y: 14px;
+            width: parent.width - 40px;
+            height: 18px;
+            vertical-alignment: center;
+            text: root.pedal.unit >= 0 ? "RACK" : "PLUGIN";
+            font-size: Type.sz(11px);
+            overflow: elide;
+        }
+        Text {
+            x: 10px;
+            y: 36px;
+            width: parent.width - 14px;
+            height: parent.height - 36px;
+            text: root.pedal.name;
+            wrap: word-wrap;
+            overflow: elide;
+            font-family: Type.face;
+            font-size: Type.sz(16px);
+            font-weight: 800;
+            color: root.pedal.on ? Palette.ink : Palette.over;
+        }
+    }
+    // The footswitch row.
+    Pressable {
+        y: parent.height - 34px;
+        width: parent.width;
+        height: 34px;
+        background: transparent;
+        clicked => { root.stomp(); }
+        Rectangle { x: 0; y: 0; width: parent.width; height: 1px; background: Palette.key-edge; }
+        Rectangle {
+            x: 10px;
+            y: 11px;
+            width: 12px;
+            height: 12px;
+            border-radius: 6px;
+            background: root.pedal.on ? Palette.ok : Palette.lamp-off;
+        }
+        Label {
+            x: 28px;
+            width: parent.width - 32px;
+            height: parent.height;
+            vertical-alignment: center;
+            text: root.pedal.on ? "ON" : "BYPASSED";
+            font-size: Type.sz(11px);
+            overflow: elide;
+        }
+    }
+}
+
+// The empty place after the last pedal: another effect.
+export component PedalAdd inherits Pressable {
+    in property <bool> alone;
+    border-radius: Shape.key;
+    background: Palette.card;
+    border-width: 1px;
+    border-color: Palette.key-edge;
+    Icon {
+        x: (parent.width - 30px) / 2;
+        y: root.alone ? 24px : 26px;
+        width: 30px;
+        height: 30px;
+        name: "plus";
+        tint: Palette.edit;
+    }
+    Text {
+        y: root.alone ? 62px : 64px;
+        width: parent.width;
+        horizontal-alignment: center;
+        text: root.alone ? "Add an effect" : "Add";
+        font-family: Type.face;
+        font-size: Type.sz(16px);
+        font-weight: 700;
+        color: Palette.text2;
+    }
+}
+
+// A pedal as a row on the FX page's send cards: tap it to edit it.
+export component PedalRow inherits Pressable {
+    in property <PedalItem> pedal;
+    border-radius: Shape.key;
+    background: Palette.key;
+    border-width: 1px;
+    border-color: Palette.key-edge;
+    clip: true;
+    Rectangle { x: 0; y: 0; width: 5px; height: parent.height; background: root.pedal.on ? root.pedal.color : Palette.lamp-off; }
+    Label {
+        x: 16px;
+        y: 8px;
+        width: parent.width - 48px;
+        text: (root.pedal.unit >= 0 ? "RACK" : "PLUGIN") + (root.pedal.maker != "" ? "  ·  " + root.pedal.maker.to-uppercase() : "");
+        font-size: Type.sz(11px);
+        overflow: elide;
+    }
+    Text {
+        x: 16px;
+        y: 24px;
+        width: parent.width - 48px;
+        text: root.pedal.name;
+        overflow: elide;
+        font-family: Type.face;
+        font-size: Type.sz(19px);
+        font-weight: 800;
+        color: root.pedal.on ? Palette.ink : Palette.over;
+    }
+    Rectangle {
+        x: parent.width - 26px;
+        y: (parent.height - 12px) / 2;
+        width: 12px;
+        height: 12px;
+        border-radius: 6px;
+        background: root.pedal.on ? Palette.ok : Palette.lamp-off;
+    }
+}

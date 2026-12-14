@@ -2,7 +2,7 @@
 lead: A new song goes in right after the one playing, with the sounds you are playing. A set is kept on the MPC under its name.
 
 ## The name
-area: 232 172 816 420
+area: 232 172 816 540
 Type with the screen keyboard. A song left without a name is a Jam. A song keeps its sounds under its name, so the same name in another set brings them along.
 
 ## Save or cancel

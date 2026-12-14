@@ -59,6 +59,9 @@ impl Brain {
             PadRole::Steps
         } else if editing_screen(&self.screen) && self.desk.editing().is_some() {
             PadRole::Chop
+        } else if self.screen == "padboard" {
+            // The pad board: the pads play the song's, and a hit picks the pad to show.
+            PadRole::Samples
         } else if self.pads_playing() && self.screen != "sound" {
             // The pads play notes (SHIFT + 16 LEVELS, or an MPC without keys): on every page
             // but the Sound page, whose pads and banks pick sounds and sections; over a kit too.
@@ -86,16 +89,39 @@ impl Brain {
                 o.render(ToRender::PadLayout(layout));
             }
         }
-        let want = (pads, role == PadRole::Chop);
+        let bar = self.bar_beats();
+        let ports: Vec<(String, Option<u8>)> = pads.iter().filter_map(|p| p.midi.as_ref()).map(|m| (m.device.clone(), self.pad_port(&m.device))).collect();
+        let want = (pads, role == PadRole::Chop, (bar.to_bits(), ports));
         if force || self.kit_sent.as_ref() != Some(&want) {
-            let kit = if want.1 { self.desk.chop_kit() } else { self.desk.kit(&want.0) };
+            let kit = if want.1 {
+                self.desk.chop_kit()
+            } else {
+                let ports = want.2 .1.clone();
+                let port_of = move |name: &str| ports.iter().find(|(n, _)| n == name).and_then(|(_, p)| *p);
+                self.desk.kit(&want.0, &crate::desk::KitTime { bar_beats: bar, port_of: &port_of })
+            };
             o.render(ToRender::Kit(kit_to_addr(kit)));
             self.kit_sent = Some(want);
         }
         self.pad_lights(o);
     }
 
+    /// The song's bar in quarter notes (4/4: 4, 6/8: 3).
+    pub(super) fn bar_beats(&self) -> f64 {
+        let m = self.song().map(|s| s.meter_or_default()).unwrap_or(setlist::Meter { beats: 4, unit: 4 });
+        let unit = if matches!(m.unit, 1 | 2 | 4 | 8 | 16 | 32) { m.unit } else { 4 };
+        m.beats.max(1) as f64 * 4.0 / unit as f64
+    }
+
+    /// The render loop's port of a MIDI pad's device, when it is plugged in and takes MIDI.
+    pub(super) fn pad_port(&self, device: &str) -> Option<u8> {
+        self.midi.port_of(device).filter(|p| p.present && p.output).map(|p| p.id)
+    }
+
     pub(super) fn samples_op(&mut self, op: SampleOp, o: &mut dyn Out) {
+        if self.board_op(&op, o) {
+            return;
+        }
         let fx = self.desk.op(op);
         self.take_effect(fx, o);
     }
@@ -312,25 +338,59 @@ impl Brain {
         self.button_lights(o);
     }
 
-    /// Pads lit for samples: assigned pads of bank A in their slice colours (dim), the rest dark.
-    /// Returns false when the pads are not showing samples.
+    /// What the render thread says the sample pads do (`Meters::pads`), with the time for the
+    /// blink of the pads that wait: the lights follow when it changes.
+    pub fn set_pad_state(&mut self, bits: [u64; 2], bank: u8, now: std::time::Instant, o: &mut dyn Out) {
+        // Waiting pads blink at 4 Hz (as MPC OS blinks a clip that waits for its launch).
+        static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let epoch = *EPOCH.get_or_init(|| now);
+        let blink = bits[1] != 0 && (now.saturating_duration_since(epoch).as_millis() / 125) % 2 == 0;
+        let state = (bits, bank.min(3), blink);
+        if state == self.pad_state {
+            return;
+        }
+        if bits != self.pad_state.0 {
+            self.changed = true; // the screen's pad board shows them too
+        }
+        self.pad_state = state;
+        if matches!(self.pad_role, PadRole::Samples) {
+            self.pad_lights(o);
+        }
+    }
+
+    /// Pads lit for samples: assigned pads of the bank in their colours (dim), bright while they
+    /// play, blinking while they wait for their beat or bar; the rest dark. Returns false when
+    /// the pads are not showing samples.
     pub(super) fn sample_pad_lights(&self, o: &mut dyn Out) -> bool {
-        let lit: Vec<u8> = match self.pad_role {
+        let ([playing, waiting], bank, blink) = self.pad_state;
+        let first = bank as u16 * 16;
+        let lit: Vec<u16> = match self.pad_role {
             PadRole::Steps => return false,
             PadRole::Notes => {
                 self.note_pad_lights(o);
                 return true;
             }
-            PadRole::Samples => self.kit_sent.as_ref().map(|(p, _)| p.iter().map(|a| a.pad).filter(|&p| p < 16).collect()).unwrap_or_default(),
+            PadRole::Samples => self.kit_sent.as_ref().map(|(p, ..)| p.iter().map(|a| a.pad as u16).filter(|&p| (first..first + 16).contains(&p)).map(|p| p - first).collect()).unwrap_or_default(),
             PadRole::Chop => {
                 let n = self.desk.slices_len().min(16);
-                (0..n as u8).collect()
+                (0..n as u16).collect()
             }
         };
-        for i in 0..16u8 {
+        let samples = matches!(self.pad_role, PadRole::Samples);
+        for i in 0..16u16 {
             let c = rig::proto::LAYER_RGB[i as usize % rig::proto::LAYER_RGB.len()];
-            let rgb = if lit.contains(&i) { [c[0] / 3, c[1] / 3, c[2] / 3] } else { [0, 0, 0] };
-            o.led(Led::Pad { index: i, rgb });
+            let dim = [c[0] / 3, c[1] / 3, c[2] / 3];
+            let k = (first + i) as u64;
+            let rgb = if !lit.contains(&i) {
+                [0, 0, 0]
+            } else if samples && playing >> k & 1 == 1 {
+                c
+            } else if samples && waiting >> k & 1 == 1 {
+                if blink { c } else { dim }
+            } else {
+                dim
+            };
+            o.led(Led::Pad { index: i as u8, rgb });
         }
         true
     }

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Gigmeister
 // The sample screens (docs/samples.md): IMPORT a WAV or MP3 from a USB stick, the SD card, the web drop
-// page or the library; CHOP it into slices; CLEAN the whole sample or one slice; SEND it to pads. A
-// sheet over any page, like the Mixer. Values are worked out in Rust (src/samples.rs); this file only
+// page or the library; CHOP it into slices; CLEAN the whole sample or one slice; SEND it to pads; PADS
+// shows every pad of the song and how each plays (start on the beat or bar, loops kept to the tempo,
+// MIDI pads, what follows a pad). A sheet over any page, like the Mixer. Values are worked out in Rust (src/samples.rs); this file only
 // places them.
 //
 // Ours (2026-12-09): icons over words, big tiles for fingers, and the hardware does the fine work: the
@@ -68,6 +69,35 @@ export struct SampleEdit {
     range-b: float,
 }
 
+// A pad on the pad board (PADS): every pad 0..63 comes, empty ones with an empty label.
+export struct BoardPadItem {
+    label: string,
+    midi: bool,
+    looping: bool,
+    follows: bool,
+    step: bool,
+    playing: bool,
+    waiting: bool,
+}
+
+// One setting of the selected pad, in its row (0..3) and column (0..2).
+export struct BoardFieldItem {
+    key: string,
+    label: string,
+    value: string,
+    row: int,
+    col: int,
+}
+
+// The selected pad: kind "", "sample" or "midi"; place "SONG" or "STEP".
+export struct BoardInfo {
+    selected: int,
+    kind: string,
+    title: string,
+    detail: string,
+    place: string,
+}
+
 // A big square button: an icon with its tiny printed label under it.
 // A key with an icon and a printed label; active, its lamp lights in `accent`.
 component Tile inherits Key {
@@ -94,7 +124,7 @@ component Tile inherits Key {
         horizontal-alignment: center;
         text: root.label;
         font-family: Type.face;
-        font-size: 11px;
+        font-size: Type.sz(11px);
         letter-spacing: 1.2px;
         color: root.active ? Palette.ink : Palette.muted;
     }
@@ -131,7 +161,7 @@ component Stepper inherits Rectangle {
             text: root.knob;
             font-family: Type.face;
             font-weight: 700;
-            font-size: 11px;
+            font-size: Type.sz(11px);
             color: Palette.edit;
         }
     }
@@ -141,7 +171,7 @@ component Stepper inherits Rectangle {
         height: 20px;
         vertical-alignment: center;
         text: root.label;
-        font-size: 11px;
+        font-size: Type.sz(11px);
     }
     Mono {
         x: 72px;
@@ -151,7 +181,7 @@ component Stepper inherits Rectangle {
         horizontal-alignment: center;
         vertical-alignment: center;
         text: root.value;
-        font-size: 24px;
+        font-size: Type.sz(24px);
         overflow: elide;
     }
     Pressable {
@@ -180,6 +210,48 @@ component Stepper inherits Rectangle {
         clicked => { root.up(); }
         Icon { x: 18px; y: 18px; name: root.up-icon; }
     }
+}
+
+// A setting of a pad: its name and value; the left half steps it down, the right half up.
+component Field inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    callback down();
+    callback up();
+    height: 96px;
+    border-radius: Shape.key;
+    background: Palette.card;
+    border-width: 1px;
+    border-color: Palette.border;
+    Rectangle {
+        width: parent.width / 2;
+        border-radius: Shape.key;
+        background: Palette.ink;
+        opacity: left.pressed ? 0.08 : 0.0;
+    }
+    Rectangle {
+        x: parent.width / 2;
+        width: parent.width / 2;
+        border-radius: Shape.key;
+        background: Palette.ink;
+        opacity: right.pressed ? 0.08 : 0.0;
+    }
+    Label { x: 14px; y: 10px; height: 18px; vertical-alignment: center; text: root.label; font-size: Type.sz(11px); }
+    Mono {
+        x: 8px;
+        y: 32px;
+        width: parent.width - 16px;
+        height: 32px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        text: root.value;
+        font-size: Type.sz(20px);
+        overflow: elide;
+    }
+    Icon { x: 12px; y: 66px; width: 20px; height: 20px; name: "minus"; tint: Palette.muted; }
+    Icon { x: parent.width - 32px; y: 66px; width: 20px; height: 20px; name: "plus"; tint: Palette.muted; }
+    left := TouchArea { width: parent.width / 2; clicked => { root.down(); } }
+    right := TouchArea { x: parent.width / 2; width: parent.width / 2; clicked => { root.up(); } }
 }
 
 // The waveform with its slices: tap a slice to pick it. Each slice starts at an amber marker.
@@ -260,7 +332,7 @@ component WaveView inherits Rectangle {
                 text: s.label;
                 font-family: Type.face;
                 font-weight: 700;
-                font-size: 12px;
+                font-size: Type.sz(12px);
                 color: Palette.on-lit;
             }
         }
@@ -274,7 +346,7 @@ component WaveView inherits Rectangle {
 }
 
 export component SamplesSheet inherits Rectangle {
-    // 0 import, 1 chop, 2 clean, 3 send
+    // 0 import, 1 chop, 2 clean, 3 send, 4 pads
     in-out property <int> tab;
     in property <[SampleSource]> sources;
     in property <string> source;
@@ -288,6 +360,11 @@ export component SamplesSheet inherits Rectangle {
     in property <float> playhead: -1;
     in property <string> drop-url;
     in property <string> message;
+    // The pad board (PADS): the 64 pads, the selected one's settings, and the bank shown.
+    in property <[BoardPadItem]> board-pads;
+    in property <[BoardFieldItem]> board-fields;
+    in property <BoardInfo> board;
+    in-out property <int> board-bank;
     callback send(string);
     callback sample-source(string);
     callback sample-edit(string);
@@ -315,18 +392,19 @@ export component SamplesSheet inherits Rectangle {
     Tile { x: 16px; y: 0; width: 112px; height: 64px; icon: "folder"; label: "IMPORT"; active: root.tab == 0; clicked => { root.tab = 0; } }
     Tile { x: 136px; y: 0; width: 112px; height: 64px; icon: "tap"; label: "CHOP"; active: root.tab == 1; enabled: root.edit.has; clicked => { root.tab = 1; } }
     Tile { x: 256px; y: 0; width: 112px; height: 64px; icon: "normalize"; label: "CLEAN"; active: root.tab == 2; enabled: root.edit.has; clicked => { root.tab = 2; } }
-    Tile { x: 376px; y: 0; width: 112px; height: 64px; icon: "pads"; label: "SEND"; active: root.tab == 3; enabled: root.edit.has; clicked => { root.tab = 3; } }
-    if root.edit.has: Rectangle {
-        x: 512px;
+    Tile { x: 376px; y: 0; width: 112px; height: 64px; icon: "send"; label: "SEND"; active: root.tab == 3; enabled: root.edit.has; clicked => { root.tab = 3; } }
+    Tile { x: 496px; y: 0; width: 112px; height: 64px; icon: "pads"; label: "PADS"; active: root.tab == 4; clicked => { root.tab = 4; } }
+    if root.edit.has && root.tab != 4: Rectangle {
+        x: 632px;
         y: 0;
-        width: 560px;
+        width: 440px;
         height: 64px;
         Icon { x: 0; y: 8px; name: "wave"; tint: Palette.amber; }
-        Mono { x: 34px; y: 2px; width: parent.width - 34px; height: 30px; vertical-alignment: center; text: root.edit.name; font-size: 20px; overflow: elide; }
-        Label { x: 34px; y: 34px; width: parent.width - 34px; height: 22px; vertical-alignment: center; text: root.edit.info; font-size: 12px; overflow: elide; }
+        Mono { x: 34px; y: 2px; width: parent.width - 34px; height: 30px; vertical-alignment: center; text: root.edit.name; font-size: Type.sz(20px); overflow: elide; }
+        Label { x: 34px; y: 34px; width: parent.width - 34px; height: 22px; vertical-alignment: center; text: root.edit.info; font-size: Type.sz(12px); overflow: elide; }
     }
-    if root.edit.has: Tile { x: 1104px; y: 0; width: 64px; height: 64px; icon: "undo"; enabled: root.edit.can-undo; clicked => { root.op("{\"op\":\"undo\"}"); } }
-    if root.edit.has: Tile { x: 1176px; y: 0; width: 64px; height: 64px; icon: "redo"; enabled: root.edit.can-redo; clicked => { root.op("{\"op\":\"redo\"}"); } }
+    if root.edit.has && root.tab != 4: Tile { x: 1104px; y: 0; width: 64px; height: 64px; icon: "undo"; enabled: root.edit.can-undo; clicked => { root.op("{\"op\":\"undo\"}"); } }
+    if root.edit.has && root.tab != 4: Tile { x: 1176px; y: 0; width: 64px; height: 64px; icon: "redo"; enabled: root.edit.can-redo; clicked => { root.op("{\"op\":\"redo\"}"); } }
 
     // ---------------------------------------------------------------- IMPORT
     if root.tab == 0: Rectangle {
@@ -353,8 +431,8 @@ export component SamplesSheet inherits Rectangle {
                 name: s.source == "usb" ? "usb" : (s.source == "sd" ? "sd" : (s.source == "web" ? "wifi" : "library"));
                 tint: root.source == s.source ? Palette.edit : Palette.text;
             }
-            Mono { x: 58px; y: 12px; width: parent.width - 66px; height: 26px; vertical-alignment: center; text: s.label; font-size: 17px; overflow: elide; }
-            Label { x: 58px; y: 40px; width: parent.width - 66px; height: 22px; vertical-alignment: center; text: s.detail; font-size: 12px; overflow: elide; }
+            Mono { x: 58px; y: 12px; width: parent.width - 66px; height: 26px; vertical-alignment: center; text: s.label; font-size: Type.sz(17px); overflow: elide; }
+            Label { x: 58px; y: 40px; width: parent.width - 66px; height: 22px; vertical-alignment: center; text: s.detail; font-size: Type.sz(12px); overflow: elide; }
         }
 
         // The list: where we are, then a page of entries.
@@ -364,7 +442,7 @@ export component SamplesSheet inherits Rectangle {
             width: 700px;
             height: parent.height;
             Tile { x: 0; y: 0; width: 56px; height: 48px; icon: "up"; icon-size: 22px; enabled: root.path != "" && !root.library; clicked => { root.page = 0; root.op("{\"op\":\"up\"}"); } }
-            Mono { x: 68px; y: 0; width: parent.width - 68px; height: 48px; vertical-alignment: center; text: root.path; font-size: 16px; color: Palette.text2; overflow: elide; }
+            Mono { x: 68px; y: 0; width: parent.width - 68px; height: 48px; vertical-alignment: center; text: root.path; font-size: Type.sz(16px); color: Palette.text2; overflow: elide; }
             if root.entries.length == 0: Label {
                 x: 0;
                 y: 64px;
@@ -402,8 +480,8 @@ export component SamplesSheet inherits Rectangle {
                     clicked => { if (e.folder) { root.page = 0; } root.op("{\"op\":\"open\",\"index\":" + i + "}"); }
                     double-clicked => { if (root.library && e.id != "") { root.sample-edit(e.id); root.tab = 1; } }
                     Icon { x: 14px; y: 17px; name: e.folder ? "folder" : "wave"; tint: e.folder ? Palette.text2 : Palette.amber; }
-                    Text { x: 50px; width: parent.width - 170px; height: parent.height; vertical-alignment: center; text: e.name; font-size: 17px; color: Palette.text; overflow: elide; }
-                    Mono { x: parent.width - 116px; width: 104px; height: parent.height; vertical-alignment: center; horizontal-alignment: right; text: e.folder ? "" : e.detail; font-size: 14px; color: Palette.muted; }
+                    Text { x: 50px; width: parent.width - 170px; height: parent.height; vertical-alignment: center; text: e.name; font-size: Type.sz(17px); color: Palette.text; overflow: elide; }
+                    Mono { x: parent.width - 116px; width: 104px; height: parent.height; vertical-alignment: center; horizontal-alignment: right; text: e.folder ? "" : e.detail; font-size: Type.sz(14px); color: Palette.muted; }
                 }
             }
             if root.pages > 1: Rectangle {
@@ -412,7 +490,7 @@ export component SamplesSheet inherits Rectangle {
                 y: 60px + root.rows * 64px + 4px;
                 height: 56px;
                 Tile { x: 0; y: 0; width: 80px; height: 52px; icon: "up"; enabled: root.page > 0; clicked => { root.page = max(0, root.page - 1); } }
-                Mono { x: 88px; width: parent.width - 176px; height: 52px; horizontal-alignment: center; vertical-alignment: center; text: (root.page + 1) + " / " + root.pages; font-size: 16px; color: Palette.muted; }
+                Mono { x: 88px; width: parent.width - 176px; height: 52px; horizontal-alignment: center; vertical-alignment: center; text: (root.page + 1) + " / " + root.pages; font-size: Type.sz(16px); color: Palette.muted; }
                 Tile { x: parent.width - 80px; y: 0; width: 80px; height: 52px; icon: "down"; enabled: root.page < root.pages - 1; clicked => { root.page = min(root.pages - 1, root.page + 1); } }
             }
         }
@@ -489,7 +567,7 @@ export component SamplesSheet inherits Rectangle {
                 border-width: 1px;
                 border-color: Palette.border;
                 Icon { x: 12px; y: 12px; name: "wifi"; tint: Palette.edit; }
-                Label { x: 44px; y: 12px; height: 24px; vertical-alignment: center; text: "DROP FILES"; font-size: 12px; }
+                Label { x: 44px; y: 12px; height: 24px; vertical-alignment: center; text: "DROP FILES"; font-size: Type.sz(12px); }
                 Text {
                     x: 12px;
                     y: 46px;
@@ -497,7 +575,7 @@ export component SamplesSheet inherits Rectangle {
                     height: 64px;
                     text: root.drop-url;
                     font-family: Type.face;
-                    font-size: 15px;
+                    font-size: Type.sz(15px);
                     color: Palette.edit;
                     wrap: word-wrap;
                 }
@@ -536,9 +614,9 @@ export component SamplesSheet inherits Rectangle {
             background: Palette.card;
             border-width: 1px;
             border-color: Palette.border;
-            Mono { x: 14px; width: 120px; height: parent.height; vertical-alignment: center; text: root.edit.count; font-size: 34px; color: Palette.amber; }
-            Label { x: 96px; y: 14px; height: 20px; vertical-alignment: center; text: "SLICES"; font-size: 11px; }
-            Mono { x: 96px; y: 36px; width: parent.width - 108px; height: 24px; vertical-alignment: center; text: root.edit.count > 1 ? "▸ " + (root.edit.selected + 1) : "WHOLE"; font-size: 16px; color: Palette.edit; }
+            Mono { x: 14px; width: 120px; height: parent.height; vertical-alignment: center; text: root.edit.count; font-size: Type.sz(34px); color: Palette.amber; }
+            Label { x: 96px; y: 14px; height: 20px; vertical-alignment: center; text: "SLICES"; font-size: Type.sz(11px); }
+            Mono { x: 96px; y: 36px; width: parent.width - 108px; height: 24px; vertical-alignment: center; text: root.edit.count > 1 ? "▸ " + (root.edit.selected + 1) : "WHOLE"; font-size: Type.sz(16px); color: Palette.edit; }
         }
         Tile { x: 812px; y: 286px; width: 80px; icon: "perform"; label: "PLAY"; accent: Palette.green; active: root.playhead >= 0; clicked => { root.op("{\"op\":\"play\",\"slice\":" + root.edit.selected + "}"); } }
         Tile { x: 900px; y: 286px; width: 80px; icon: "stop"; label: "STOP"; clicked => { root.op("{\"op\":\"stop\"}"); } }
@@ -565,7 +643,7 @@ export component SamplesSheet inherits Rectangle {
             height: 24px;
             vertical-alignment: center;
             text: root.edit.mode == 0 ? "PLAY, THEN HIT PADS TO MARK  ·  WHEEL NUDGES  ·  PUSH SNAPS" : "PADS PLAY SLICES  ·  WHEEL NUDGES  ·  PUSH SNAPS";
-            font-size: 12px;
+            font-size: Type.sz(12px);
         }
     }
 
@@ -618,7 +696,7 @@ export component SamplesSheet inherits Rectangle {
         y: 80px;
         width: parent.width;
         height: parent.height - 80px;
-        Tile { x: 16px; y: 0; width: 220px; height: 92px; icon: "pads"; icon-size: 32px; label: root.edit.count > 1 ? root.edit.count + " SLICES" : "PADS"; active: root.send-dest == 0; clicked => { root.send-dest = 0; } }
+        Tile { x: 16px; y: 0; width: 220px; height: 92px; icon: "pads"; icon-size: 32px; label: root.edit.count > 1 ? root.edit.count + " SLICES" : "SLICES"; active: root.send-dest == 0; clicked => { root.send-dest = 0; } }
         Tile { x: 16px; y: 100px; width: 220px; height: 92px; icon: "one"; icon-size: 32px; label: "ONE PAD"; active: root.send-dest == 1; clicked => { root.send-dest = 1; } }
         Tile { x: 16px; y: 200px; width: 220px; height: 92px; icon: "loop"; icon-size: 32px; label: "LOOP"; active: root.send-dest == 2; clicked => { root.send-dest = 2; } }
         Tile { x: 16px; y: 324px; width: 106px; height: 92px; icon: "setlist"; label: "SONG"; accent: Palette.amber; active: root.send-song; clicked => { root.send-song = true; } }
@@ -645,7 +723,7 @@ export component SamplesSheet inherits Rectangle {
                     horizontal-alignment: center;
                     vertical-alignment: center;
                     text: b == 0 ? "A" : (b == 1 ? "B" : (b == 2 ? "C" : "D"));
-                    font-size: 20px;
+                    font-size: Type.sz(20px);
                     color: root.send-bank == b ? Palette.edit : Palette.text;
                 }
             }
@@ -661,14 +739,14 @@ export component SamplesSheet inherits Rectangle {
                 border-width: self.p == root.send-pad ? 3px : 1px;
                 border-color: self.lit ? Palette.amber : Palette.border;
                 clicked => { root.send-pad = self.p; }
-                Mono { x: 10px; y: 8px; text: root.pad-name(pad.p); font-size: 14px; color: pad.lit ? Palette.amber : Palette.muted; }
+                Mono { x: 10px; y: 8px; text: root.pad-name(pad.p); font-size: Type.sz(14px); color: pad.lit ? Palette.amber : Palette.muted; }
                 if pad.lit && root.send-dest == 0 && root.edit.count > 1: Mono {
                     width: parent.width;
                     height: parent.height;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                     text: pad.p - root.send-pad + 1;
-                    font-size: 26px;
+                    font-size: Type.sz(26px);
                     color: Palette.amber;
                 }
                 if pad.lit && root.send-dest == 2: Icon { x: 44px; y: 34px; name: "loop"; tint: Palette.amber; }
@@ -689,7 +767,7 @@ export component SamplesSheet inherits Rectangle {
                 background: Palette.card;
                 border-width: 1px;
                 border-color: Palette.border;
-                Label { x: 16px; y: 14px; height: 20px; vertical-alignment: center; text: root.send-song ? "WHOLE SONG" : "THIS STEP"; font-size: 12px; color: Palette.amber; }
+                Label { x: 16px; y: 14px; height: 20px; vertical-alignment: center; text: root.send-song ? "WHOLE SONG" : "THIS STEP"; font-size: Type.sz(12px); color: Palette.amber; }
                 Mono {
                     x: 16px;
                     y: 44px;
@@ -697,7 +775,7 @@ export component SamplesSheet inherits Rectangle {
                     height: 80px;
                     vertical-alignment: center;
                     text: root.pad-name(root.send-pad) + (root.fills > 1 ? " – " + root.pad-name(root.send-pad + root.fills - 1) : "");
-                    font-size: 44px;
+                    font-size: Type.sz(44px);
                 }
                 Label {
                     x: 16px;
@@ -706,7 +784,7 @@ export component SamplesSheet inherits Rectangle {
                     height: 48px;
                     vertical-alignment: center;
                     text: root.send-dest == 0 ? (root.fills + (root.fills == 1 ? " PAD" : " PADS") + "  ·  ONE SLICE EACH") : (root.send-dest == 1 ? "THE WHOLE SAMPLE, ONE SHOT" : "THE WHOLE SAMPLE, LOOPING");
-                    font-size: 12px;
+                    font-size: Type.sz(12px);
                     wrap: word-wrap;
                 }
             }
@@ -722,7 +800,152 @@ export component SamplesSheet inherits Rectangle {
                 active: true;
                 clicked => {
                     root.op("{\"op\":\"send\",\"dest\":\"" + (root.send-dest == 0 ? "pads" : (root.send-dest == 1 ? "one" : "loop")) + "\",\"pad\":" + root.send-pad + ",\"song\":" + (root.send-song ? "true" : "false") + "}");
+                    // On to the pad board, at the first pad sent, to set how it plays.
+                    root.op("{\"op\":\"pad_select\",\"pad\":" + root.send-pad + "}");
+                    root.board-bank = floor(root.send-pad / 16);
+                    root.tab = 4;
                 }
+            }
+        }
+    }
+
+
+    // ---------------------------------------------------------------- PADS (the pad board)
+    if root.tab == 4: Rectangle {
+        x: 0;
+        y: 80px;
+        width: parent.width;
+        height: parent.height - 80px;
+        property <int> sel: root.board.selected;
+
+        // The bank, then its pads as on the MPC: pad 1 bottom left. A tap (or a hit) picks one.
+        for b in 4: Tile {
+            x: 16px + b * 108px;
+            y: 0;
+            width: 100px;
+            height: 52px;
+            icon: "";
+            label: "";
+            active: root.board-bank == b;
+            clicked => { root.board-bank = b; }
+            Mono {
+                width: parent.width;
+                height: parent.height;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                text: b == 0 ? "A" : (b == 1 ? "B" : (b == 2 ? "C" : "D"));
+                font-size: Type.sz(20px);
+                color: root.board-bank == b ? Palette.edit : Palette.text;
+            }
+        }
+        for k in 16: cell := Pressable {
+            property <int> p: root.board-bank * 16 + (3 - floor(k / 4)) * 4 + Math.mod(k, 4);
+            property <BoardPadItem> it: root.board-pads[self.p];
+            property <bool> used: self.it.label != "";
+            // Waiting for its beat or bar: the edge blinks, as the pad's light does.
+            property <bool> blink: self.it.waiting && Math.mod(animation-tick() / 125ms, 2) < 1;
+            x: 16px + Math.mod(k, 4) * 108px;
+            y: 60px + floor(k / 4) * 92px;
+            width: 100px;
+            height: 84px;
+            border-radius: Shape.key;
+            background: self.it.playing ? Palette.amber-soft : Palette.card;
+            border-width: self.p == parent.sel ? 3px : (self.it.playing || self.blink ? 2px : 1px);
+            border-color: self.p == parent.sel ? Palette.edit : (self.it.playing || self.blink ? Palette.amber : Palette.border);
+            opacity: self.used ? 1.0 : 0.6;
+            clicked => { root.op("{\"op\":\"pad_select\",\"pad\":" + self.p + "}"); }
+            Mono { x: 8px; y: 6px; text: root.pad-name(cell.p); font-size: Type.sz(13px); color: cell.it.playing ? Palette.amber : Palette.muted; }
+            if cell.it.midi: Icon { x: parent.width - 26px; y: 6px; width: 18px; height: 18px; name: "midi"; tint: Palette.muted; }
+            if cell.it.looping: Icon { x: parent.width - 26px; y: 6px; width: 18px; height: 18px; name: "loop"; tint: cell.it.playing ? Palette.amber : Palette.muted; }
+            if cell.it.follows: Icon { x: parent.width - 48px; y: 6px; width: 18px; height: 18px; name: "next"; tint: Palette.muted; }
+            if cell.it.step: Rectangle { x: 8px; y: 26px; width: 30px; height: 4px; border-radius: 2px; background: Palette.amber; }
+            Text {
+                x: 8px;
+                y: 34px;
+                width: parent.width - 16px;
+                height: 44px;
+                vertical-alignment: bottom;
+                text: cell.it.label;
+                font-family: Type.face;
+                font-size: Type.sz(12px);
+                wrap: word-wrap;
+                overflow: elide;
+                color: Palette.text;
+            }
+        }
+        Label {
+            x: 16px;
+            y: 436px;
+            width: 424px;
+            height: 40px;
+            vertical-alignment: center;
+            text: "HIT A PAD TO PICK IT  ·  A BAR UNDER ITS NAME: THIS STEP'S OWN";
+            font-size: Type.sz(11px);
+            wrap: word-wrap;
+        }
+
+        // The selected pad.
+        Rectangle {
+            x: 464px;
+            y: 0;
+            width: parent.width - 480px;
+            height: parent.height;
+            Mono { x: 0; y: 0; width: 96px; height: 52px; vertical-alignment: center; text: root.pad-name(root.board.selected); font-size: Type.sz(40px); }
+            if root.board.kind != "": Mono { x: 104px; y: 0; width: parent.width - 260px; height: 30px; vertical-alignment: center; text: root.board.title; font-size: Type.sz(20px); overflow: elide; }
+            if root.board.kind != "": Label {
+                x: 104px;
+                y: 30px;
+                width: parent.width - 260px;
+                height: 22px;
+                vertical-alignment: center;
+                text: root.board.detail + "  ·  " + (root.board.place == "STEP" ? "THIS STEP'S PAD" : "THE SONG'S PAD");
+                font-size: Type.sz(12px);
+                overflow: elide;
+            }
+            if root.board.kind != "": Tile {
+                x: parent.width - 140px;
+                y: 0;
+                width: 140px;
+                height: 64px;
+                icon: "trash";
+                label: "CLEAR";
+                clicked => { root.op("{\"op\":\"pad_clear\",\"pad\":" + root.board.selected + "}"); }
+            }
+            if root.board.kind == "": Rectangle {
+                x: 0;
+                y: 76px;
+                width: parent.width;
+                height: 200px;
+                Label { x: 0; y: 0; width: parent.width; height: 40px; vertical-alignment: center; text: "AN EMPTY PAD. PUT ON IT:"; font-size: Type.sz(12px); }
+                Tile {
+                    x: 0;
+                    y: 48px;
+                    width: (parent.width - 10px) / 2;
+                    height: 140px;
+                    icon: "wave";
+                    icon-size: 40px;
+                    label: "A SAMPLE";
+                    clicked => { root.send-pad = root.board.selected; root.send-dest = 1; root.tab = root.edit.has ? 3 : 0; }
+                }
+                Tile {
+                    x: (parent.width + 10px) / 2;
+                    y: 48px;
+                    width: (parent.width - 10px) / 2;
+                    height: 140px;
+                    icon: "midi";
+                    icon-size: 40px;
+                    label: "A MIDI MESSAGE";
+                    clicked => { root.op("{\"op\":\"pad_midi\",\"pad\":" + root.board.selected + "}"); }
+                }
+            }
+            for f in root.board-fields: Field {
+                x: f.col * (parent.width + 10px) / 3;
+                y: 76px + f.row * 104px;
+                width: (parent.width - 20px) / 3;
+                label: f.label;
+                value: f.value;
+                down => { root.op("{\"op\":\"pad_set\",\"pad\":" + root.board.selected + ",\"field\":\"" + f.key + "\",\"delta\":-1}"); }
+                up => { root.op("{\"op\":\"pad_set\",\"pad\":" + root.board.selected + ",\"field\":\"" + f.key + "\",\"delta\":1}"); }
             }
         }
     }
@@ -738,7 +961,7 @@ export component SamplesSheet inherits Rectangle {
             vertical-alignment: center;
             horizontal-alignment: right;
             text: root.message;
-            font-size: 15px;
+            font-size: Type.sz(15px);
             color: Palette.orange;
             overflow: elide;
         }

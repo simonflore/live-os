@@ -171,6 +171,9 @@ pub struct SongEdit {
     /// Percent, 50 (straight) ..= 75.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub swing: Option<f32>,
+    /// Gapless (`sounds::SongSounds::gapless`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gapless: Option<bool>,
 }
 
 /// A change to the current song's sequencer parts (docs/sequencer.md). One of: `import` (file

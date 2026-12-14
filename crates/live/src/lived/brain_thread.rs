@@ -205,7 +205,10 @@ fn brain_run(args: Args, base: PathBuf, parent: libc::pid_t) -> Result<u8, Strin
             }
             brain.set_usb_peak(Meters::take(&meters.usb));
             brain.tick(&mut hosts, now);
+            brain.rewarm(&mut hosts, &mut out, now);
+            brain.revive(&mut hosts, now);
             brain.quiet_idle(&mut out, now);
+            brain.end_tails(&mut hosts, &mut out, now);
             brain.poll_hosts(&mut hosts);
             volume.keep(now);
             if brain.position() != kept {
@@ -234,13 +237,16 @@ fn brain_run(args: Args, base: PathBuf, parent: libc::pid_t) -> Result<u8, Strin
             }
             brain.set_health(meters.xruns.load(Ordering::Relaxed), (load * 100.0).round() as u32, now);
             let missed: [u64; SLOTS] = std::array::from_fn(|i| meters.missed[i].load(Ordering::Relaxed));
-            brain.set_late(&missed, now);
+            let heard: [u64; SLOTS] = std::array::from_fn(|i| meters.missed_heard[i].load(Ordering::Relaxed));
+            brain.set_late(&missed, &heard, now);
             brain.stats_tick(&hosts, now);
             let rx: [u32; MAX_PORTS] = std::array::from_fn(|i| meters.port_rx[i].swap(0, Ordering::Relaxed));
             let tx: [bool; MAX_PORTS] = std::array::from_fn(|i| meters.port_tx[i].swap(false, Ordering::Relaxed));
             brain.set_port_activity(&rx, &tx);
             brain.set_keys_down([meters.keys[0].load(Ordering::Relaxed), meters.keys[1].load(Ordering::Relaxed)]);
             brain.harmony_tick(&mut out);
+            let pads = [meters.pads[0].load(Ordering::Relaxed), meters.pads[1].load(Ordering::Relaxed)];
+            brain.set_pad_state(pads, meters.pad_bank.load(Ordering::Relaxed) as u8, now, &mut out);
             // Tempo following: the line in the render loop left (always drained), MIDI clock in.
             // (Left and right in turn: a left whose right is not in yet waits for the next tick.)
             line_buf.clear();

@@ -170,3 +170,24 @@ fn stage_keys_are_at_least_60_px() {
     }
     assert!(bad.is_empty(), "stage keys are 60 px or more (docs/design-system.md):\n{}", bad.join("\n"));
 }
+
+// Settings > TEXT grows the words on every screen, so every font size goes through `Type`: a
+// `Type.sz(..)` of the designed size, or one of `Type.small`, `body`, `big`. A part that takes its
+// size from its user (`root.font-size`) or from a fitted chord sheet (`c.size`) is already scaled.
+// A size that must not grow says so with a `fixed:` comment.
+#[test]
+fn font_sizes_follow_the_text_size_setting() {
+    let mut bad = Vec::new();
+    for (name, src) in slint_files() {
+        for (i, line) in src.lines().enumerate() {
+            let c = code(line);
+            let Some(at) = c.find("font-size:") else { continue };
+            let e = c[at + "font-size:".len()..].trim();
+            let ok = e.contains("Type.") || e.starts_with("root.font-size") || e.starts_with("c.size") || line.contains("fixed:");
+            if !ok {
+                bad.push(format!("{name}:{}: {}", i + 1, line.trim()));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "font sizes go through Type.sz(..) so the text size setting reaches them:\n{}", bad.join("\n"));
+}

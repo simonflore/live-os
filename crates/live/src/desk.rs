@@ -10,8 +10,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use engine::sampler::{Buf, Kit, Mode, Pad, PREVIEW};
-use rig::samples::{ChopMode, CleanView, Dest, EditView, EntryView, PadAssign, PadMode, SampleOp, SamplesView, SourceView, Wave};
+use engine::sampler::{Buf, Follow, Kit, Mode, Pad, PadMidi, Sync, Timing, PREVIEW};
+use rig::samples::{ChopMode, CleanView, Dest, EditView, EntryView, MidiKind, PadAssign, PadMode, Press, SampleOp, SamplesView, SourceView, Then, Wave};
 use samples::{chop, clean, media, Audio, Clean, Library, Sample, RATE};
 
 /// Columns in the waveform the screen draws.
@@ -212,38 +212,59 @@ impl Desk {
         Some(b)
     }
 
-    /// A kit from pad assignments (the song's pads), with the preview if one is loaded.
-    pub fn kit(&mut self, pads: &[PadAssign]) -> Box<Kit> {
+    /// A kit from pad assignments (the song's pads), with the preview if one is loaded. `time`
+    /// gives the song's bar and finds a MIDI pad's device.
+    pub fn kit(&mut self, pads: &[PadAssign], time: &KitTime) -> Box<Kit> {
         let mut k = Kit::default();
         for p in pads {
-            let Some(buf) = self.buf(&p.sample, p.slice) else { continue };
-            if let Some(slot) = k.pads.get_mut(p.pad as usize) {
-                *slot = Pad {
-                    buf: Some(buf),
-                    gain: clean::db_to_gain(p.level_db),
-                    speed: 2f32.powf(p.pitch as f32 / 12.0),
-                    pan: p.pan,
-                    mode: match p.mode {
-                        PadMode::OneShot => Mode::OneShot,
-                        PadMode::Hold => Mode::Hold,
-                        PadMode::Toggle => Mode::Toggle,
-                        PadMode::Loop => Mode::Loop,
-                    },
-                    choke: p.choke,
-                };
+            let Some(slot) = (p.pad as usize).lt(&PREVIEW).then_some(p.pad as usize) else { continue };
+            let midi = p.midi.as_ref().and_then(|m| pad_midi(m, p.mode, time));
+            if p.midi.is_some() {
+                // A MIDI pad without its device plugged in does nothing.
+                let Some(midi) = midi else { continue };
+                k.pads[slot] = Pad { buf: None, gain: 0.0, speed: 1.0, pan: 0.0, mode: mode_of(p.mode), choke: 0, timing: timing(p, None, time, Some(midi)) };
+                continue;
             }
+            let Some(buf) = self.buf(&p.sample, p.slice) else { continue };
+            let seconds = buf.frames() as f32 / RATE as f32;
+            let tempo = self.lib.meta(&p.sample).ok().and_then(|m| m.tempo);
+            k.pads[slot] = Pad {
+                buf: Some(buf),
+                gain: clean::db_to_gain(p.level_db),
+                speed: 2f32.powf(p.pitch as f32 / 12.0),
+                pan: p.pan,
+                mode: mode_of(p.mode),
+                choke: p.choke,
+                timing: timing(p, Some((seconds, tempo)), time, None),
+            };
         }
-        k.pads[PREVIEW] = Pad { buf: self.preview.clone(), gain: 1.0, speed: 1.0, pan: 0.0, mode: Mode::OneShot, choke: 0 };
+        k.pads[PREVIEW] = Pad { buf: self.preview.clone(), gain: 1.0, speed: 1.0, pan: 0.0, mode: Mode::OneShot, choke: 0, timing: Timing::default() };
         Box::new(k)
+    }
+
+    /// A library sample's name and how many slices it plays as.
+    pub fn sample_name(&mut self, id: &str) -> Option<(String, usize)> {
+        let m = if self.edit.as_ref().is_some_and(|e| e.id == id) { self.edit.as_ref()?.meta.clone() } else { self.lib.meta(id).ok()? };
+        Some((m.name.clone(), m.playable().len()))
+    }
+
+    /// A loop's length in bars as it plays: its own, else from its length and tempo.
+    pub fn loop_bars(&mut self, p: &PadAssign, bar_beats: f32) -> f32 {
+        if p.bars > 0.0 {
+            return p.bars;
+        }
+        let Some(buf) = self.buf(&p.sample, p.slice) else { return 1.0 };
+        let tempo = self.lib.meta(&p.sample).ok().and_then(|m| m.tempo);
+        rig::samples::loop_bars(buf.frames() as f32 / RATE as f32, tempo, bar_beats)
     }
 
     /// The kit the Chop screen plays: slice i on pad i (bank A onward), plus the preview.
     pub fn chop_kit(&mut self) -> Box<Kit> {
-        let Some(e) = &self.edit else { return self.kit(&[]) };
+        let Some(e) = &self.edit else { return self.kit(&[], &KitTime::default()) };
         let id = e.id.clone();
         let n = e.meta.playable().len().min(64);
         let pads: Vec<PadAssign> = (0..n).map(|i| PadAssign::new(i as u8, &id, i)).collect();
-        self.kit(&pads)
+        self.kit(&pads, &KitTime::default())
     }
 
     fn open_edit(&mut self, id: &str) -> Result<(), String> {
@@ -681,6 +702,8 @@ impl Desk {
                     }
                 }
             }
+            // The pad board's: the brain's (`brain::board`).
+            SampleOp::PadSelect { .. } | SampleOp::PadSet { .. } | SampleOp::PadMidi { .. } | SampleOp::PadClear { .. } => {}
             SampleOp::Delete { id } => {
                 if self.edit.as_ref().is_some_and(|e| e.id == id) {
                     self.edit = None;
@@ -851,6 +874,77 @@ impl Desk {
     }
 }
 
+/// What a kit needs to know of the song: its bar in quarter notes, and the render loop's port of
+/// each MIDI device plugged in.
+pub struct KitTime<'a> {
+    pub bar_beats: f64,
+    pub port_of: &'a dyn Fn(&str) -> Option<u8>,
+}
+
+impl Default for KitTime<'_> {
+    fn default() -> Self {
+        KitTime { bar_beats: 4.0, port_of: &|_| None }
+    }
+}
+
+fn mode_of(m: PadMode) -> Mode {
+    match m {
+        PadMode::OneShot => Mode::OneShot,
+        PadMode::Hold => Mode::Hold,
+        PadMode::Toggle => Mode::Toggle,
+        PadMode::Loop => Mode::Loop,
+    }
+}
+
+/// A pad's timing for the engine; `length` is the sample's seconds and tempo, when it has one.
+fn timing(p: &PadAssign, length: Option<(f32, Option<f32>)>, time: &KitTime, midi: Option<PadMidi>) -> Timing {
+    let bar = if time.bar_beats.is_finite() && time.bar_beats > 0.0 { time.bar_beats } else { 4.0 };
+    let sync = p.sync();
+    let lock = match (p.mode, sync, length) {
+        (PadMode::Loop, rig::samples::Sync::Repitch | rig::samples::Sync::Warp, Some((secs, tempo))) => {
+            let bars = if p.bars > 0.0 { p.bars } else { rig::samples::loop_bars(secs, tempo, bar as f32) };
+            bars as f64 * bar
+        }
+        _ => 0.0,
+    };
+    let follow = match p.then {
+        Then::Stop => Follow::Nothing,
+        Then::NextStep => Follow::NextStep,
+        _ => p.follow_pad().map_or(Follow::Nothing, |t| Follow::Pad(t as u16)),
+    };
+    Timing {
+        every: p.start().every(bar),
+        retrigger: p.press == Press::Trigger,
+        lock,
+        sync: match sync {
+            rig::samples::Sync::Off => Sync::Off,
+            rig::samples::Sync::Repitch => Sync::Repitch,
+            rig::samples::Sync::Warp => Sync::Warp,
+        },
+        follow,
+        after: p.after as f64 * bar,
+        midi,
+    }
+}
+
+/// A MIDI pad's messages for the engine; None when its device is not plugged in.
+fn pad_midi(m: &rig::samples::PadMidi, mode: PadMode, time: &KitTime) -> Option<PadMidi> {
+    let port = (time.port_of)(&m.device)?;
+    let mut out = PadMidi { port, ..PadMidi::default() };
+    for (k, (msg, len)) in m.press(false).into_iter().take(3).enumerate() {
+        out.on[k] = msg;
+        out.lens[k] = len;
+        out.n = k as u8 + 1;
+    }
+    let ch = m.channel.clamp(1, 16) - 1;
+    match m.kind {
+        MidiKind::Cc if mode == PadMode::Toggle => out.alt = m.press(true)[0].0,
+        MidiKind::Note => out.release = [0x80 | ch, m.number.min(127), 0],
+        _ => {}
+    }
+    Some(out)
+}
+
 /// Where a phone or the Mac opens the drop page (mpc-ui serves it on port 8790): this unit's
 /// address on the network (no packet is sent to find it), else its name with `.local`.
 fn drop_address() -> String {
@@ -972,7 +1066,7 @@ mod tests {
         assert_eq!(pads.len(), 16);
         assert_eq!((pads[0].pad, pads[15].pad, pads[15].slice), (16, 31, 15));
         assert_eq!(k.take_view(true).unwrap().message, "On pads B1-B16");
-        let kit = k.kit(&pads);
+        let kit = k.kit(&pads, &KitTime::default());
         assert!(kit.pads[16].buf.is_some() && kit.pads[0].buf.is_none());
         assert_eq!(kit.pads[16].buf.as_ref().unwrap().frames(), 88200 / 16);
     }

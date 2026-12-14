@@ -5,6 +5,66 @@
 use super::*;
 
 impl Brain {
+    /// Warm: the song before (its tails ring out, going back is instant), this one and the next.
+    pub(super) fn warm_songs(&self, p: Position) -> Vec<String> {
+        [p.song.checked_sub(1), Some(p.song), Some(p.song + 1)].iter().flatten().filter_map(|&i| self.set.song(i)).map(|s| s.song_id.clone()).collect()
+    }
+
+    /// Loads the songs around this one again once memory is back: the guard (`tick`) let them go
+    /// when it ran short, and nothing else loads them before the set moves. Waits `REWARM_AFTER`
+    /// after it ran short and wants `WARM_NEEDS_MB` free, so it cannot bounce. Ours, 2026-12-13
+    /// (a bench on Angels left the songs around it gone with 1.6 GB free).
+    pub fn rewarm(&mut self, h: &mut dyn Hosts, o: &mut dyn Out, now: Instant) {
+        // On the song where it ran short, each time again waits twice as long; a move starts over.
+        let times = if self.short_pos == Some(self.pos.song) { self.short_count.max(1) } else { 1 };
+        let wait = (REWARM_AFTER * (1u32 << (times - 1).min(5))).min(REWARM_MAX);
+        if self.short_at.is_some_and(|t| now.saturating_duration_since(t) < wait) {
+            return;
+        }
+        if self.rewarm_checked.is_some_and(|t| now.saturating_duration_since(t) < REWARM_EVERY) {
+            return;
+        }
+        self.rewarm_checked = Some(now);
+        if self.scratch.is_some() || h.mem_free_mb().is_none_or(|mb| mb < WARM_NEEDS_MB) {
+            return;
+        }
+        let p = self.pos;
+        let next = self.set.song(p.song + 1).map(|s| s.song_id.clone());
+        let before = p.song.checked_sub(1).and_then(|i| self.set.song(i)).map(|s| s.song_id.clone());
+        if [next, before].iter().flatten().all(|g| self.loaded.contains_key(g)) {
+            return;
+        }
+        let keep = self.warm_songs(p);
+        self.hold_around(p, &keep, h, o);
+        self.quiet_idle(o, now); // loaded ahead: not heard until its step plays
+        self.changed = true;
+    }
+
+    /// Starts a slot stopped for crash-looping again once there is the memory for it (what its
+    /// plugin takes plus `GAPLESS_MARGIN_MB`), at most every `REVIVE_EVERY`. Seen 13 Dec: the OOM
+    /// killer took a device piano three times, the slot was stopped and Fix You's piano stayed
+    /// silent until Live OS restarted.
+    pub fn revive(&mut self, h: &mut dyn Hosts, now: Instant) {
+        for s in 0..SLOTS {
+            if !self.used[s] || h.status(s) != SlotStatus::Stopped {
+                self.revived_at.remove(&s);
+                continue;
+            }
+            if self.revived_at.get(&s).is_some_and(|t| now.saturating_duration_since(*t) < REVIVE_EVERY) {
+                continue;
+            }
+            let plugin = self.devices.iter().zip(&self.device_slot).find(|(_, &d)| d == s).map(|(p, _)| p.clone()).or_else(|| self.shapes.get(&s).map(|(p, _)| p.clone()));
+            let need = plugin.map_or(NEW_SOUND_MB, |p| self.need_mb(&p, h));
+            self.revived_at.insert(s, now);
+            if h.mem_free_mb().is_some_and(|mb| mb < need + GAPLESS_MARGIN_MB) {
+                continue;
+            }
+            eprintln!("lived: slot {s} was stopped: starting it again ({} MB free)", h.mem_free_mb().unwrap_or(0));
+            h.restart(s);
+            self.changed = true;
+        }
+    }
+
     /// Lets go of the songs not in `keep` (after writing their edits), then loads the song at
     /// `p` and its warm neighbours that are not held yet.
     pub(super) fn hold_around(&mut self, p: Position, keep: &[String], h: &mut dyn Hosts, o: &mut dyn Out) {
@@ -81,6 +141,7 @@ impl Brain {
             if let Some((r, _)) = self.inserts.remove(&s) {
                 self.insert_given.remove(&r);
                 self.insert_names.remove(&r);
+            self.unit_kinds.remove(&r);
                 self.release_slot(r, h, &mut stopped);
             }
         }
@@ -95,10 +156,12 @@ impl Brain {
         if let Some((r, _)) = self.inserts.remove(&s) {
             self.insert_given.remove(&r);
             self.insert_names.remove(&r);
+            self.unit_kinds.remove(&r);
             self.release_slot(r, h, stopped);
         }
         stopped.extend(self.drop_fx_hosts(s, h));
         h.release(s);
+        self.unit_kinds.remove(&s);
         self.used[s] = false;
         self.names.remove(&s);
         self.shapes.remove(&s);
@@ -147,6 +210,7 @@ impl Brain {
             self.used[r] = false;
             self.insert_given.remove(&r);
             self.insert_names.remove(&r);
+            self.unit_kinds.remove(&r);
         }
         h.release(s);
         self.names.remove(&s);
@@ -165,6 +229,12 @@ impl Brain {
     }
 
     pub(super) fn free_memory(&mut self, need: u64, h: &mut dyn Hosts) -> bool {
+        // Send tails ringing out go first: a few seconds of reverb are worth less than a song.
+        if h.mem_free_mb().is_some_and(|mb| mb < need) {
+            for (x, _) in std::mem::take(&mut self.bus_tails) {
+                self.stop_fx_host(x.slot, h, None);
+            }
+        }
         let warm: Vec<String> = [self.pos.song.checked_sub(1), Some(self.pos.song + 1)]
             .into_iter()
             .flatten()

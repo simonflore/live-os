@@ -163,7 +163,7 @@ export component LqBadge inherits Rectangle {
     Text {
         text: "Q" + root.q;
         font-family: Type.face;
-        font-size: 13px;
+        font-size: Type.sz(13px);
         font-weight: 800;
         color: #111111;
         horizontal-alignment: center;
@@ -174,7 +174,7 @@ export component LqBadge inherits Rectangle {
 // A silkscreened section name.
 component Caption inherits Text {
     font-family: Type.face;
-    font-size: 13px;
+    font-size: Type.sz(13px);
     font-weight: 700;
     letter-spacing: 2px;
     color: Lq.print2;
@@ -209,7 +209,7 @@ export component LedKey inherits Pressable {
     in property <string> label;
     in property <bool> on;
     in property <color> lamp: Lq.led;
-    in property <length> font-size: 18px;
+    in property <length> font-size: Type.sz(18px);
     // A small picture above the name (a filter's curve, an LFO's shape): path commands, 64 x 26.
     in property <string> icon;
     property <bool> pictured: root.icon != "";
@@ -281,7 +281,7 @@ component GroupView {
         label: o.label;
         on: o.on;
         icon: o.path;
-        font-size: o.path != "" ? 15px : 18px;
+        font-size: Type.sz(o.path != "" ? 15px : 18px);
         clicked => { root.set(o.param, o.value, o.param2, o.value2); }
     }
 }
@@ -433,7 +433,7 @@ component KnobView {
                 height: parent.height - 24px;
                 text: root.s.step == 1 ? "On" : "Off";
                 font-family: Type.face;
-                font-size: 18px;
+                font-size: Type.sz(18px);
                 font-weight: 700;
                 color: root.s.step == 1 ? Lq.key-ink : Lq.print2;
                 horizontal-alignment: center;
@@ -470,7 +470,7 @@ component KnobView {
                     height: parent.height - 24px;
                     text: t;
                     font-family: Type.face;
-                    font-size: root.n > 3 ? 16px : 18px;
+                    font-size: Type.sz(root.n > 3 ? 16px : 18px);
                     font-weight: 700;
                     color: i == root.s.step ? Lq.key-ink : Lq.print2;
                     horizontal-alignment: center;
@@ -493,7 +493,7 @@ component KnobView {
                 width: parent.width - 24px;
                 text: root.s.display;
                 font-family: Type.face;
-                font-size: 24px;
+                font-size: Type.sz(24px);
                 font-weight: 700;
                 color: Lq.lcd-ink;
                 vertical-alignment: center;
@@ -578,7 +578,7 @@ component Drawbar {
             height: 16px;
             text: k + 1;
             font-family: Type.face;
-            font-size: 13px;
+            font-size: Type.sz(13px);
             font-weight: 700;
             color: #d8d2c8;
             horizontal-alignment: center;
@@ -614,7 +614,7 @@ component Drawbar {
             Text {
                 text: root.bar.label;
                 font-family: Type.face;
-                font-size: root.width < 96px ? 19px : 22px;
+                font-size: Type.sz(root.width < 96px ? 19px : 22px);
                 font-weight: 800;
                 color: root.ink;
                 horizontal-alignment: center;
@@ -628,7 +628,7 @@ component Drawbar {
         height: 26px;
         text: root.shown;
         font-family: Type.face;
-        font-size: 18px;
+        font-size: Type.sz(18px);
         font-weight: 700;
         color: #8f8f8f;
         horizontal-alignment: center;
@@ -678,7 +678,7 @@ component RowButton inherits Pressable {
         height: root.tile ? 28px : parent.height;
         text: root.item.name;
         font-family: Type.face;
-        font-size: root.tile ? 19px : 17px;
+        font-size: Type.sz(root.tile ? 19px : 17px);
         font-weight: root.item.on ? 800 : 600;
         color: Lq.key-ink;
         opacity: root.item.on ? 1.0 : 0.85;
@@ -692,7 +692,7 @@ component RowButton inherits Pressable {
         height: root.tile ? 22px : parent.height;
         text: (root.tile ? (root.item.installed ? "● " : "↓ ") : "") + root.item.detail;
         font-family: Type.face;
-        font-size: 14px;
+        font-size: Type.sz(14px);
         color: root.item.installed || !root.tile ? Lq.lcd-ink : #8a8a8a;
         horizontal-alignment: root.tile ? left : right;
         vertical-alignment: center;
@@ -795,7 +795,7 @@ export component LqPedal inherits Rectangle {
         vertical-alignment: center;
         text: root.name;
         font-family: Type.face;
-        font-size: 13px;
+        font-size: Type.sz(13px);
         font-weight: 700;
         wrap: word-wrap;
         color: Lq.key-ink;
@@ -845,7 +845,7 @@ export component LqAdd inherits Rectangle {
 // A plain black key, for − and + and the unit's moves.
 export component LqKey inherits Pressable {
     in property <string> label;
-    in property <length> font-size: 28px;
+    in property <length> font-size: Type.sz(28px);
     border-radius: 6px;
     background: Lq.key;
     Rectangle {
@@ -1033,7 +1033,7 @@ export component LqKnob inherits Rectangle {
             horizontal-alignment: center;
             text: root.live ? root.display : "";
             font-family: Type.face;
-            font-size: 21px;
+            font-size: Type.sz(21px);
             font-weight: 700;
             color: Lq.lcd-ink;
             vertical-alignment: center;
@@ -1070,7 +1070,7 @@ export component LqKnob inherits Rectangle {
             vertical-alignment: center;
             text: t.label;
             font-family: Type.face;
-            font-size: 13px;
+            font-size: Type.sz(13px);
             font-weight: t.on ? 800 : 600;
             letter-spacing: 1px;
             color: root.live ? Lq.key-ink : #555555;
@@ -1104,7 +1104,7 @@ component FlowTile inherits Pressable {
         height: 26px;
         text: root.tile.name;
         font-family: Type.face;
-        font-size: 17px;
+        font-size: Type.sz(17px);
         font-weight: 800;
         letter-spacing: 1px;
         color: Lq.key-ink;
@@ -1118,7 +1118,7 @@ component FlowTile inherits Pressable {
         height: 22px;
         text: root.tile.value;
         font-family: Type.face;
-        font-size: 14px;
+        font-size: Type.sz(14px);
         font-weight: 600;
         color: root.tile.dim ? #8a8a8a : Lq.print2;
         vertical-alignment: center;
@@ -1189,7 +1189,7 @@ component Scope inherits Rectangle {
         height: 22px;
         text: root.sect.title;
         font-family: Type.face;
-        font-size: 15px;
+        font-size: Type.sz(15px);
         font-weight: 700;
         letter-spacing: 2px;
         color: Lq.lcd-ink;
@@ -1242,7 +1242,7 @@ component Scope inherits Rectangle {
             y: m.y * 1px;
             text: m.text;
             font-family: Type.face;
-            font-size: 14px;
+            font-size: Type.sz(14px);
             font-weight: 700;
             color: Lq.lcd-dim;
         }
@@ -1274,7 +1274,7 @@ component Scope inherits Rectangle {
             Text {
                 text: o.label;
                 font-family: Type.face;
-                font-size: 15px;
+                font-size: Type.sz(15px);
                 font-weight: 800;
                 color: o.carrier ? Lq.lcd : Lq.lcd-ink;
                 horizontal-alignment: center;
@@ -1286,7 +1286,7 @@ component Scope inherits Rectangle {
             y: 0;
             text: "OPERATORS";
             font-family: Type.face;
-            font-size: 11px;
+            font-size: Type.sz(11px);
             font-weight: 700;
             letter-spacing: 2px;
             color: Lq.lcd-dim;
@@ -1299,7 +1299,7 @@ component Scope inherits Rectangle {
         height: 20px;
         text: root.sect.note;
         font-family: Type.face;
-        font-size: 16px;
+        font-size: Type.sz(16px);
         color: Lq.lcd-ink;
         opacity: 0.75;
         vertical-alignment: center;
@@ -1328,7 +1328,7 @@ component LedChip inherits Pressable {
         height: parent.height - 26px;
         text: root.label;
         font-family: Type.face;
-        font-size: 15px;
+        font-size: Type.sz(15px);
         font-weight: root.on ? 800 : 600;
         color: Lq.key-ink;
         opacity: root.on ? 1.0 : 0.82;
@@ -1376,7 +1376,7 @@ component WaveKey inherits Pressable {
         height: parent.height - 44px;
         text: root.opt.label;
         font-family: Type.face;
-        font-size: 15px;
+        font-size: Type.sz(15px);
         font-weight: root.opt.on ? 800 : 600;
         color: Lq.key-ink;
         opacity: root.opt.on ? 1.0 : 0.85;
@@ -1446,7 +1446,7 @@ export component S4Panel inherits Rectangle {
             width: 160px;
             text: root.title;
             font-family: Type.face;
-            font-size: 26px;
+            font-size: Type.sz(26px);
             font-weight: 800;
             font-italic: true;
             letter-spacing: 1px;
@@ -1461,7 +1461,7 @@ export component S4Panel inherits Rectangle {
             width: root.tab-w - 8px;
             height: 48px;
             label: name;
-            font-size: 16px;
+            font-size: Type.sz(16px);
             on: i == root.tab;
             lamp: Lq.nav;
             clicked => {
@@ -1475,7 +1475,7 @@ export component S4Panel inherits Rectangle {
             width: max(0px, parent.width - 148px - self.x - 8px);
             text: root.playing + (root.status != "" ? "   " + root.status : "");
             font-family: Type.face;
-            font-size: 16px;
+            font-size: Type.sz(16px);
             color: root.status != "" ? Lq.q : Lq.print2;
             vertical-alignment: center;
             overflow: elide;
@@ -1865,7 +1865,7 @@ export component S4Panel inherits Rectangle {
             height: parent.height;
             text: "Q-LINK PAGE";
             font-family: Type.face;
-            font-size: 13px;
+            font-size: Type.sz(13px);
             font-weight: 700;
             letter-spacing: 2px;
             color: Lq.print2;
@@ -1877,7 +1877,7 @@ export component S4Panel inherits Rectangle {
             height: parent.height;
             text: (root.page + 1) + "/" + root.pages;
             font-family: Type.face;
-            font-size: 24px;
+            font-size: Type.sz(24px);
             font-weight: 800;
             color: Lq.key-ink;
             horizontal-alignment: center;
@@ -1917,7 +1917,7 @@ export component S4Panel inherits Rectangle {
                 height: 20px;
                 text: "PAGE";
                 font-family: Type.face;
-                font-size: 13px;
+                font-size: Type.sz(13px);
                 font-weight: 700;
                 letter-spacing: 2px;
                 color: Lq.print2;
@@ -1929,7 +1929,7 @@ export component S4Panel inherits Rectangle {
                 height: 40px;
                 text: (root.page + 1) + "/" + root.pages;
                 font-family: Type.face;
-                font-size: 30px;
+                font-size: Type.sz(30px);
                 font-weight: 800;
                 color: Lq.key-ink;
                 horizontal-alignment: center;

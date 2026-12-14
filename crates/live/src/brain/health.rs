@@ -38,15 +38,19 @@ impl Brain {
     /// up runs on its own core, so it shows neither in the load nor as a dropout: this is the one
     /// place it shows. The totals ride along with the next view; a view is asked for only when
     /// the warning comes, goes or names another plugin.
-    pub fn set_late(&mut self, missed: &[u64; SLOTS], now: Instant) {
+    /// `heard`: of those, the ones missed while the slot was sounding. Only those warn: a host
+    /// loaded ahead or silent misses blocks no one hears (seen 2026-12-13: thousands of them in a
+    /// quarter of an hour, hardly any heard).
+    pub fn set_late(&mut self, missed: &[u64; SLOTS], heard: &[u64; SLOTS], now: Instant) {
         let mut grew = false;
         for s in 0..SLOTS {
-            let more = missed[s].saturating_sub(self.late[s]);
+            let more = heard[s].saturating_sub(self.late_heard[s]);
             if more > 0 {
                 self.late_lately[s] += more;
                 grew = true;
             }
             self.late[s] = missed[s];
+            self.late_heard[s] = heard[s];
         }
         if grew {
             let worst = (0..SLOTS).max_by_key(|&s| self.late_lately[s]).unwrap_or(0);
@@ -94,6 +98,12 @@ impl Brain {
         }
         for (a, &b) in h.slots.iter_mut().zip(slots) {
             *a = a.max(b);
+        }
+        let now = Instant::now();
+        for (t, &b) in self.sounded.iter_mut().zip(slots) {
+            if b > gapless::HEARD_LEVEL {
+                *t = Some(now);
+            }
         }
         h.out = h.out.max(out);
         h.limit_db = h.limit_db.max(limit_db);

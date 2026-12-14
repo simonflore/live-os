@@ -5,10 +5,16 @@
 
 use setlist::Position;
 use ui::demo::demo_set;
-use ui::{render, render_pressed, write_ppm, Page, Snapshot, Source, Stage, AMBER_RGB, LANDSCAPE_H, LANDSCAPE_W};
+use ui::{render, render_pressed, render_then, write_ppm, Page, Snapshot, Source, Stage, AMBER_RGB, LANDSCAPE_H, LANDSCAPE_W};
 
 fn stage(pos: Position) -> Stage {
     Stage::new(demo_set(), Source::Cached, pos)
+}
+
+/// Where the Perform grid puts the stage's song tiles.
+fn grid_of(st: &Stage) -> ui::view::Grid {
+    let rows: Vec<ui::view::Row> = ui::view::setlist_rows(&st.set, st.pos).into_iter().filter(|r| r.kind == ui::view::RowKind::Song).collect();
+    ui::view::song_grid(&rows)
 }
 
 fn save(snap: &Snapshot, name: &str) {
@@ -105,8 +111,8 @@ fn a_song_with_one_step_gives_the_step_band_back_to_the_songs() {
     // and songs at y 190. Where the band and strip would be, a one-step song draws nothing amber.
     let tile_edge = |s: &Snapshot, y: u32| count(s, AMBER_RGB, 24, 72 + y + 20, 28, 72 + y + 40);
     let many = render(&stage(Position::start()), Page::Perform).unwrap();
-    // Song 5 has no steps at all; its tile is on the second line, 70 px down.
-    for (name, st, line) in [("one", one_step_song(), 0), ("none", stage(Position { song: 4, step: 0 }), 70)] {
+    // Song 5 has no steps at all; its tile is on the third line, under the medley's line and name.
+    for (name, st, line) in [("one", one_step_song(), 0), ("none", stage(Position { song: 4, step: 0 }), 164)] {
         let one = render(&st, Page::Perform).unwrap();
         save(&one, &format!("perform-{name}-step.ppm"));
         assert!(tile_edge(&one, 58 + line) > 40 && tile_edge(&one, 190 + line) == 0, "{name}: songs at y 58");
@@ -314,8 +320,12 @@ fn the_light_look_turns_the_screen_light_and_keeps_now_amber() {
 fn perform_opens_on_the_songs_with_the_current_one_lit() {
     let snap = render(&stage(Position { song: 3, step: 2 }), Page::Perform).unwrap();
     save(&snap, "perform-songs.ppm");
-    // Four tiles a line, 227 px apart, from (24, 72 + 190): song 4 ends the first line.
-    let tile = |i: u32| count(&snap, AMBER_RGB, 24 + (i % 4) * 227, 262 + (i / 4) * 70, 24 + (i % 4) * 227 + 219, 262 + (i / 4) * 70 + 62);
+    // Tiles 227 px apart from (24, 72 + 190), placed by the grid: song 4 is the medley's second.
+    let grid = grid_of(&stage(Position { song: 3, step: 2 }));
+    let tile = |i: usize| {
+        let (col, y) = (grid.tiles[i].0 as u32 * 227 + 24, grid.tiles[i].1 as u32 + 262);
+        count(&snap, AMBER_RGB, col, y, col + 219, y + 62)
+    };
     // The current song's tile has the amber edge (design system, 2026-12-09), the others none.
     assert!(tile(3) > 400, "the current song's tile is lit amber: {}", tile(3));
     assert!(tile(0) < 50 && tile(4) < 50);
@@ -419,11 +429,11 @@ fn the_last_song_tile_adds_a_song() {
     // the library from there).
     use std::{cell::RefCell, rc::Rc};
     let st = stage(Position::start());
-    let songs = st.set.entries.iter().filter(|e| matches!(e, setlist::Entry::Song(_))).count();
+    let add = grid_of(&st).add;
     let snap = render(&st, Page::Perform).unwrap();
     save(&snap, "perform-add-song.ppm");
-    // The tile's centre: the grid starts at (24, 72 + 190), tiles 227 px apart, lines 70 px.
-    let (x, y) = (24 + (songs % 4) as u32 * 227 + 110, 72 + 190 + (songs / 4) as u32 * 70 + 31);
+    // The tile's centre: the grid starts at (24, 72 + 190), tiles 227 px apart, placed by the grid.
+    let (x, y) = (24 + add.0 as u32 * 227 + 110, 72 + 190 + add.1 as u32 + 31);
     let opened = Rc::new(RefCell::new(None::<i32>));
     let rec = opened.clone();
     ui::render_tapped_extra(&st, Page::Perform, x as f32, y as f32, move |app| {
@@ -432,4 +442,85 @@ fn the_last_song_tile_adds_a_song() {
     })
     .unwrap();
     assert_eq!(*opened.borrow(), Some(-1), "the tile at ({x}, {y}) opens the new song sheet");
+}
+
+/// The instrument picker with more plugins than fit on the screen (five rows of four).
+fn many_plugins(app: &ui::App) {
+    let items: Vec<ui::PluginItem> = (1..=30).map(|i| ui::PluginItem { name: format!("Plugin {i}").into(), maker: "Maker".into() }).collect();
+    app.set_plugins(std::rc::Rc::new(slint::VecModel::from(items)).into());
+    app.set_picker_open(true);
+}
+
+/// The picker's cards, below its title.
+fn picker_cards(snap: &Snapshot) -> Vec<[u8; 3]> {
+    let mut out = Vec::new();
+    for y in 200..LANDSCAPE_H - 80 {
+        for x in 24..1260 {
+            out.push(snap.pixels[(y * snap.width + x) as usize]);
+        }
+    }
+    out
+}
+
+#[test]
+fn the_instrument_picker_scrolls_by_touch_to_plugins_below_the_screen() {
+    // Seen 2026-12-13: with more plugins than fit, the ones below could not be reached.
+    let still = render_then(&stage(Position::start()), Page::Sound, many_plugins, |_, _| {}).unwrap();
+    let dragged = render_then(&stage(Position::start()), Page::Sound, many_plugins, |_, w| ui::drag(w, (640.0, 600.0), (640.0, 250.0))).unwrap();
+    save(&dragged, "picker-dragged.ppm");
+    assert_ne!(picker_cards(&still), picker_cards(&dragged), "a finger dragged up moves the list");
+}
+
+#[test]
+fn the_big_wheel_scrolls_the_instrument_picker() {
+    let still = render_then(&stage(Position::start()), Page::Sound, many_plugins, |_, _| {}).unwrap();
+    let turned = render_then(&stage(Position::start()), Page::Sound, many_plugins, |a, _| a.invoke_list_wheel(3)).unwrap();
+    save(&turned, "picker-wheel.ppm");
+    assert_ne!(picker_cards(&still), picker_cards(&turned), "the wheel moves the list");
+    // Back up past the top stops at the top.
+    let back = render_then(&stage(Position::start()), Page::Sound, many_plugins, |a, _| {
+        a.invoke_list_wheel(3);
+        slint::platform::update_timers_and_animations();
+        a.invoke_list_wheel(-9);
+    })
+    .unwrap();
+    assert_eq!(picker_cards(&still), picker_cards(&back));
+}
+
+#[test]
+fn a_medley_gets_its_own_line_under_its_name_and_its_songs_beside_the_steps() {
+    // Ours (2026-12-13): a medley starts its own line under its name, lit amber while one of its
+    // songs plays; in the strip, its song before and after sit beside the steps.
+    let st = stage(Position { song: 3, step: 2 });
+    let snap = render(&st, Page::Perform).unwrap();
+    save(&snap, "perform-medley.ppm");
+    let band = &grid_of(&st).bands[0];
+    let y = 262 + band.y as u32;
+    // The rule under the name, amber because a medley song plays.
+    assert!(count(&snap, AMBER_RGB, 24, y + 18, 24 + 2 * 227 - 8, y + 20) > 400, "the medley's rule is lit");
+    // Not playing: the same rule is grey.
+    let off = render(&stage(Position::start()), Page::Perform).unwrap();
+    assert!(count(&off, AMBER_RGB, 24, y + 18, 24 + 2 * 227 - 8, y + 20) < 20, "the rule is grey when no medley song plays");
+    // A tap on the strip's first cell (Neon Tide, before the steps) goes to that song.
+    use std::{cell::RefCell, rc::Rc};
+    let picked = Rc::new(RefCell::new(None::<i32>));
+    let rec = picked.clone();
+    ui::render_tapped_extra(&st, Page::Perform, 100.0, 72.0 + 92.0 + 18.0, move |app| {
+        let rec = rec.clone();
+        app.on_pick(move |i| *rec.borrow_mut() = Some(i));
+    })
+    .unwrap();
+    assert_eq!(*picked.borrow(), Some(2), "the cell before the steps goes to the medley's previous song");
+}
+
+#[test]
+fn edge_swipes_rest_while_the_morphs_or_pads_window_is_up() {
+    // A swipe in from an edge closed the window and changed page under it (MORPHS, 2026-12-13).
+    let opens: [fn(&ui::App); 2] = [|a| a.set_morphs_open(true), |a| a.set_pads_open(true)];
+    for (i, open) in opens.into_iter().enumerate() {
+        let free = std::rc::Rc::new(std::cell::Cell::new(true));
+        let f = free.clone();
+        render_then(&stage(Position::start()), Page::Sound, open, move |a, _| f.set(a.get_edges_free())).unwrap();
+        assert!(!free.get(), "window {i}: the edges swipe while it is up");
+    }
 }

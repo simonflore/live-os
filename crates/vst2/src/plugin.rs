@@ -567,15 +567,19 @@ impl Ctl {
         // when they were set and moved afterwards. A parameter that never reads back what it was
         // given is an action (a sample browser picks a sample when set): it is set once,
         // never again. On the stack, so no allocation; indices past the map are not re-set.
+        // Only parameters the plugin has: a state may hold more (an FX rack state carries the
+        // Clocks newer rack plugins have).
+        let n = self.info().num_params;
+        let params = || st.params.iter().filter(move |(i, _)| *i >= 0 && *i < n);
         let mut held = [0u64; HELD_WORDS];
-        for (i, v) in &st.params {
+        for (i, v) in params() {
             self.set_parameter(*i, *v);
             let k = *i as usize;
             if *i >= 0 && k < HELD_WORDS * 64 && self.get_parameter(*i) == *v {
                 held[k / 64] |= 1 << (k % 64);
             }
         }
-        for (i, v) in &st.params {
+        for (i, v) in params() {
             let k = *i as usize;
             if *i >= 0 && k < HELD_WORDS * 64 && held[k / 64] & (1 << (k % 64)) != 0 && self.get_parameter(*i) != *v {
                 self.set_parameter(*i, *v);

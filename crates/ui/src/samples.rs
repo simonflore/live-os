@@ -152,7 +152,62 @@ pub fn demo_view() -> rig::proto::View {
     });
     v.wave = Some(Wave { id: "amen-break-136".into(), window: (0, frames), columns });
     v.playhead = Some(80_000);
+    v.board = Some(demo_board(false));
     v
+}
+
+/// The pad board for screenshots: a loop playing, one waiting for its bar, a MIDI pad, a pad that
+/// hands over to the next; `midi`: the MIDI pad picked.
+pub fn demo_board(midi: bool) -> rig::samples::BoardView {
+    use rig::samples::{BoardField, BoardPad, BoardView};
+    let pad = |pad: u8, label: &str, looping: bool, follows: bool, step: bool| BoardPad { pad, label: label.into(), midi: false, looping, follows, step };
+    let f = |key: &str, label: &str, value: &str| BoardField { key: key.into(), label: label.into(), value: value.into() };
+    let mut pads = vec![
+        pad(0, "amen-break-136 · 1", false, false, false),
+        pad(1, "amen-break-136 · 2", false, false, false),
+        pad(2, "amen-break-136 · 3", false, false, false),
+        pad(3, "amen-break-136 · 4", false, false, false),
+        pad(4, "crowd-hey", false, false, false),
+        pad(5, "horn-stab-Eb", false, false, true),
+        pad(8, "apache-loop", true, false, false),
+        pad(9, "funky-drummer", true, true, false),
+        pad(10, "funky-drummer fill", false, true, false),
+    ];
+    pads.push(BoardPad { pad: 12, label: "PC 12 bank 0/1".into(), midi: true, looping: false, follows: false, step: false });
+    pads.push(BoardPad { pad: 13, label: "CC 64 = 127".into(), midi: true, looping: false, follows: false, step: false });
+    let then = vec![f("then", "THEN", "To Next"), f("after", "WHEN", "After 8 bars")];
+    if midi {
+        return BoardView {
+            pads,
+            selected: 12,
+            kind: "midi".into(),
+            title: "MIDI · Stage piano".into(),
+            detail: "PC 12 bank 0/1".into(),
+            place: "SONG".into(),
+            rows: vec![
+                vec![f("device", "DEVICE", "Stage piano"), f("channel", "CHANNEL", "2"), f("kind", "SENDS", "Program")],
+                vec![f("number", "PROGRAM", "12"), f("bank", "BANK", "0"), f("start", "STARTS", "Next bar")],
+                vec![f("then", "THEN", "Stop")],
+            ],
+            playing: 1 << 8,
+            waiting: 1 << 9,
+        };
+    }
+    BoardView {
+        pads,
+        selected: 9,
+        kind: "sample".into(),
+        title: "funky-drummer".into(),
+        detail: "Whole sample".into(),
+        place: "SONG".into(),
+        rows: vec![
+            vec![f("mode", "PLAYS", "Loop"), f("start", "STARTS", "Next bar"), f("level", "LEVEL", "-3 dB")],
+            vec![f("sync", "TEMPO", "Warp"), f("bars", "LENGTH", "2 bars"), f("press", "PRESS AGAIN", "Stops it")],
+            then,
+        ],
+        playing: 1 << 8,
+        waiting: 1 << 9,
+    }
 }
 
 #[cfg(test)]

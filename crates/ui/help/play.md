@@ -9,16 +9,16 @@ Only for a song with more than one step. Tap a step to go there; [−] and [+] g
 ## The sounds
 area: 24 150 900 500
 hands: PADS 1-8 | PADS 9-16 | Q-LINKS | WHEEL
-One row per sound on this step. Tap a row, or touch a Q-Link, and it opens into its four knobs; Q4 is always its level. The wheel browses the open sound's presets in cyan without loading; push it ([PUSH TO LOAD]) to load. [ON] mutes and unmutes it, [NAME] renames it. The row folds again on a step change or a tap outside. The last row is the step's reverb and delay ([FX]).
+One row per sound (AUX: your aux keyboard plays it). Tap a row, or touch a Q-Link, and it opens into its four knobs; Q4 is its level. The wheel browses its presets in cyan; push it ([PUSH TO LOAD]) to load. [ON] mutes it, [NAME] renames it, ◀ ▶ load the preset before or after, [MORE] opens the full Sound page. Then the step's reverb and delay ([FX]). [ALSO ON THIS STEP]: an arp, a morph or a scale lock that only Full mode edits ([OPEN IN FULL]).
 
 ## Next song
 area: 940 150 316 104
-What comes after this song, so you can get ready.
+What comes after this song, so you can get ready. CUT: the change to it is not gapless, so held notes end there (its Gapless is off, or there is no memory for its own copy of a piano, organ or synth device).
 
 ## Your hands
-area: 940 262 316 300
+area: 940 262 316 390
 Which sound your keys play right now. A step that borrows an earlier step's sounds says so in amber: edits here change that step too, and [MAKE OWN] gives this step its own copy.
 
 ## Keys
 area: 24 670 1232 58
-Where each sound sits on the keybed: splits and layers at a glance. [MORE] lists what else plays on this step that Simple can't edit; [FULL] in the footer opens Full mode.
+Where each sound sits on the keybed: splits and layers at a glance, in the sounds' colours.

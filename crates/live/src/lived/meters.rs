@@ -20,6 +20,8 @@ pub(super) struct Meters {
     pub(super) load: AtomicU32,
     /// Blocks each slot's host has missed so far (`Engine::missed`).
     pub(super) missed: [std::sync::atomic::AtomicU64; SLOTS],
+    /// Of `missed`, the heard ones (`Engine::missed_heard`).
+    pub(super) missed_heard: [std::sync::atomic::AtomicU64; SLOTS],
     /// The mix before the master EQ and limiter, and each FX unit's return (reverb, delay).
     pub(super) mix: AtomicU32,
     pub(super) fx: [AtomicU32; 2],
@@ -33,6 +35,9 @@ pub(super) struct Meters {
     pub(super) parts: [AtomicU32; rig::parts::MAX_PARTS],
     pub(super) beat: std::sync::atomic::AtomicU64,
     pub(super) seq: AtomicU32,
+    /// The sample pads playing and waiting for their boundary (a bit per pad), and the bank shown.
+    pub(super) pads: [std::sync::atomic::AtomicU64; 2],
+    pub(super) pad_bank: AtomicU32,
     /// The keys held now (`live::zone::KeysDown::bits`), for the keyboards on screen.
     pub(super) keys: [std::sync::atomic::AtomicU64; 2],
     /// Tempo following (`live::beat`): the brain asks for the line in (`listen`), the render
@@ -46,7 +51,7 @@ pub(super) struct Meters {
 
 impl Meters {
     pub(super) fn new() -> Meters {
-        Meters { slots: std::array::from_fn(|_| AtomicU32::new(0)), line: AtomicU32::new(0), usb: AtomicU32::new(0), out: AtomicU32::new(0), limit: AtomicU32::new(0), xruns: std::sync::atomic::AtomicU64::new(0), load: AtomicU32::new(0), missed: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)), mix: AtomicU32::new(0), fx: [AtomicU32::new(0), AtomicU32::new(0)], scope: Ring::new(0.0), port_rx: std::array::from_fn(|_| AtomicU32::new(0)), port_tx: std::array::from_fn(|_| AtomicBool::new(false)), parts: std::array::from_fn(|_| AtomicU32::new(0)), beat: std::sync::atomic::AtomicU64::new(0), seq: AtomicU32::new(0), keys: [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)], listen: AtomicBool::new(false), line_dec: Ring::new(0.0), dec_count: std::sync::atomic::AtomicU64::new(0), dec_beat: std::sync::atomic::AtomicU64::new(f64::NAN.to_bits()) }
+        Meters { slots: std::array::from_fn(|_| AtomicU32::new(0)), line: AtomicU32::new(0), usb: AtomicU32::new(0), out: AtomicU32::new(0), limit: AtomicU32::new(0), xruns: std::sync::atomic::AtomicU64::new(0), load: AtomicU32::new(0), missed: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)), missed_heard: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)), mix: AtomicU32::new(0), fx: [AtomicU32::new(0), AtomicU32::new(0)], scope: Ring::new(0.0), port_rx: std::array::from_fn(|_| AtomicU32::new(0)), port_tx: std::array::from_fn(|_| AtomicBool::new(false)), parts: std::array::from_fn(|_| AtomicU32::new(0)), beat: std::sync::atomic::AtomicU64::new(0), seq: AtomicU32::new(0), pads: [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)], pad_bank: AtomicU32::new(0), keys: [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)], listen: AtomicBool::new(false), line_dec: Ring::new(0.0), dec_count: std::sync::atomic::AtomicU64::new(0), dec_beat: std::sync::atomic::AtomicU64::new(f64::NAN.to_bits()) }
     }
     /// Keeps the highest value until the reader takes it.
     pub(super) fn hold(a: &AtomicU32, v: f32) {

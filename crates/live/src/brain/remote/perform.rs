@@ -214,6 +214,7 @@ impl Brain {
         for m in old.iter().filter(|m| !list.contains(m)) {
             if let Some(s) = self.morph_slot(t, m) {
                 h.call(s, Req::SetParam { index: m.param, value: m.from });
+                self.shapes.remove(&s); // that value is saved with the sound
             }
         }
         match t {
@@ -376,6 +377,7 @@ impl Brain {
             transpose: e.transpose.map(|_| s.transpose),
             timing: e.timing.as_ref().map(|_| if s.timing == sounds::Timing::Grid { "grid".into() } else { "free".into() }),
             swing: e.swing.map(|_| s.swing),
+            gapless: e.gapless.map(|_| s.gapless),
         };
         if let Some(t) = e.transpose {
             s.transpose = t.clamp(-12, 12);
@@ -386,11 +388,16 @@ impl Brain {
         if let Some(v) = e.swing {
             s.swing = v.clamp(50.0, 75.0);
         }
-        let now = json!({ "transpose": s.transpose, "timing": if s.timing == sounds::Timing::Grid { "grid" } else { "free" }, "swing": s.swing });
+        let flip = e.gapless.is_some_and(|v| v != s.gapless);
+        let now = json!({ "transpose": s.transpose, "timing": if s.timing == sounds::Timing::Grid { "grid" } else { "free" }, "swing": s.swing, "gapless": e.gapless.unwrap_or(s.gapless) });
         self.message = "Claude changed the song's settings".into();
         self.mark = super::super::Mark::Nothing;
         self.edited();
-        self.apply(h, o);
+        if flip {
+            self.flip_gapless(h, o); // applies
+        } else {
+            self.apply(h, o);
+        }
         self.tell_transport(o);
         Ok((now, Some(Ask::SetSong(inv))))
     }

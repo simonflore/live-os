@@ -53,6 +53,34 @@ pub fn setup(who: &str, cpu: Option<usize>, prio: i32) -> RtStatus {
     RtStatus { fifo, affinity, mlocked }
 }
 
+/// A helper thread that must keep up but may wait for the audio: SCHED_FIFO at `prio` (below
+/// the audio's) on any of `cpus`. Best effort: a failed step prints one warning line on stderr.
+#[cfg(target_os = "linux")]
+pub fn helper(who: &str, cpus: &[usize], prio: i32) -> bool {
+    unsafe {
+        let mut p: libc::sched_param = std::mem::zeroed();
+        p.sched_priority = prio;
+        let rc = libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &p);
+        if rc != 0 {
+            eprintln!("{who}: warning: SCHED_FIFO failed ({})", std::io::Error::from_raw_os_error(rc));
+        }
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        for &c in cpus.iter().filter(|&&c| c < libc::CPU_SETSIZE as usize) {
+            libc::CPU_SET(c, &mut set);
+        }
+        let pinned = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) == 0;
+        if !pinned {
+            warn(who, "pinning");
+        }
+        rc == 0 && pinned
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn helper(_who: &str, _cpus: &[usize], _prio: i32) -> bool {
+    false
+}
+
 #[cfg(target_os = "linux")]
 fn pin(cpu: usize) -> bool {
     if cpu >= libc::CPU_SETSIZE as usize {

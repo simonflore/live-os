@@ -884,7 +884,7 @@ fn the_scratch_step_gives_back_the_whole_song_pins_presets_and_song_settings_inc
     ask(&mut r, &mut b, &mut h, &mut o, Ask::Save);
     let saved = files(&d.join("sounds"));
     ask(&mut r, &mut b, &mut h, &mut o, Ask::Scratch { on: true });
-    ask(&mut r, &mut b, &mut h, &mut o, Ask::SetSong(rig::control::SongEdit { transpose: Some(2), timing: None, swing: None }));
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::SetSong(rig::control::SongEdit { transpose: Some(2), timing: None, swing: None, gapless: None }));
     ask(&mut r, &mut b, &mut h, &mut o, Ask::Scratch { on: false });
     let st = here(&mut r, &mut b, &mut h, &mut o);
     assert_eq!(st["perform_knobs"][0]["name"], "Cutoff", "the pin is back: {st}");
@@ -1231,12 +1231,19 @@ fn scenes_steps_and_the_song_are_set_absolutely() {
     assert_eq!(st["plays_sounds_of"], "Verse");
     assert!(r.answer(&mut b, Ask::SetStep(StepEdit { same_as: Some(1), ..Default::default() }), &mut h, &mut o).is_err(), "not itself");
     // The song's settings come back with undo.
-    let a = ask(&mut r, &mut b, &mut h, &mut o, Ask::SetSong(SongEdit { transpose: Some(30), timing: Some("Grid".into()), swing: Some(60.0) }));
+    let a = ask(&mut r, &mut b, &mut h, &mut o, Ask::SetSong(SongEdit { transpose: Some(30), timing: Some("Grid".into()), swing: Some(60.0), gapless: None }));
     assert_eq!((a["transpose"].clone(), a["timing"].clone()), (serde_json::json!(12), serde_json::json!("grid")));
     assert!(r.answer(&mut b, Ask::SetSong(SongEdit { timing: Some("loose".into()), ..Default::default() }), &mut h, &mut o).is_err());
     ask(&mut r, &mut b, &mut h, &mut o, Ask::Undo);
     let st = here(&mut r, &mut b, &mut h, &mut o);
     assert_eq!((st["song"]["transpose"].clone(), st["song"]["timing"].clone(), st["song"]["swing"].clone()), (serde_json::json!(0), serde_json::json!("free"), serde_json::json!(50.0)));
+    // Gapless: on by default, off and back with undo.
+    assert_eq!(st["song"]["gapless"], true);
+    let a = ask(&mut r, &mut b, &mut h, &mut o, Ask::SetSong(SongEdit { gapless: Some(false), ..Default::default() }));
+    assert_eq!(a["gapless"], false);
+    assert_eq!(here(&mut r, &mut b, &mut h, &mut o)["song"]["gapless"], false);
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::Undo);
+    assert_eq!(here(&mut r, &mut b, &mut h, &mut o)["song"]["gapless"], true);
 }
 
 #[test]
@@ -1451,6 +1458,38 @@ fn moving_on_while_trying_puts_the_step_back_first() {
     assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().trying.is_none());
     ask(&mut r, &mut b, &mut h, &mut o, Ask::Goto { song: 0, step: 0 });
     assert_eq!(sound_names(&mut r, &mut b, &mut h, &mut o), vec!["Mine".to_string()]);
+}
+
+#[test]
+fn while_trying_the_engines_next_and_the_footswitch_step_through_presets_not_the_set() {
+    // Seen 2026-12-13 in review of the shortcut guide: on the unit a plain + (and a footswitch tap)
+    // reaches the brain as the engine's fast Next, not as the button, and moved the set on.
+    let (_d, mut b, mut h, mut o, _r) = trying_ready("try-next");
+    b.command(Cmd::TryPresets { kind: "step".into(), from: None, letter: None }, &mut h, &mut o);
+    rest(&mut b, &mut h, &mut o);
+    b.surface(live::brain::FromRender::Next, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!((v.song, v.step), (0, 0), "the set stays where it is");
+    assert_eq!(v.trying.unwrap().name, "Beta");
+    b.surface(live::brain::FromRender::Prev, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!((v.song, v.step), (0, 0), "the set stays where it is");
+    assert_eq!(v.trying.unwrap().name, "Alpha");
+}
+
+#[test]
+fn while_trying_the_screens_next_and_prev_both_step_through_presets() {
+    // Review 2026-12-13: the screen's NEXT (Cmd::Next) stepped the presets, its PREV (Cmd::Prev)
+    // moved the set and ended trying.
+    let (_d, mut b, mut h, mut o, _r) = trying_ready("try-cmd-prev");
+    b.command(Cmd::TryPresets { kind: "step".into(), from: None, letter: None }, &mut h, &mut o);
+    rest(&mut b, &mut h, &mut o);
+    b.command(Cmd::Next, &mut h, &mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().trying.unwrap().name, "Beta");
+    b.command(Cmd::Prev, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!((v.song, v.step), (0, 0), "the set stays where it is");
+    assert_eq!(v.trying.expect("still trying").name, "Alpha");
 }
 
 #[test]

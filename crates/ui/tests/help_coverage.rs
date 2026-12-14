@@ -231,3 +231,213 @@ fn every_key_the_help_names_is_still_on_the_screen() {
     }
     assert!(bad.is_empty(), "keys the help names that the screens no longer print:\n{}", bad.join("\n"));
 }
+
+// ---------------------------------------------------------------- the hardware shortcut guide
+// help/hardware.md (src/shortcuts.rs): Settings > SHORTCUTS and site/shortcuts.html.
+
+use ui::shortcuts;
+
+/// Key caps the guide may print that are not a button of buttons.md.
+const NOT_BUTTONS: &[&str] = &["PADS 1-8", "PADS 9-16", "Q1", "Q2", "Q3", "Q4", "WHEEL", "FOOTSWITCH", "PEDAL", "POWER"];
+
+#[test]
+fn the_guide_fits_its_window() {
+    let g = shortcuts::parse(shortcuts::SOURCE).expect("hardware.md parses");
+    assert!(!g.lead.is_empty(), "hardware.md: no lead");
+    // One line of 1060 px under the title: about 140 characters at the largest text size.
+    assert!(g.lead.chars().count() <= 140, "hardware.md: the lead has {} characters, one line holds 140", g.lead.chars().count());
+    // shortcuts.slint: groups 54 px apart and rows 44 px apart from y 112, in 664 px.
+    assert!(g.groups.len() <= 10, "{} groups, the window lists 10", g.groups.len());
+    let mut bad = Vec::new();
+    for grp in &g.groups {
+        if grp.rows.is_empty() || grp.rows.len() > 12 {
+            bad.push(format!("{}: {} rows, the window shows 1 to 12", grp.title, grp.rows.len()));
+        }
+        if grp.title.chars().count() > 24 {
+            bad.push(format!("{}: group title over 24 characters", grp.title));
+        }
+        for r in &grp.rows {
+            if r.text.chars().count() > 96 {
+                bad.push(format!("{} › {}: over 96 characters, two lines at most", grp.title, r.text));
+            }
+            if r.caps().count() > 5 {
+                bad.push(format!("{} › {}: over five key caps", grp.title, r.text));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "hardware.md to fix:\n{}", bad.join("\n"));
+}
+
+#[test]
+fn the_guide_names_every_button_with_a_job_and_only_those() {
+    let g = shortcuts::parse(shortcuts::SOURCE).expect("hardware.md parses");
+    let cards = help::parse(help::BUTTONS).expect("buttons.md parses");
+    let rows: Vec<Vec<&str>> = g.groups.iter().flat_map(|grp| grp.rows.iter().map(|r| r.caps().collect())).collect();
+    let mut bad = Vec::new();
+    for caps in &rows {
+        for c in caps {
+            match cards.topics.iter().find(|t| t.label == *c) {
+                Some(t) if t.body.starts_with("Not used") => bad.push(format!("[{c}]: its card says Live OS does not use it")),
+                Some(_) => {}
+                None if NOT_BUTTONS.contains(c) => {}
+                None => bad.push(format!("[{c}]: not a label in buttons.md (or add it to NOT_BUTTONS)")),
+            }
+        }
+    }
+    for t in &cards.topics {
+        if t.body.starts_with("Not used") {
+            continue;
+        }
+        if !rows.iter().any(|caps| caps.contains(&t.label.as_str())) {
+            bad.push(format!("{}: [{}] has a job and no row", t.title, t.label));
+        }
+        if !t.shift.is_empty() && t.label != "SHIFT" && !rows.iter().any(|caps| caps.contains(&"SHIFT") && caps.contains(&t.label.as_str())) {
+            bad.push(format!("{}: it has a SHIFT job and no [SHIFT] + [{}] row", t.title, t.label));
+        }
+    }
+    assert!(bad.is_empty(), "hardware.md and buttons.md disagree:\n{}", bad.join("\n"));
+}
+
+/// A `NAME: f64 = 2.0;` constant of a source file, as "2 s" / "0.7 s".
+fn seconds(rel: &str, name: &str) -> String {
+    let src = read(rel);
+    let at = src.find(&format!("{name}: f64 = ")).unwrap_or_else(|| panic!("{name} in {rel}"));
+    let v: f64 = src[at + name.len() + 8..].split(';').next().unwrap().trim().parse().expect("a number");
+    format!("{v} s")
+}
+
+#[test]
+fn the_guide_gives_the_engines_hold_times() {
+    let src = shortcuts::SOURCE;
+    let combo = seconds("../live/src/combos.rs", "COMBO_HOLD_S");
+    let skip = seconds("../live/src/combos.rs", "BOOT_SKIP_HOLD_S");
+    let window = seconds("../live/src/combos.rs", "BOOT_SKIP_WINDOW_S");
+    let foot = seconds("../live/src/main.rs", "FOOTSWITCH_HOLD_S");
+    for (what, want) in [
+        ("SHIFT + MENU", format!("[SHIFT] + [MENU] held {combo}")),
+        ("SHIFT + STOP", format!("[SHIFT] + [STOP] held {combo}")),
+        ("the boot skip", format!("[SHIFT] held {skip} | In the first {window}")),
+        ("the footswitch", format!("Hold {foot}")),
+    ] {
+        assert!(src.contains(&want), "hardware.md: {what} should read \"{want}\" (the engine's time)");
+    }
+}
+
+#[test]
+fn the_websites_guide_is_made_from_the_same_file() {
+    let site = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../site");
+    if !site.is_dir() {
+        // The exported release tree has no website.
+        eprintln!("skipped: no site/ folder here");
+        return;
+    }
+    let path = site.join("shortcuts.html");
+    let want = shortcuts::html(&shortcuts::parse(shortcuts::SOURCE).expect("hardware.md parses"));
+    if std::env::var_os("SHORTCUTS_WRITE").is_some() {
+        std::fs::write(&path, &want).expect("write site/shortcuts.html");
+    }
+    let have = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(have == want, "site/shortcuts.html is not hardware.md's page: run SHORTCUTS_WRITE=1 cargo test -p ui --test help_coverage");
+}
+
+/// The help id a screen gives once drawn, and its help as the ? key would show it there.
+fn shown(stage: &ui::Stage, page: ui::Page, extra: impl Fn(&ui::App) + 'static) -> (String, Vec<ui::HelpTopic>) {
+    use slint::Model;
+    let got = std::rc::Rc::new(std::cell::RefCell::new((String::new(), Vec::new())));
+    let keep = got.clone();
+    ui::render_then(stage, page, extra, move |app, _| {
+        let id = app.get_help_context().to_string();
+        help::show(app, &id);
+        *keep.borrow_mut() = (id, app.get_help_topics().iter().collect());
+    })
+    .expect("render");
+    let out = got.borrow().clone();
+    out
+}
+
+#[test]
+fn screens_as_drawn_open_their_own_help_with_parts_on_the_screen() {
+    use setlist::Position;
+    let stage = |pos: Position| {
+        let mut st = ui::Stage::new(ui::demo::demo_set(), ui::Source::Cached, pos);
+        st.sound = Some(ui::sound::demo_view());
+        st
+    };
+    let mut cases: Vec<(String, ui::Stage, ui::Page, Box<dyn Fn(&ui::App)>)> = Vec::new();
+    let none = || -> Box<dyn Fn(&ui::App)> { Box::new(|_| {}) };
+    cases.push(("perform".into(), stage(Position { song: 0, step: 1 }), ui::Page::Perform, none()));
+    cases.push(("setlist".into(), stage(Position { song: 0, step: 1 }), ui::Page::Setlist, none()));
+    cases.push(("mixer".into(), stage(Position { song: 0, step: 1 }), ui::Page::Perform, Box::new(|a: &ui::App| a.set_mixer_open(true))));
+    cases.push(("samples-import".into(), stage(Position { song: 0, step: 1 }), ui::Page::Perform, Box::new(|a: &ui::App| a.set_samples_open(true))));
+    cases.push(("trying".into(), stage(Position { song: 0, step: 1 }), ui::Page::Perform, Box::new(|a: &ui::App| a.set_trying_name("A preset".into()))));
+    // A device's own panel opens the help of its device (not of how the panel is drawn).
+    for kind in ["piano", "organ", "synth"] {
+        let mut st = stage(Position { song: 0, step: 1 });
+        if let Some(v) = st.sound.as_mut() {
+            v.s4 = Some(rig::s4demo::view(kind, "A", None));
+        }
+        cases.push((format!("s4-{kind}"), st, ui::Page::Sound, none()));
+    }
+    // Simple mode: Play, and its chord chart.
+    for (id, notes) in [("play", false), ("play-notes", true)] {
+        let mut st = stage(Position { song: 0, step: 1 });
+        if let Some(v) = st.sound.as_mut() {
+            v.simple = true;
+            v.notes = notes;
+        }
+        cases.push((id.into(), st, ui::Page::Perform, none()));
+    }
+    let mut bad = Vec::new();
+    for (want, st, page, extra) in cases {
+        let (id, topics) = shown(&st, page, extra);
+        if id != want {
+            bad.push(format!("{want}: the screen gives help id {id:?}"));
+            continue;
+        }
+        if help::page(&id).is_none() {
+            bad.push(format!("{id}: no help page"));
+        }
+        for t in topics.iter().filter(|t| t.has_area) {
+            if t.x < 0.0 || t.y < 0.0 || t.w <= 0.0 || t.h <= 0.0 || t.x + t.w > 1280.0 || t.y + t.h > 800.0 {
+                bad.push(format!("{id} › {}: area {} {} {} {} is off the screen", t.title, t.x, t.y, t.w, t.h));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "help as shown:\n{}", bad.join("\n"));
+}
+
+#[test]
+fn a_window_over_the_footer_leaves_the_footers_topics_out() {
+    let titles = |id: &str| help::page(id).unwrap().topics.into_iter().map(|t| t.title).collect::<Vec<_>>();
+    assert!(titles("perform").iter().any(|t| t == "The pages"));
+    assert!(!titles("samples-import").iter().any(|t| t == "The pages" || t == "Saving"));
+    assert!(titles("samples-import").iter().any(|t| t == "Panic"), "the top bar still shows over the sheet");
+}
+
+#[test]
+fn outlines_follow_the_layout_as_drawn() {
+    use setlist::Position;
+    let area = |topics: &[ui::HelpTopic], title: &str| topics.iter().find(|t| t.title == title).map(|t| (t.x, t.y, t.w, t.h));
+    // A song with one step: no steps band, the songs start under the top bar.
+    let mut one = ui::demo::demo_set();
+    if let setlist::Entry::Song(s) = &mut one.entries[0] {
+        s.steps.truncate(1);
+        s.step_sequence = vec![s.steps[0].step_id.clone()];
+    }
+    let mut st = ui::Stage::new(one, ui::Source::Cached, Position { song: 0, step: 0 });
+    st.sound = Some(ui::sound::demo_view());
+    let (_, topics) = shown(&st, ui::Page::Perform, |_| {});
+    assert_eq!(area(&topics, "Now"), None, "no steps band, no Now");
+    assert_eq!(area(&topics, "The song's steps"), None);
+    assert_eq!(area(&topics, "Songs and chords").map(|a| a.1), Some(90.0));
+    // The setlist with LIBRARY and SAVE: the keys line up from SYNC (1172) leftwards.
+    let mut st = ui::Stage::new(ui::demo::demo_set(), ui::Source::Cached, Position { song: 0, step: 0 });
+    st.sound = Some(ui::sound::demo_view());
+    let (_, topics) = shown(&st, ui::Page::Setlist, |a| {
+        a.set_library_on(true);
+        a.set_standalone(true);
+    });
+    assert_eq!(area(&topics, "Library").map(|a| a.0), Some(1080.0));
+    assert_eq!(area(&topics, "Jam").map(|a| a.0), Some(804.0));
+    assert_eq!(area(&topics, "Sync").map(|a| a.0), Some(1172.0));
+}

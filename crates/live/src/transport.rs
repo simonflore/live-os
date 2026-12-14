@@ -61,6 +61,14 @@ impl Transport {
         self.start(0);
     }
 
+    /// Bar 1 comes `beats` from now (a pad press that waits for its sample's lead-in).
+    pub fn restart_ahead(&mut self, beats: f64) {
+        self.start(0);
+        if beats.is_finite() && beats > 0.0 {
+            self.beat = -beats;
+        }
+    }
+
     /// Stop; the position stays where it was.
     pub fn stop(&mut self) {
         self.running = false;

@@ -18,3 +18,7 @@ The sound the drawbars make, drawn as a wave, and the organ model: B3, Vox, Farf
 ## Rotary
 hands: NOTE REPEAT
 The rotary speaker's slow and fast: NOTE REPEAT switches every organ on any page, or a pedal learned in Settings.
+
+## Done
+area: 1140 78 120 50
+Back to the Sound page.

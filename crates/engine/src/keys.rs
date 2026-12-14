@@ -3,7 +3,8 @@
 //! Routes the keybed to the layers (slots) of the current step, so a step change is gapless.
 //!
 //! Ours (spec, On stage): held notes, a held sustain pedal and held controllers stay with the old
-//! sound until released; a new sound starts from where the wheel and bend are now. A note-off
+//! sound until released; a new sound starts from where the wheel and bend are now, and with the
+//! pedal down when it is held through the change (2026-12-14), so one lift ends both. A note-off
 //! goes to the slots that got the note-on, whatever step is current by then. Nothing here
 //! allocates after `Router::new`.
 
@@ -20,6 +21,8 @@ pub struct Router {
     /// Per channel: the pedal is down (CC 64 at 64 or more). Only the press marks slots, so a
     /// continuous pedal's values while held go to the slots it was pressed for.
     pedal_down: [bool; 16],
+    /// Per channel: the pedal's last value, given to new slots while it is down.
+    pedal_value: [u8; 16],
     /// Per channel: the slots whose last pedal value was a half one (1 to 63). They get every
     /// value below 64 until a 0, whatever step is current, so a step change never leaves an old
     /// sound half-damped.
@@ -55,6 +58,7 @@ impl Router {
             held: [[0; 128]; 16],
             sustained: [0; 16],
             pedal_down: [false; 16],
+            pedal_value: [0; 16],
             half: [0; 16],
             bend: [None; 16],
             cc1: [None; 16],
@@ -77,6 +81,12 @@ impl Router {
         self.step
     }
 
+    /// Every slot still sounding from these keys: a held note or a held sustain pedal, on any
+    /// channel. The brain keeps those in the mix after a song change (`Brain::quiet_idle`).
+    pub fn held_mask(&self) -> u64 {
+        (0..16).fold(0, |m, ch| if self.used_channels & (1 << ch) == 0 { m } else { m | self.ringing(ch) })
+    }
+
     /// Sends `msg` to its target slots through `out`, once per slot, in ascending slot order.
     pub fn route(&mut self, msg: [u8; 3], out: &mut impl FnMut(usize, [u8; 3])) {
         let ch = (msg[0] & 0x0F) as usize;
@@ -95,6 +105,7 @@ impl Router {
             0xA0 => self.held[ch][n],
             0xB0 if n == 64 => {
                 self.used_channels |= 1 << ch;
+                self.pedal_value[ch] = msg[2];
                 match (msg[2] >= 64, self.pedal_down[ch]) {
                     (true, false) => {
                         self.pedal_down[ch] = true;
@@ -134,7 +145,8 @@ impl Router {
     }
 
     /// Makes `mask` the current slots, as a step change: held notes and a held pedal stay with the
-    /// slots that got them; slots new to the keys get the current bend, mod wheel and expression.
+    /// slots that got them; slots new to the keys get the current bend, mod wheel and expression,
+    /// and the sustain pedal when it is down.
     /// Panic reaches every slot that has been current since.
     pub fn set_current(&mut self, mask: u64, out: &mut impl FnMut(usize, [u8; 3])) {
         let fresh = mask & !self.current();
@@ -143,7 +155,7 @@ impl Router {
         self.send_controllers(fresh, out);
     }
 
-    fn send_controllers(&self, fresh: u64, out: &mut impl FnMut(usize, [u8; 3])) {
+    fn send_controllers(&mut self, fresh: u64, out: &mut impl FnMut(usize, [u8; 3])) {
         for ch in 0..16u8 {
             let c = ch as usize;
             if let Some([lsb, msb]) = self.bend[c] {
@@ -155,10 +167,15 @@ impl Router {
             if let Some(v) = self.cc11[c] {
                 send(fresh, [0xB0 | ch, 11, v], out);
             }
+            if self.pedal_down[c] {
+                send(fresh, [0xB0 | ch, 64, self.pedal_value[c].max(64)], out);
+                self.sustained[c] |= fresh;
+            }
         }
     }
 
-    /// Moves to the next step and sends the new slots the current bend, mod wheel and expression.
+    /// Moves to the next step and sends the new slots the current bend, mod wheel, expression and
+    /// a held sustain pedal.
     /// Past the last step it does nothing and returns false.
     pub fn next(&mut self, out: &mut impl FnMut(usize, [u8; 3])) -> bool {
         if self.step + 1 >= self.steps.len() {
@@ -252,6 +269,21 @@ mod tests {
     }
 
     #[test]
+    fn held_mask_keeps_the_old_slots_while_keys_or_the_pedal_hold_them() {
+        let mut r = Router::live();
+        let mut v = Vec::new();
+        r.set_current(0b01, &mut |s, m| v.push((s, m)));
+        run(&mut r, ON60);
+        r.set_current(0b10, &mut |s, m| v.push((s, m)));
+        assert_eq!(r.held_mask(), 0b01, "the old slot rings with the held key");
+        run(&mut r, [0xB0, 64, 127]);
+        run(&mut r, OFF60);
+        assert_eq!(r.held_mask(), 0b10, "a pedal pressed after the change holds the new slot; the old note ended");
+        run(&mut r, [0xB0, 64, 0]);
+        assert_eq!(r.held_mask(), 0, "pedal up: nothing held");
+    }
+
+    #[test]
     fn live_router_follows_set_current_and_keeps_held_notes() {
         let mut r = Router::live();
         assert_eq!(run(&mut r, ON60), vec![], "nothing is current yet");
@@ -280,15 +312,33 @@ mod tests {
     }
 
     #[test]
-    fn sustain_held_across_a_change_stays_with_the_old_step_until_released() {
+    fn sustain_held_across_a_change_holds_the_old_step_and_sustains_the_new_one() {
+        // Ours (2026-12-14): with the pedal down through a change, the old sound keeps
+        // ringing and the new one is sustained too, as on a stage keyboard; one lift ends both.
         let mut r = two();
         let down = [0xB0, 64, 127];
         let up = [0xB0, 64, 0];
         assert_eq!(run(&mut r, down), vec![(0, down)]);
-        nxt(&mut r);
+        assert_eq!(nxt(&mut r), (true, vec![(1, down)]), "the new step is told the pedal is down");
         assert_eq!(run(&mut r, ON60), vec![(1, ON60)]);
         assert_eq!(run(&mut r, up), vec![(0, up), (1, up)]);
         assert_eq!(run(&mut r, down), vec![(1, down)]);
+    }
+
+    #[test]
+    fn a_live_router_tells_new_slots_the_pedal_is_down() {
+        let mut r = Router::live();
+        let mut v = Vec::new();
+        r.set_current(0b01, &mut |s, m| v.push((s, m)));
+        run(&mut r, [0xB0, 64, 127]);
+        v.clear();
+        r.set_current(0b10, &mut |s, m| v.push((s, m)));
+        assert_eq!(v, vec![(1, [0xB0, 64, 127])]);
+        assert_eq!(run(&mut r, [0xB0, 64, 0]), vec![(0, [0xB0, 64, 0]), (1, [0xB0, 64, 0])]);
+        // Pedal up at the change: nothing about sustain goes to the new slots.
+        v.clear();
+        r.set_current(0b100, &mut |s, m| v.push((s, m)));
+        assert!(v.is_empty(), "{v:?}");
     }
 
     #[test]
@@ -372,20 +422,21 @@ mod tests {
     }
 
     #[test]
-    fn expression_is_carried_and_sustain_is_not() {
+    fn expression_and_a_held_sustain_are_carried() {
         let mut r = two();
         run(&mut r, [0xB0, 11, 30]);
         run(&mut r, [0xB0, 64, 127]);
-        assert_eq!(nxt(&mut r), (true, vec![(1, [0xB0, 11, 30])]));
+        assert_eq!(nxt(&mut r), (true, vec![(1, [0xB0, 11, 30]), (1, [0xB0, 64, 127])]));
     }
 
     #[test]
-    fn a_continuous_pedal_held_across_a_change_stays_with_the_old_step() {
-        // A half-damper pedal sends many values while held; only the press marks slots.
+    fn a_continuous_pedal_held_across_a_change_reaches_both_steps() {
+        // A half-damper pedal sends many values while held; the press and a change mark slots,
+        // and the new step gets the pedal where it is.
         let mut r = two();
         assert_eq!(run(&mut r, [0xB0, 64, 100]), vec![(0, [0xB0, 64, 100])]);
-        nxt(&mut r);
-        assert_eq!(run(&mut r, [0xB0, 64, 90]), vec![(0, [0xB0, 64, 90])]);
+        assert_eq!(nxt(&mut r), (true, vec![(1, [0xB0, 64, 100])]));
+        assert_eq!(run(&mut r, [0xB0, 64, 90]), vec![(0, [0xB0, 64, 90]), (1, [0xB0, 64, 90])]);
         assert_eq!(run(&mut r, [0xB0, 64, 0]), vec![(0, [0xB0, 64, 0]), (1, [0xB0, 64, 0])]);
         assert_eq!(run(&mut r, [0xB0, 64, 80]), vec![(1, [0xB0, 64, 80])]);
     }

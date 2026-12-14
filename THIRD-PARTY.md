@@ -1,6 +1,6 @@
 # Third-party notices
 
-Status: 2026-12-10.
+Status: 2026-12-13.
 
 Live OS is Copyright (C) 2026 Gigmeister and licensed under the GNU General Public License, version 3 or (at your option) any later version
 (`LICENSE`). It includes or is derived from the works below, under their own licences. A release package also
@@ -41,6 +41,38 @@ SOFTWARE.
 No code from Steinberg's VST SDK is included. "VST" is a trademark of Steinberg Media Technologies GmbH.
 "MPC" and "Akai Professional" are trademarks of inMusic Brands, Inc. Live OS is not made, endorsed or
 supported by inMusic or Akai Professional.
+
+## Signalsmith Stretch and Signalsmith Linear (MIT)
+
+`crates/stretch/cpp/signalsmith-stretch` (https://github.com/Signalsmith-Audio/signalsmith-stretch) and
+`crates/stretch/cpp/signalsmith-linear` (https://github.com/Signalsmith-Audio/linear) are vendored unchanged,
+with their licence files beside them. They stretch loop pads to the song's tempo (Warp).
+
+```
+MIT License
+
+Copyright (c) 2022 Geraint Luff / Signalsmith Audio Ltd.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+Signalsmith Linear: MIT License, Copyright (c) 2025 Signalsmith Audio (same terms, `crates/stretch/cpp/signalsmith-linear/LICENSE.txt`).
 
 ## Slint (GPL-3.0-only, used under the GPL)
 

@@ -304,3 +304,51 @@ fn ctl_on_the_audio_thread_still_serves() {
     let peak = last.iter().fold(0.0f32, |m, s| m.max(s.abs()));
     assert!((peak - 0.125).abs() < 0.01, "level 0.25 plays: peak {peak}");
 }
+
+/// Seen 2026-12-13: idle device layers took 13-15% of a block each. A host whose plugin was silent
+/// a while with nothing held skips it (process time ~0) yet publishes every block, and a note
+/// wakes it in the very block it comes in.
+#[test]
+fn a_silent_host_skips_the_plugin_and_a_note_wakes_it_in_the_same_block() {
+    let mut r = spawn_env(vst2::testing::testplug_path(), PluginState::default(), 0, None, None, &[("TESTPLUG_BUSY_US", "300"), ("VSTHOST_IDLE_BLOCKS", "5")]);
+    wait_running(&r);
+    let (mut l, mut rr) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+    let mut got = vec![];
+    for k in 0..40u64 {
+        let on = [MidiEvent { delta_frames: 0, data: [0x90, 60, 100] }];
+        r.engine.post(k, if k == 30 { &on } else { &[] });
+        std::thread::sleep(Duration::from_millis(3));
+        if k > 0 {
+            let c = r.engine.collect(k - 1, &mut l, &mut rr);
+            let peak = l.iter().chain(rr.iter()).fold(0.0f32, |m, s| m.max(s.abs()));
+            got.push((k - 1, c, peak));
+        }
+    }
+    for (k, c, peak) in &got {
+        let Collected::Ready { process_ns } = *c else { panic!("job {k} missed") };
+        if (10..30).contains(k) {
+            assert!(process_ns < 150_000, "job {k} called the plugin while idle: {process_ns} ns");
+            assert_eq!(*peak, 0.0, "job {k}");
+        }
+        if *k == 30 {
+            assert!(process_ns >= 300_000, "the note's job ran the plugin");
+            assert!(*peak > 0.01, "the note sounds in its own block: {peak}");
+        }
+    }
+}
+
+/// VSTHOST_NO_IDLE=1 keeps calling the plugin every block.
+#[test]
+fn no_idle_keeps_calling_the_plugin() {
+    let mut r = spawn_env(vst2::testing::testplug_path(), PluginState::default(), 0, None, None, &[("TESTPLUG_BUSY_US", "300"), ("VSTHOST_IDLE_BLOCKS", "5"), ("VSTHOST_NO_IDLE", "1")]);
+    wait_running(&r);
+    let (mut l, mut rr) = ([0.0f32; BLOCK], [0.0f32; BLOCK]);
+    for k in 0..25u64 {
+        r.engine.post(k, &[]);
+        std::thread::sleep(Duration::from_millis(3));
+        if k > 15 {
+            let Collected::Ready { process_ns } = r.engine.collect(k - 1, &mut l, &mut rr) else { panic!("missed") };
+            assert!(process_ns >= 300_000, "job {}: {process_ns} ns", k - 1);
+        }
+    }
+}

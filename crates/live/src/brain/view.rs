@@ -29,6 +29,7 @@ impl Brain {
         self.changed = false;
         let library = std::mem::take(&mut self.library_send).then(|| self.library.clone());
         let samples_view = self.desk.take_view(false);
+        let board = (self.screen == "padboard").then(|| self.board_view());
         let wave = self.desk.take_wave(false);
         let lists = (&self.plugins, &self.presets, &self.effects);
         let lists_same = self.lists_sent.as_ref().is_some_and(|(a, b, c)| (a, b, c) == lists);
@@ -73,7 +74,7 @@ impl Brain {
                     vel_lo: l.vel_lo,
                     vel_hi: l.vel_hi,
                     curve: l.curve.label().to_lowercase(),
-                    sends: l.sends.iter().copied().chain((0..self.rack_slot.len()).map(|r| l.rack_sends.get(r).copied().unwrap_or(0.0))).collect(),
+                    sends: l.sends.iter().copied().chain((0..self.bus_count()).map(|r| l.rack_sends.get(r).copied().unwrap_or(0.0))).collect(),
                     insert: l.insert.as_ref().map(|_| self.inserts.get(&s).and_then(|(r, _)| self.insert_names.get(r)).cloned().unwrap_or_default()),
                     fx_plugins: l.fx_plugins.iter().map(|p| rig::proto::FxPluginView { plugin: p.plugin.clone(), on: !p.off }).collect(),
                     expression: l.expression,
@@ -162,6 +163,7 @@ impl Brain {
             step_preset: self.cur_step().and_then(|(st, _)| st.preset.as_ref()).map(|r| self.preset_link(rig::library::Kind::Step, r)),
             save_names: if self.layer_count() > 0 { vec![self.new_preset_name("sound"), self.new_preset_name("step")] } else { Vec::new() },
             samples: samples_view,
+            board,
             wave,
             playhead: self.desk.playhead.and_then(|p| self.desk.preview_frame(p)),
             plugins: list(&self.plugins),
@@ -169,6 +171,8 @@ impl Brain {
             program: self.program,
             learning_cc: self.learning_cc,
             song_transpose: self.song_transpose(),
+            song_gapless_off: self.song().and_then(|s| self.loaded.get(&s.song_id)).is_some_and(|l| !l.sounds.gapless),
+            not_gapless: self.not_gapless(),
             expression_cc: self.expression_cc,
             expression: self.expression,
             expression_learning: self.expression_learning,
@@ -198,6 +202,7 @@ impl Brain {
             line_db: self.line_db,
             limiter: self.limiter,
             light: self.light,
+            text_size: self.text_size,
             hide_help: self.hide_help,
             scenes: self.scenes,
             clock_out: self.clock_out,
@@ -249,6 +254,9 @@ impl Brain {
             screen_seq: self.screen_seq,
             section_rgb: (0..self.sections.len()).map(|i| self.section_rgb(i)).collect(),
             units: self.unit_views(),
+            fx_pedals: self.pedal_board(),
+            board_bus: self.fx_bus,
+            buses: self.bus_views(peaks),
             perform: self.perform.clone(),
             pinned: (1..=PERFORM_KNOBS as u8)
                 .map(|k| {
@@ -266,8 +274,10 @@ impl Brain {
             dropouts: self.dropouts,
             dropout_recent: self.dropout_at.is_some(),
             load_pct: self.load_pct,
-            late: self.late.iter().sum(),
+            late: self.late_heard.iter().sum(),
+            late_total: self.late.iter().sum(),
             late_recent: self.late_at.is_some(),
+            step_heavy_pct: self.heavy_key().map_or(0, |k| self.heavy.pct(&k)),
             late_who: self.late_who.clone(),
             engine_stats: self.stats_sheet.as_ref().and_then(|s| s.view.clone()),
             arp_midi: self.arp_midi_view(),

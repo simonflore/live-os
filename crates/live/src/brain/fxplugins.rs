@@ -20,11 +20,29 @@ pub(super) struct FxHost {
 
 impl Brain {
     /// Starts, keeps or stops the FX plugin hosts of the sound on slot `s` so they are `want`, in
-    /// that order. A host whose plugin is still wanted keeps running (moved, or given its new
-    /// settings); the others stop. Off ones run too, so turning one back on is instant. One
-    /// that can't start (no free slot or bus) stays a gap, so the rest keep their places.
+    /// that order.
     pub(super) fn give_fx_plugins(&mut self, s: usize, want: &[FxPlugin], h: &mut dyn Hosts, o: &mut dyn Out) {
-        let mut had: Vec<FxHost> = self.fx_hosts.remove(&s).unwrap_or_default().into_iter().flatten().collect();
+        let had: Vec<FxHost> = self.fx_hosts.remove(&s).unwrap_or_default().into_iter().flatten().collect();
+        let now = self.sync_fx_hosts(had, want, h, o);
+        if now.iter().any(Option::is_some) {
+            self.fx_hosts.insert(s, now);
+        }
+    }
+
+    /// The hosts `had` made `want`, in that order. A host whose plugin is still wanted keeps
+    /// running (moved, or given its new settings); the others stop. Off ones run too, so turning
+    /// one back on is instant. One that can't start (no free slot or bus) stays a gap, so the
+    /// rest keep their places. A new host takes a chain bus as its audio in.
+    pub(super) fn sync_fx_hosts(&mut self, had: Vec<FxHost>, want: &[FxPlugin], h: &mut dyn Hosts, o: &mut dyn Out) -> Vec<Option<FxHost>> {
+        let (now, gone) = self.sync_fx_hosts_keeping(had, want, h, o);
+        for x in gone {
+            self.stop_fx_host(x.slot, h, Some(&mut *o));
+        }
+        now
+    }
+
+    /// `sync_fx_hosts`, giving back the hosts no longer wanted instead of stopping them.
+    pub(super) fn sync_fx_hosts_keeping(&mut self, mut had: Vec<FxHost>, want: &[FxPlugin], h: &mut dyn Hosts, o: &mut dyn Out) -> (Vec<Option<FxHost>>, Vec<FxHost>) {
         let mut now: Vec<Option<FxHost>> = Vec::with_capacity(want.len());
         for (i, w) in want.iter().enumerate().take(sounds::MAX_FX_PLUGINS) {
             // The same plugin at the same place first, else the first one of it left.
@@ -40,6 +58,12 @@ impl Brain {
                 now.push(Some(host));
                 continue;
             }
+            // No slot or chain bus left: a send's tail ringing out gives way first.
+            let taken: Vec<usize> = self.chain_buses_taken().into_iter().chain(now.iter().flatten().map(|x| x.bus)).chain(had.iter().map(|x| x.bus)).collect();
+            if (self.free_slot().is_none() || !CHAIN_BUSES.clone().any(|b| !taken.contains(&b))) && !self.bus_tails.is_empty() {
+                let (x, _) = self.bus_tails.remove(0);
+                self.stop_fx_host(x.slot, h, Some(&mut *o));
+            }
             let taken: Vec<usize> = self.chain_buses_taken().into_iter().chain(now.iter().flatten().map(|x| x.bus)).chain(had.iter().map(|x| x.bus)).collect();
             let (Some(r), Some(bus)) = (self.free_slot(), CHAIN_BUSES.clone().find(|b| !taken.contains(b))) else {
                 self.message = format!("No room for {}: too many effects held ready", sounds::short_name(&w.plugin));
@@ -54,12 +78,7 @@ impl Brain {
             o.render(ToRender::Sends { slot: r as u8, sends: [0.0; SENDS] });
             now.push(Some(FxHost { slot: r, bus, plugin: w.plugin.clone(), given: w.state.clone() }));
         }
-        for gone in had {
-            self.stop_fx_host(gone.slot, h, Some(&mut *o));
-        }
-        if now.iter().any(Option::is_some) {
-            self.fx_hosts.insert(s, now);
-        }
+        (now, had)
     }
 
     /// Stops one FX plugin host and frees its slot.
@@ -87,12 +106,12 @@ impl Brain {
 
     /// The buses the sounds' own chains and FX plugins take now.
     pub(super) fn chain_buses_taken(&self) -> Vec<usize> {
-        self.inserts.values().map(|&(_, b)| b).chain(self.fx_hosts.values().flatten().flatten().map(|x| x.bus)).collect()
+        self.inserts.values().map(|&(_, b)| b).chain(self.fx_hosts.values().chain(&self.bus_hosts).flatten().flatten().chain(self.bus_tails.iter().map(|(x, _)| x)).map(|x| x.bus)).collect()
     }
 
     /// Slot `s` runs one of a sound's FX plugins.
     pub(super) fn is_fx_host(&self, s: usize) -> bool {
-        self.fx_hosts.values().flatten().flatten().any(|x| x.slot == s)
+        self.fx_hosts.values().chain(&self.bus_hosts).flatten().flatten().chain(self.bus_tails.iter().map(|(x, _)| x)).any(|x| x.slot == s)
     }
 
     /// The FX plugin hosts of the sound on slot `s` that `layer` plays through now (not off), in
@@ -106,10 +125,22 @@ impl Brain {
         hosts.iter().zip(&layer.fx_plugins).filter(|(_, w)| !w.off).filter_map(|(x, _)| x.as_ref().map(|x| (x.slot, x.bus))).collect()
     }
 
-    /// The host slot of the selected sound's FX plugin `i`.
+    /// The host slot of FX plugin `i` of the board shown: the selected sound's, or the shared
+    /// send's (`fx_bus`).
     pub(super) fn fx_slot(&self, i: usize) -> Option<usize> {
-        let s = self.layer_slot()?;
-        self.fx_hosts.get(&s)?.get(i)?.as_ref().map(|x| x.slot)
+        let hosts = match self.fx_bus {
+            Some(r) => self.bus_hosts.get(r)?,
+            None => self.fx_hosts.get(&self.layer_slot()?)?,
+        };
+        hosts.get(i)?.as_ref().map(|x| x.slot)
+    }
+
+    /// The effect plugins of the board shown: the selected sound's, or the shared send's.
+    pub(super) fn board_plugins(&self) -> Vec<FxPlugin> {
+        match self.fx_bus {
+            Some(r) => self.step_fx().bus_plugins.get(r).cloned().unwrap_or_default(),
+            None => self.sel_layer().map(|l| l.fx_plugins.clone()).unwrap_or_default(),
+        }
     }
 
     /// The Sound page edits something other than the selected sound's own plugin: a rack, its
@@ -118,36 +149,59 @@ impl Brain {
         self.editing_rack.is_some() || self.editing_insert || self.editing_fx.is_some()
     }
 
-    /// Changes the selected sound's FX plugins with `f`, then plays them as they are now.
+    /// Changes the FX plugins of the board shown with `f`, then plays them as they are now.
     fn edit_fx_plugins(&mut self, h: &mut dyn Hosts, o: &mut dyn Out, f: impl FnOnce(&mut Vec<FxPlugin>) -> bool) -> bool {
-        let Some(l) = self.sel_layer_mut() else { return false };
-        if !f(&mut l.fx_plugins) {
-            return false;
+        if let Some(r) = self.fx_bus {
+            // First whether the step can take it: `f` may tell its caller what it did.
+            if self.own_step_mut().is_none() {
+                return false;
+            }
+            let mut v = self.board_plugins();
+            if !f(&mut v) {
+                return false;
+            }
+            self.edit_step_fx(|fx| {
+                if fx.bus_plugins.len() <= r {
+                    fx.bus_plugins.resize(r + 1, Vec::new());
+                }
+                fx.bus_plugins[r] = v;
+                while fx.bus_plugins.last().is_some_and(Vec::is_empty) {
+                    fx.bus_plugins.pop();
+                }
+            });
+        } else {
+            let Some(l) = self.sel_layer_mut() else { return false };
+            if !f(&mut l.fx_plugins) {
+                return false;
+            }
+            self.mark = Mark::Selected;
+            self.edited();
         }
-        self.mark = Mark::Selected;
-        self.edited();
         let page = (self.section, self.page);
         self.apply(h, o); // starts, moves or stops the hosts and routes through them
         (self.section, self.page) = page;
         true
     }
 
-    /// Adds effect `plugin` at the end of the selected sound's FX plugins and edits it.
+    /// Adds effect `plugin` at the end of the FX plugins of the board shown and edits it.
     pub(super) fn add_fx_plugin(&mut self, plugin: &str, h: &mut dyn Hosts, o: &mut dyn Out) {
         if !self.effects.iter().any(|p| p == plugin) {
             self.message = format!("{} is not an installed effect", sounds::short_name(plugin));
             return;
         }
-        if self.sel_layer().is_some_and(|l| l.is_midi_out()) {
-            self.message = "A MIDI out layer makes no sound here, so it has no FX of its own".into();
+        if self.fx_bus.is_none() {
+            if self.sel_layer().is_some_and(|l| l.is_midi_out()) {
+                self.message = "A MIDI out layer makes no sound here, so it has no FX of its own".into();
+                return;
+            }
+            if self.sel_layer().is_none() || self.layer_slot().is_none_or(|s| s == NO_SLOT) {
+                return;
+            }
+        } else if self.cur_step().is_none() {
             return;
         }
-        let full = self.sel_layer().is_none_or(|l| l.fx_plugins.len() >= sounds::MAX_FX_PLUGINS);
-        if full {
-            self.message = format!("A sound plays through {} effects at most", sounds::MAX_FX_PLUGINS);
-            return;
-        }
-        if self.layer_slot().is_none_or(|s| s == NO_SLOT) {
+        if self.board_plugins().len() >= sounds::MAX_FX_PLUGINS {
+            self.message = format!("{} effect plugins at most here", sounds::MAX_FX_PLUGINS);
             return;
         }
         let plugin = plugin.to_string();
@@ -156,7 +210,7 @@ impl Brain {
             true
         });
         if added {
-            let i = self.sel_layer().map_or(0, |l| l.fx_plugins.len() - 1);
+            let i = self.board_plugins().len().saturating_sub(1);
             if self.fx_slot(i).is_none() {
                 // It could not start: take it off again and keep the "No room" message.
                 let message = std::mem::take(&mut self.message);
@@ -254,6 +308,17 @@ impl Brain {
         let Some(i) = self.editing_fx else { return };
         let Some(Resp::State { state }) = h.call(r, Req::GetState) else { return };
         h.remember(r, &state);
+        if let Some(b) = self.fx_bus {
+            if let Some(host) = self.bus_hosts.get_mut(b).and_then(|v| v.get_mut(i)).and_then(Option::as_mut) {
+                host.given = state.clone();
+            }
+            self.edit_step_fx(|fx| {
+                if let Some(p) = fx.bus_plugins.get_mut(b).and_then(|v| v.get_mut(i)) {
+                    p.state = state;
+                }
+            });
+            return;
+        }
         if let Some(host) = self.layer_slot().and_then(|s| self.fx_hosts.get_mut(&s)).and_then(|v| v.get_mut(i)).and_then(Option::as_mut) {
             host.given = state.clone();
         }

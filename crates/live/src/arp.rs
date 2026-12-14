@@ -94,6 +94,8 @@ pub struct Arp {
     serial: u32,
     /// Keys passed straight through while the arp is off: a bit per channel per note.
     through: [u16; 128],
+    /// Its sound left the step (`leave`): the latch is let go until it plays again.
+    away: bool,
 }
 
 impl Default for Arp {
@@ -129,6 +131,7 @@ impl Arp {
             sounding: [[0; 128]; 16],
             serial: 0,
             through: [0; 128],
+            away: false,
         }
     }
 
@@ -137,7 +140,22 @@ impl Arp {
     }
 
     fn latched(&self) -> bool {
-        self.s.latch || (self.s.pedal_latches && self.pedal)
+        !self.away && (self.s.latch || (self.s.pedal_latches && self.pedal))
+    }
+
+    /// Its sound left the step: a latched chord ends, keys still down play on until they are let
+    /// go (a gapless change), and nothing latches until `enter`. Seen 13 Dec 2026: a latched arp
+    /// played on into the next songs.
+    pub fn leave(&mut self) {
+        self.away = true;
+        self.held = self.keys;
+        self.nheld = self.nkeys;
+        self.seq_stale = true;
+    }
+
+    /// Its sound plays on the step again: it latches as set.
+    pub fn enter(&mut self) {
+        self.away = false;
     }
 
     /// The notes the arp is playing from, lowest first (for the screen).

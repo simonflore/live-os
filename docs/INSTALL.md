@@ -150,7 +150,7 @@ Live OS plays the plugins in the MPC's *VST2 Plugins* folder, the same ones the 
 
 On the first start Live OS asks whether it may send crash reports. If you say yes, a crash is reported
 once the MPC is on Wi-Fi: what crashed and where, the Live OS version, the model and OS version, and a
-random id. Nothing of your songs, sounds, setlists, samples or network. **Settings › Feedback** changes
+random id. Nothing of your songs, sounds, setlists, samples or network. **Settings › System › Feedback** changes
 the answer, and has a box to type feedback and send it straight to us (add your email address in the text
 if you'd like an answer). Details: `docs/reporting.md`.
 
@@ -165,7 +165,7 @@ inside before you send it.
 ## Updating
 
 From the version after 0.1.0 on, Live OS updates itself over Wi-Fi. It looks for a new version in the
-background and downloads it; nothing changes until you open **Settings > UPDATES** and press **Update**.
+background and downloads it; nothing changes until you open **Settings > System > UPDATES** and press **Update**.
 The sound stops for about a minute while Live OS restarts on the new version. If the new version doesn't
 start, the one you had comes back by itself. Your sounds, presets, setlists and settings stay.
 **Automatic: off** on the same page stops the checks; **Check now** looks at once.

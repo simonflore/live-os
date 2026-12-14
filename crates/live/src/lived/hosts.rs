@@ -92,9 +92,9 @@ pub(super) struct RealHosts {
 }
 
 impl RealHosts {
-    fn assign_env(&mut self, slot: usize, plugin: &Path, state: &PluginState, env: Option<Vec<(String, String)>>) {
+    fn assign_env(&mut self, slot: usize, plugin: &Path, state: &PluginState, env: Option<Vec<(String, String)>>, light: bool) {
         self.adopt.on_assign(slot);
-        let told = self.link.borrow_mut().ask(&Ask::Assign { slot, plugin: plugin.to_path_buf(), state: state.clone(), env, adopt: self.adopting });
+        let told = self.link.borrow_mut().ask(&Ask::Assign { slot, plugin: plugin.to_path_buf(), state: state.clone(), env, adopt: self.adopting, light });
         if told == Tell::KeptOtherSound {
             // The host plays an edit the old brain never saved: give it the saved sound without
             // restarting it, so what plays matches the screen and nothing is cut. If that call
@@ -117,10 +117,13 @@ impl RealHosts {
 
 impl Hosts for RealHosts {
     fn assign(&mut self, slot: usize, plugin: &Path, state: &PluginState) {
-        self.assign_env(slot, plugin, state, None);
+        self.assign_env(slot, plugin, state, None, false);
     }
     fn assign_with(&mut self, slot: usize, plugin: &Path, state: &PluginState, env: &[(String, String)]) {
-        self.assign_env(slot, plugin, state, Some(env.to_vec()));
+        self.assign_env(slot, plugin, state, Some(env.to_vec()), false);
+    }
+    fn assign_as(&mut self, slot: usize, plugin: &Path, state: &PluginState, env: &[(String, String)], light: bool) {
+        self.assign_env(slot, plugin, state, Some(env.to_vec()), light);
     }
     fn release(&mut self, slot: usize) {
         self.adopt.on_assign(slot);

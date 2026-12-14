@@ -495,3 +495,24 @@ fn a_block_with_a_nan_is_played_as_a_miss() {
     assert!(l.iter().all(|x| x.is_finite()));
     assert_eq!(e.nonfinite(0), 2);
 }
+
+/// Seen 2026-12-13: thousands of late blocks in a quarter of an hour that the player did not
+/// hear. A miss is heard only when the slot was sounding: its last real block reached the mix
+/// above -60 dBFS. Every miss still counts in `missed`.
+#[test]
+fn a_miss_is_heard_only_when_the_slot_was_sounding() {
+    let (s, mut h, _r) = slot(HostState::Running);
+    let mut e = unity();
+    e.attach(SlotId(0), s);
+    render(&mut e); // posts 0
+    host_runs(&mut h, 0.0);
+    render(&mut e); // plays a silent job 0, posts 1
+    render(&mut e); // job 1 missed while silent
+    assert_eq!((e.missed(0), e.missed_heard(0)), (1, 0));
+
+    host_runs(&mut h, 0.5); // job 2
+    host_runs(&mut h, 0.5); // job 3
+    render(&mut e); // job 2... collects the latest: sounding again
+    render(&mut e); // job 4 not published: a miss while sounding
+    assert_eq!((e.missed(0), e.missed_heard(0)), (2, 1));
+}

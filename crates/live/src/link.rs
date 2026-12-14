@@ -23,7 +23,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use engine::sampler::{Buf, Kit, Mode, Pad};
+use engine::sampler::{Buf, Kit, Mode, Pad, Timing};
 use serde::{Deserialize, Serialize};
 use vst2::PluginState;
 
@@ -38,6 +38,9 @@ pub enum Ask {
         state: PluginState,
         env: Option<Vec<(String, String)>>,
         adopt: bool,
+        /// An effect, not an instrument: it runs beside the engine, off the instruments' cores.
+        #[serde(default)]
+        light: bool,
     },
     Release { slot: usize },
     /// The sound a restart of the slot's host comes back with.
@@ -106,6 +109,13 @@ pub struct PadWire {
     pub pan: f32,
     pub mode: u8,
     pub choke: u8,
+    /// How it keeps time and what it sends (left out when it is all default).
+    #[serde(default, skip_serializing_if = "is_plain")]
+    pub timing: Timing,
+}
+
+fn is_plain(t: &Timing) -> bool {
+    *t == Timing::default()
 }
 
 fn mode_code(m: Mode) -> u8 {
@@ -169,7 +179,7 @@ impl KitSender {
                     now.insert(key, (id, b.clone()));
                     id
                 });
-                PadWire { buf, gain: p.gain, speed: p.speed, pan: p.pan, mode: mode_code(p.mode), choke: p.choke }
+                PadWire { buf, gain: p.gain, speed: p.speed, pan: p.pan, mode: mode_code(p.mode), choke: p.choke, timing: p.timing }
             })
             .collect();
         self.sent = now;
@@ -204,7 +214,7 @@ impl KitReceiver {
                     Some(b)
                 }
             };
-            pads.push(Pad { buf, gain: p.gain, speed: p.speed, pan: p.pan, mode: mode_of(p.mode), choke: p.choke });
+            pads.push(Pad { buf, gain: p.gain, speed: p.speed, pan: p.pan, mode: mode_of(p.mode), choke: p.choke, timing: p.timing });
         }
         self.held = used;
         Ok(Box::new(Kit { pads, sends: w.sends, gain: w.gain }))
@@ -407,7 +417,7 @@ mod tests {
     fn kit_of(bufs: &[Option<Arc<Buf>>]) -> Kit {
         let mut k = Kit::default();
         for (i, b) in bufs.iter().enumerate() {
-            k.pads[i] = Pad { buf: b.clone(), gain: 0.5, speed: 2.0, pan: -1.0, mode: Mode::Loop, choke: 3 };
+            k.pads[i] = Pad { buf: b.clone(), gain: 0.5, speed: 2.0, pan: -1.0, mode: Mode::Loop, choke: 3, timing: Timing { every: 4.0, lock: 8.0, ..Timing::default() } };
         }
         k.sends = [0.1, 0.2];
         k.gain = 0.7;
@@ -469,7 +479,7 @@ mod tests {
     #[test]
     fn a_kit_that_names_a_buffer_never_sent_is_refused() {
         let mut rx = KitReceiver::default();
-        let w = KitWire { pads: vec![PadWire { buf: Some(9), gain: 1.0, speed: 1.0, pan: 0.0, mode: 0, choke: 0 }], sends: [0.0; 2], gain: 1.0, bufs: vec![] };
+        let w = KitWire { pads: vec![PadWire { buf: Some(9), gain: 1.0, speed: 1.0, pan: 0.0, mode: 0, choke: 0, timing: Default::default() }], sends: [0.0; 2], gain: 1.0, bufs: vec![] };
         assert!(rx.build(w, vec![]).is_err());
     }
 
@@ -499,7 +509,7 @@ mod tests {
         let long = too_long();
         let brain = std::thread::spawn(move || {
             let mut w = a;
-            let pad = |buf| PadWire { buf, gain: 1.0, speed: 1.0, pan: 0.0, mode: 0, choke: 0 };
+            let pad = |buf| PadWire { buf, gain: 1.0, speed: 1.0, pan: 0.0, mode: 0, choke: 0, timing: Default::default() };
             let kit = KitWire { pads: vec![pad(Some(1)), pad(Some(2))], sends: [0.0; 2], gain: 1.0, bufs: vec![(1, 2, long.data.len()), (2, 1, 3)] };
             write_line(&mut w, &Ask::Kit(kit)).unwrap();
             write_audio(&mut w, &long).unwrap();
@@ -522,7 +532,7 @@ mod tests {
         let chunk: Vec<u8> = (0..30_000u32).map(|i| (i * 31 % 251) as u8).collect();
         let state = PluginState { program: 1, chunk: Some(chunk), params: vec![(3, 0.25)] };
         for ask in [
-            Ask::Assign { slot: 0, plugin: "/p/x".into(), state: state.clone(), env: None, adopt: false },
+            Ask::Assign { slot: 0, plugin: "/p/x".into(), state: state.clone(), env: None, adopt: false, light: false },
             Ask::Remember { slot: 0, state: state.clone() },
         ] {
             let mut line = Vec::new();
@@ -551,7 +561,7 @@ mod tests {
         let (mut client, mut server) = (Client::new(a).unwrap(), Server::new(b).unwrap());
         let state = PluginState { program: 2, chunk: Some(vec![1, 2, 3]), params: vec![(0, 0.5)] };
         let asks = [
-            Ask::Assign { slot: 3, plugin: "/p/x".into(), state: state.clone(), env: Some(vec![("K".into(), "V".into())]), adopt: true },
+            Ask::Assign { slot: 3, plugin: "/p/x".into(), state: state.clone(), env: Some(vec![("K".into(), "V".into())]), adopt: true, light: true },
             Ask::Remember { slot: 3, state },
             Ask::Parts(Box::default()),
             Ask::Ports,
@@ -571,5 +581,14 @@ mod tests {
         }
         drop(client);
         engine.join().unwrap();
+    }
+
+    #[test]
+    fn an_assign_from_an_older_brain_starts_an_instrument() {
+        let line = r#"{"Assign":{"slot":2,"plugin":"/p/x","state":{"program":0,"params":[],"chunk":null},"env":null,"adopt":false}}"#;
+        match serde_json::from_str::<Ask>(line) {
+            Ok(Ask::Assign { light, .. }) => assert!(!light),
+            other => panic!("{other:?}"),
+        }
     }
 }

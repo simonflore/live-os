@@ -22,6 +22,10 @@ pub const DEVICE_DIR: &str = "/storage/mpc-live-os/sounds";
 /// Effect plugins one sound plays through, at most.
 pub const MAX_FX_PLUGINS: usize = 3;
 
+/// The shared sends after the reverb and the delay (sends 3 and 4) that every player has: each
+/// can hold effect plugins, and the FX rack plugin's units where that is installed.
+pub const BUSES: usize = 2;
+
 /// One effect plugin in a sound's chain (`Layer::fx_plugins`).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct FxPlugin {
@@ -242,6 +246,16 @@ fn hi() -> u8 {
 }
 
 impl Layer {
+    /// Its numbers brought into the ranges the screen keeps (level -40..+12 dB, sends 0..1,
+    /// morphs `morphs_in_range`), for a sound that came from outside the screen.
+    pub fn bring_in_range(&mut self) {
+        self.level_db = in_range(self.level_db, -40.0, 12.0, 0.0);
+        for v in self.sends.iter_mut().chain(self.rack_sends.iter_mut()) {
+            *v = in_range(*v, 0.0, 1.0, 0.0);
+        }
+        morphs_in_range(&mut self.morphs);
+    }
+
     pub fn new(plugin: &str) -> Layer {
         Layer {
             name: short_name(plugin),
@@ -530,6 +544,20 @@ pub fn prune_morphs(list: &mut Vec<Morph>) {
     list.retain(|m| (m.to - m.from).abs() > 1e-4);
 }
 
+/// Keeps the morphs in `list` that a plugin can take: a parameter number of 0 or more, a start and
+/// an end that are numbers, both brought into 0..=1 (a client or a damaged file may give others).
+pub fn morphs_in_range(list: &mut Vec<Morph>) {
+    list.retain(|m| m.param >= 0 && m.from.is_finite() && m.to.is_finite());
+    for m in list.iter_mut() {
+        (m.from, m.to) = (m.from.clamp(0.0, 1.0), m.to.clamp(0.0, 1.0));
+    }
+}
+
+/// `v` within `lo..=hi`; `or` when it is not a number.
+fn in_range(v: f32, lo: f32, hi: f32, or: f32) -> f32 {
+    if v.is_finite() { v.clamp(lo, hi) } else { or }
+}
+
 /// One more parameter of a macro Q-Link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Target {
@@ -592,16 +620,29 @@ pub struct StepFx {
     pub racks: Vec<PluginState>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rack_kept: Vec<Vec<u16>>,
-    /// Each rack's plugin when it is an effect plugin instead of the FX rack plugin of
-    /// `devices.json` (missing or "": that one). Its settings are then in `racks`.
+    /// Each shared send's effect plugins (send 3 is 0), played in order after its rack's units
+    /// when there is a rack, else straight from the send. Ours (2026-12-13: "one board
+    /// everywhere", so a player without the FX rack plugin has shared FX too).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub rack_plugins: Vec<String>,
+    pub bus_plugins: Vec<Vec<FxPlugin>>,
+    /// Each shared send's return level, dB (missing: 0).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bus_db: Vec<f32>,
     /// The racks' morphs (`MorphOn::Rack`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub morphs: Vec<Morph>,
 }
 
 impl StepFx {
+    /// Its return levels within -60..+6 dB and its morphs `morphs_in_range`, for FX that came
+    /// from outside the screen.
+    pub fn bring_in_range(&mut self) {
+        for d in &mut self.bus_db {
+            *d = in_range(*d, -60.0, 6.0, 0.0);
+        }
+        morphs_in_range(&mut self.morphs);
+    }
+
     pub fn is_clean(&self) -> bool {
         *self == StepFx::default()
     }
@@ -791,6 +832,13 @@ pub struct SongSounds {
     /// the one of the step before it in the sequence; the first, the song's. Ours (2026-12-11).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tempo: BTreeMap<String, StepTempo>,
+    /// Gapless (the default): on a song change the notes held ring on with this song's sounds,
+    /// even a device's (a device sound plays on another instance than the songs beside it).
+    /// Off: the song shares the devices with its neighbours, and a change to or from it ends
+    /// the notes held first, a short clean silence. For a heavy song, to save the memory and CPU
+    /// of a second instance. Ours (2026-12-13, Maniac to Fix You).
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub gapless: bool,
 }
 
 /// Where a step's tempo comes from (`SongSounds::tempo`). Ours (2026-12-11, design "tempo
@@ -901,7 +949,7 @@ fn is_zero_i8(v: &i8) -> bool {
 
 impl SongSounds {
     pub fn new(song_id: &str, title: &str) -> SongSounds {
-        SongSounds { format: FORMAT, song_id: song_id.into(), title: title.into(), steps: BTreeMap::new(), transpose: 0, same: BTreeMap::new(), pads: Vec::new(), timing: Timing::Free, swing: 50.0, parts: Default::default(), tempo: BTreeMap::new() }
+        SongSounds { format: FORMAT, song_id: song_id.into(), title: title.into(), steps: BTreeMap::new(), transpose: 0, same: BTreeMap::new(), pads: Vec::new(), timing: Timing::Free, swing: 50.0, parts: Default::default(), tempo: BTreeMap::new(), gapless: true }
     }
 
     /// The step id whose sounds play at position `index` of `sequence` (step ids in order):
@@ -1038,6 +1086,9 @@ pub struct Global {
     /// The screen in its light look (daylight) instead of dark. Ours.
     #[serde(default)]
     pub light: bool,
+    /// The screen's text size: 0 as designed, 1 large, 2 larger (Settings). Ours (2026-12-13).
+    #[serde(default)]
+    pub text_size: u8,
     /// Scene I and II per step are in use: off (the default), no step plays a scene II, and the
     /// mixer's II buttons and the scene button do nothing. Ours (2026-12-08).
     #[serde(default)]
@@ -1235,6 +1286,20 @@ pub fn rack_state(units: &[(usize, [u8; 6])]) -> PluginState {
 /// A rack's units, and its parameters per unit (Type and six knobs), as the plugin has them.
 pub const RACK_UNITS: usize = 8;
 pub const RACK_PER_UNIT: usize = 7;
+/// After the units' parameters the rack plugin has one Clock per unit (`fxunits::CLOCKS`).
+pub const RACK_CLOCKS: usize = crate::fxunits::CLOCKS;
+
+/// `rack_state` with the units whose `clocks` are true following the tempo (an imported delay or
+/// MOD 1 synced to the master clock), every other Clock off.
+pub fn rack_state_clocked(units: &[(usize, [u8; 6])], clocks: &[bool]) -> PluginState {
+    let mut st = rack_state(units);
+    for (u, _) in clocks.iter().take(RACK_UNITS).enumerate().filter(|(_, c)| **c) {
+        if let Some(p) = st.params.iter_mut().find(|(i, _)| *i == (RACK_CLOCKS + u) as i32) {
+            p.1 = 1.0;
+        }
+    }
+    st
+}
 /// Racks at most: the engine has 16 buses, two for its own reverb and delay. Ours.
 pub const MAX_RACKS: usize = 6;
 
@@ -1333,7 +1398,7 @@ fn yes() -> bool {
 
 impl Default for Global {
     fn default() -> Global {
-        Global { line_db: 0.0, limiter: true, pedals: Vec::new(), eq: [0.0; 3], devices: None, fx: Fx::default(), racks: default_racks(), rack_kept: Vec::new(), expression_cc: 11, light: false, scenes: false, clock_out: true, autosave: true, save_mode: None, aux_device: aux_device(), aux_channel: aux_channel(), voice_in: VoiceIn::Auto, midi_roles: Vec::new(), follow_pc: false, patches: Vec::new(), simple: false, notes_songs: Vec::new(), sequencer: false, hide_help: false, keybed_aux: false, pads_on: None, pads: PadPerform::default(), footswitch_reversed: false, chord_detect: false, tempo_source: TempoSource::Line }
+        Global { line_db: 0.0, limiter: true, pedals: Vec::new(), eq: [0.0; 3], devices: None, fx: Fx::default(), racks: default_racks(), rack_kept: Vec::new(), expression_cc: 11, light: false, text_size: 0, scenes: false, clock_out: true, autosave: true, save_mode: None, aux_device: aux_device(), aux_channel: aux_channel(), voice_in: VoiceIn::Auto, midi_roles: Vec::new(), follow_pc: false, patches: Vec::new(), simple: false, notes_songs: Vec::new(), sequencer: false, hide_help: false, keybed_aux: false, pads_on: None, pads: PadPerform::default(), footswitch_reversed: false, chord_detect: false, tempo_source: TempoSource::Line }
     }
 }
 

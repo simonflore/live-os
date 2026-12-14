@@ -25,6 +25,31 @@ const MAX_PLAY_MS: u32 = 10_000;
 const MAX_PARAMS: usize = 300;
 /// The longest sound name, as the screen's rename sheet keeps it (`Brain::rename_layer`).
 const MAX_SOUND_NAME: usize = 24;
+/// What a client may write into a preset (review 10 Dec): a name, notes and tags of these sizes at
+/// most, in characters, so the library and its lists stay readable.
+const MAX_PRESET_NAME: usize = 64;
+const MAX_PRESET_NOTES: usize = 4000;
+const MAX_PRESET_TAGS: usize = 32;
+const MAX_PRESET_TAG: usize = 32;
+
+/// Refuses a preset name, notes or tags over the sizes above.
+fn preset_text(name: Option<&str>, notes: Option<&str>, tags: Option<&[String]>) -> Result<(), String> {
+    if let Some(n) = name.filter(|n| n.chars().count() > MAX_PRESET_NAME) {
+        return Err(format!("A preset's name is at most {MAX_PRESET_NAME} characters; '{n}' has {}", n.chars().count()));
+    }
+    if let Some(n) = notes.filter(|n| n.chars().count() > MAX_PRESET_NOTES) {
+        return Err(format!("A preset's notes are at most {MAX_PRESET_NOTES} characters; these have {}", n.chars().count()));
+    }
+    if let Some(t) = tags {
+        if t.len() > MAX_PRESET_TAGS {
+            return Err(format!("A preset has at most {MAX_PRESET_TAGS} tags; {} were given", t.len()));
+        }
+        if let Some(t) = t.iter().find(|t| t.trim().is_empty() || t.chars().count() > MAX_PRESET_TAG) {
+            return Err(format!("A tag is 1 to {MAX_PRESET_TAG} characters: '{t}'"));
+        }
+    }
+    Ok(())
+}
 
 /// What the control socket keeps between questions: the edits to take back and the notes to let go.
 #[derive(Default)]
@@ -342,9 +367,10 @@ impl Brain {
                 let p = library::load(&self.library_dir(), kind_of(&kind)?, &name)?;
                 (preset_json(&p, true), None)
             }
-            Ask::SavePreset { kind, name, layer, notes, tags, replace, layers } => (self.save_preset(&kind, name, layer, layers.as_deref(), notes.unwrap_or_default(), tags.unwrap_or_default(), replace, h)?, None),
+            Ask::SavePreset { kind, name, layer, notes, tags, replace, layers } => (self.save_preset_checked(&kind, name, layer, layers.as_deref(), notes.unwrap_or_default(), tags.unwrap_or_default(), replace, h)?, None),
             Ask::UpdatePreset { kind, layer } => (self.update_preset(&kind, layer, h)?, None),
             Ask::EditPreset { kind, name, new_name, notes, tags, layer, settings } => {
+                preset_text(new_name.as_deref(), notes.as_deref(), tags.as_deref())?;
                 let dir = self.library_dir();
                 let kind = kind_of(&kind)?;
                 let mut p = library::load(&dir, kind, &name)?;
@@ -466,6 +492,7 @@ impl Brain {
                     self.select(layer, h, o);
                     self.editing_insert = true;
                     self.editing_fx = None;
+                    self.fx_bus = None;
                     self.sections_for = None;
                     self.refresh(h);
                 }
@@ -474,6 +501,7 @@ impl Brain {
                 if self.editing_rack != Some(rack) {
                     self.editing_insert = false;
                     self.editing_fx = None;
+                    self.fx_bus = Some(rack);
                     self.editing_rack = Some(rack);
                     self.sections_for = None;
                     self.presets.clear();
@@ -650,7 +678,7 @@ impl Brain {
             .unwrap_or_default();
         let name = |id: &str| song.step(id).and_then(|s| s.name.clone()).unwrap_or_else(|| id.to_string());
         Ok(json!({
-            "song": { "index": song_i, "title": song.title, "key": song.key, "tempo": song.tempo, "transpose": ss.transpose, "timing": if ss.timing == sounds::Timing::Grid { "grid" } else { "free" }, "swing": ss.swing },
+            "song": { "index": song_i, "title": song.title, "key": song.key, "tempo": song.tempo, "transpose": ss.transpose, "timing": if ss.timing == sounds::Timing::Grid { "grid" } else { "free" }, "swing": ss.swing, "gapless": ss.gapless },
             "step": { "index": step_i, "name": name(id), "current": current, "tempo": ss.tempo_at(&seq, step_i).as_str() },
             "plays_sounds_of": src.as_ref().filter(|s| *s != id).map(|s| name(s)),
             "scene_ii": step.is_some_and(|s| s.scene_ii),
@@ -885,6 +913,13 @@ impl Brain {
         Ok((self.fx_json(), Some(Ask::SetFx(inv))))
     }
 
+    /// `save_preset` for a client: its name, notes and tags checked first (`preset_text`).
+    #[allow(clippy::too_many_arguments)]
+    fn save_preset_checked(&mut self, kind: &str, name: String, layer: Option<usize>, pick: Option<&[usize]>, notes: String, tags: Vec<String>, replace: bool, h: &mut dyn Hosts) -> Result<Value, String> {
+        preset_text(Some(&name), Some(&notes), Some(&tags))?;
+        self.save_preset(kind, name, layer, pick, notes, tags, replace, h)
+    }
+
     /// The current step's sound `layer` (a sound preset) or all its sounds (a step preset) saved
     /// in the library, with the plugins' sounds as they are now.
     /// The sound (or step) then comes from that preset (`sounds::PresetRef`), unchanged.
@@ -1113,7 +1148,9 @@ impl Brain {
         let mut out = Vec::new();
         for (l, &s) in st.layers.iter().zip(slots) {
             let mut l = l.clone();
-            if h.status(s) == SlotStatus::Ok {
+            let known = self.shapes.get(&s).is_some_and(|(p, st)| *p == l.plugin && *st == l.state);
+            if !known && h.status(s) == SlotStatus::Ok {
+                // One not edited since it was given its sound is not asked (`capture`).
                 if let Some(Resp::State { state }) = h.call(s, Req::GetState) {
                     l.state = state;
                 }
@@ -1154,8 +1191,14 @@ impl Brain {
         if let Some(missing) = layers.iter().find(|l| !l.is_midi_out() && !self.plugins.contains(&l.plugin)) {
             return Err(format!("{} is not installed", missing.plugin));
         }
+        // Any socket client can send this (it is the undo of step edits): its numbers are brought
+        // into the screen's ranges before they are played or saved.
+        let mut layers = layers.to_vec();
+        layers.iter_mut().for_each(Layer::bring_in_range);
+        let mut fx = fx.clone();
+        fx.bring_in_range();
         let before = self.step_snapshot(h);
-        let r = self.replace_step(own, layers, scene_ii, fx, h, o);
+        let r = self.replace_step(own, &layers, scene_ii, &fx, h, o);
         if let (Err(e), Ask::RestoreStep { own, layers, scene_ii, fx }) = (&r, before) {
             let _ = self.replace_step(own, &layers, scene_ii, &fx, h, o);
             self.message = e.clone();
@@ -1167,6 +1210,7 @@ impl Brain {
         self.editing_rack = None;
         self.editing_insert = false;
         self.editing_fx = None;
+        self.fx_bus = None;
         if own && !self.step_is_own() && self.source().is_some() {
             self.own_sounds(h, o);
         }

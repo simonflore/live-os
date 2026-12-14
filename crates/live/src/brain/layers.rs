@@ -15,6 +15,7 @@ impl Brain {
         self.editing_rack = None;
         self.editing_insert = false;
         self.editing_fx = None;
+        self.fx_bus = None;
         let plugin = layer.plugin.clone();
         let plugin = plugin.as_str();
         let Some(g) = self.song().map(|s| s.song_id.clone()) else { return };
@@ -22,7 +23,7 @@ impl Brain {
         layer.device = None;
         let taken = self.loaded.get(&g).and_then(|l| l.sounds.steps.get(&step)).map(|st| st.layers.clone()).unwrap_or_default();
         let first = if keep_state { layer.state.clone() } else { PluginState::default() };
-        match self.free_device(plugin, &first, &taken, h) {
+        match self.free_device(plugin, &first, &taken, &g, h) {
             Err(e) => {
                 self.message = e;
                 return;
@@ -57,7 +58,7 @@ impl Brain {
     }
 
     pub(super) fn remove_layer(&mut self, h: &mut dyn Hosts, o: &mut dyn Out) {
-        if self.editing_rack.take().is_some() | std::mem::take(&mut self.editing_insert) | self.editing_fx.take().is_some() {
+        if self.editing_rack.take().is_some() | std::mem::take(&mut self.editing_insert) | self.editing_fx.take().is_some() | self.fx_bus.take().is_some() {
             return; // a rack's or an effect's page was showing: nothing of the step's to remove
         }
         let Some(g) = self.song().map(|s| s.song_id.clone()) else { return };
@@ -125,6 +126,7 @@ impl Brain {
         self.editing_rack = None;
         self.editing_insert = false;
         self.editing_fx = None;
+        self.fx_bus = None;
         let Some(s) = self.layer_slot() else {
             return self.add_layer(plugin, h, o);
         };

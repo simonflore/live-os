@@ -51,12 +51,12 @@ impl Link {
     fn answer(&mut self, ask: Ask, audio: Vec<engine::sampler::Buf>, kits: &mut KitReceiver, asked: &mut [bool; SLOTS]) -> Tell {
         let slot_of = |slot: usize| self.slots.get(slot).copied().ok_or_else(|| Tell::Failed(format!("no slot {slot}")));
         match ask {
-            Ask::Assign { slot, plugin, state, env, adopt } => {
+            Ask::Assign { slot, plugin, state, env, adopt, light } => {
                 let id = match slot_of(slot) {
                     Ok(id) => id,
                     Err(t) => return t,
                 };
-                let rt = self.rt.then(|| RtSpec { cpu: Some(HOST_CPUS[slot % HOST_CPUS.len()]), prio: HOST_PRIO });
+                let rt = self.rt.then(|| RtSpec { cpu: Some(host_cpu(slot, light)), prio: HOST_PRIO });
                 let spec = HostSpec { plugin, state, block: self.block, rt };
                 let mut m = self.mgr.lock().unwrap_or_else(|e| e.into_inner());
                 if adopt {

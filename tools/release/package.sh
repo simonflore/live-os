@@ -39,7 +39,14 @@ if [ -n "$DSN" ]; then echo "$DSN" > "$OUT/live/report.dsn"; else echo "package.
 # Leak check, where the private pattern file is (the third-party licences are other people's texts).
 if [ -f tools/release/leak-patterns ] || [ -n "${LIVEOS_LEAK_PATTERNS:-}" ]; then
     tools/release/leak-check.sh "$OUT" THIRD-PARTY-LICENSES.txt
+else
+    echo "package.sh: no leak pattern file here, the package was not checked for names (export.sh checks the source)" >&2
 fi
 (cd "$OUT" && find . -type f ! -name SHA256SUMS -exec sha256sum {} + | sort -k2 > SHA256SUMS)
-tar czf "dist/$NAME.tar.gz" -C dist "$NAME"
+# No builder's user or group name in the tar headers: every file is root's, as on the MPC.
+if tar --version 2>/dev/null | grep -q 'GNU tar'; then
+    tar czf "dist/$NAME.tar.gz" --owner=0 --group=0 --numeric-owner -C dist "$NAME"
+else
+    tar czf "dist/$NAME.tar.gz" --uid 0 --gid 0 --uname root --gname root -C dist "$NAME"
+fi
 echo "built: dist/$NAME.tar.gz"

@@ -578,3 +578,44 @@ fn with_every_out_slot_used_a_new_target_takes_the_one_played_longest_ago() {
     let k = out_slot_for(&o, 9).unwrap();
     assert_ne!(k, verse, "the slot just played (its note may still be held) is not taken while the Chorus's are older");
 }
+
+#[test]
+fn follow_pc_ignores_the_echo_of_the_program_a_step_just_sent() {
+    // An instrument that is both a MIDI out layer's target and an input sends back the program it
+    // was just given. That echo is not the player choosing a song (ours, review 10 Dec).
+    let synth_io = || {
+        let mut t = live::ports::PortTable::new(true, true);
+        t.update(&[live::ports::Found { name: "Synth".into(), dev: "hw:4,0".into(), input: true, output: true }]);
+        t.ports
+    };
+    let d = tmp("follow-pc-echo");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.set_ports(synth_io(), &mut o);
+    let synth = synth_io().iter().find(|p| p.name == "Synth").unwrap().id;
+    // A row: the synth's program 5 goes to the Bridge.
+    assert_eq!(learn_at(&mut b, &mut h, &mut o, synth, 4, 4), "Song s1 · Bridge");
+    b.command(Cmd::FollowPc { on: true }, &mut h, &mut o);
+    // Song s2's step plays the synth on program 5.
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    b.command(Cmd::AddMidiOut, &mut h, &mut o);
+    for _ in 0..4 {
+        let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+        if v.layers[0].midi_out.as_ref().unwrap().device == "Synth" {
+            break;
+        }
+        b.command(Cmd::MidiLayer { field: "device".into(), delta: 1 }, &mut h, &mut o);
+    }
+    o.usb.clear();
+    b.command(Cmd::MidiLayer { field: "program".into(), delta: 5 }, &mut h, &mut o);
+    assert!(o.usb.contains(&(synth, vec![0xC0, 4])), "program 5 goes to the synth: {:?}", o.usb);
+    // The synth echoes it: the set stays.
+    b.surface(FromRender::PortProgram { port: synth, msg: [0xC0, 4, 0] }, &mut h, &mut o);
+    assert_eq!(b.position(), Position { song: 1, step: 0 }, "the echo does not move the set");
+    // Another program from the synth is the player's: it is followed as before.
+    assert_eq!(learn_at(&mut b, &mut h, &mut o, synth, 0, 9), "Song s1 · Verse");
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    b.surface(FromRender::PortProgram { port: synth, msg: [0xC0, 9, 0] }, &mut h, &mut o);
+    assert_eq!(b.position(), Position { song: 0, step: 0 });
+}

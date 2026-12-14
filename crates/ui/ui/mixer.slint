@@ -33,6 +33,8 @@ export struct StripItem {
     clip: bool,
     send-r: float,
     send-d: float,
+    send-3: float,
+    send-4: float,
     // Plays on the step's scene II (true when it has none).
     in-ii: bool,
     // Plays on the step's scene I (true when it has no scene II).
@@ -81,7 +83,7 @@ component ClipLight inherits Rectangle {
         vertical-alignment: center;
         text: "CLIP";
         font-family: Type.face;
-        font-size: 10px;
+        font-size: Type.sz(10px);
         font-weight: 700;
         letter-spacing: 1.5px;
         color: root.lit ? Palette.on-act : Palette.act-off-ink;
@@ -160,7 +162,7 @@ component Capsule inherits Rectangle {
             vertical-alignment: center;
             text: "CLIP";
             font-family: Type.face;
-            font-size: 11px;
+            font-size: Type.sz(11px);
             font-weight: 700;
             letter-spacing: 1px;
             color: Palette.on-act;
@@ -210,7 +212,7 @@ component SendBar inherits Rectangle {
         vertical-alignment: center;
         text: root.letter;
         font-family: Type.face;
-        font-size: 11px;
+        font-size: Type.sz(11px);
         color: Palette.muted;
     }
     Rectangle {
@@ -256,7 +258,7 @@ component StripButton inherits Pressable {
         horizontal-alignment: center;
         vertical-alignment: center;
         text: root.text;
-        font-size: 17px;
+        font-size: Type.sz(17px);
         font-weight: 700;
         color: root.on ? Palette.ink : Palette.muted;
     }
@@ -297,7 +299,7 @@ component StripView inherits Rectangle {
         x: 8px;
         y: 10px;
         text: root.number;
-        font-size: 15px;
+        font-size: Type.sz(15px);
         color: root.item.color;
     }
     if root.item.kind != 0: Icon {
@@ -314,7 +316,7 @@ component StripView inherits Rectangle {
         y: 10px;
         width: parent.width - 27px;
         text: root.item.name;
-        font-size: 14px;
+        font-size: Type.sz(14px);
         font-weight: 700;
         color: root.item.mute ? Palette.muted : Palette.text;
         overflow: elide;
@@ -324,7 +326,7 @@ component StripView inherits Rectangle {
         y: 30px;
         width: parent.width - 14px;
         text: root.item.loading ? "loading…" : (root.item.failed ? "stopped" : root.item.detail);
-        font-size: 13px;
+        font-size: Type.sz(13px);
         color: root.item.failed ? Palette.red : Palette.muted;
         overflow: elide;
     }
@@ -381,7 +383,7 @@ component StripView inherits Rectangle {
             horizontal-alignment: center;
             vertical-alignment: center;
             text: root.item.level-text;
-            font-size: 17px;
+            font-size: Type.sz(17px);
             color: root.item.level-db == 0 ? Palette.text2 : Palette.text;
         }
         clicked => {
@@ -390,22 +392,20 @@ component StripView inherits Rectangle {
             }
         }
     }
-    // The reverb and delay sends only when this sound uses them (2026-12-08: not at all times).
-    if root.item.kind == 0 && root.item.send-r > 0: SendBar {
+    // Its sends only when this sound uses them (2026-12-08: not at all times), in the FX
+    // page's colours: reverb, delay, Send 3, Send 4.
+    property <[float]> sends: [root.item.send-r, root.item.send-d, root.item.send-3, root.item.send-4];
+    property <[int]> used: [root.item.send-r > 0 ? 1 : 0, root.item.send-d > 0 ? 1 : 0, root.item.send-3 > 0 ? 1 : 0, root.item.send-4 > 0 ? 1 : 0];
+    for v[k] in root.sends: SendBar {
+        // One row each, used ones packed from the top.
+        property <int> line: k == 0 ? 0 : k == 1 ? root.used[0] : k == 2 ? root.used[0] + root.used[1] : root.used[0] + root.used[1] + root.used[2];
+        visible: root.item.kind == 0 && v > 0;
         x: 8px;
-        y: 402px;
+        y: 402px + self.line * 18px;
         width: parent.width - 16px;
-        letter: "R";
-        val: root.item.send-r;
-        tint: Palette.send-r;
-    }
-    if root.item.kind == 0 && root.item.send-d > 0: SendBar {
-        x: 8px;
-        y: 420px;
-        width: parent.width - 16px;
-        letter: "D";
-        val: root.item.send-d;
-        tint: Palette.edit;
+        letter: k == 0 ? "R" : k == 1 ? "D" : k == 2 ? "3" : "4";
+        val: v;
+        tint: k == 0 ? Palette.fx-reverb : k == 1 ? Palette.fx-delay : k == 2 ? Palette.fx-rack1 : Palette.fx-rack2;
     }
     // Stacked, one per row (2026-12-08: two side by side was too much): II when scenes
     // are on, solo, mute at the bottom.
@@ -527,7 +527,9 @@ export component MixerPage inherits Rectangle {
         item: s;
         number: i + 1;
         property <string> run: s.kind == 0 ? "{\"cmd\":\"layer_level\",\"layer\":" + s.index + ",\"delta_db\":%D}"
-            : (s.kind == 1 ? "{\"cmd\":\"line_level\",\"delta_db\":%D}" : "{\"cmd\":\"fx\",\"unit\":" + s.index + ",\"param\":\"level\",\"delta\":%D}");
+            : s.kind == 1 ? "{\"cmd\":\"line_level\",\"delta_db\":%D}"
+            : s.index >= 2 ? "{\"cmd\":\"bus_return\",\"bus\":" + (s.index - 2) + ",\"delta_db\":%D}"
+            : "{\"cmd\":\"fx\",\"unit\":" + s.index + ",\"param\":\"level\",\"delta\":%D}";
         focused: root.wheel-focus == "mix" + i;
         select => { root.focus-wheel("mix" + i, self.run, 0.5); }
         nudge(d) => {
@@ -535,6 +537,9 @@ export component MixerPage inherits Rectangle {
                 root.send("{\"cmd\":\"layer_level\",\"layer\":" + s.index + ",\"delta_db\":" + d + "}");
             } else if (s.kind == 1) {
                 root.send("{\"cmd\":\"line_level\",\"delta_db\":" + d + "}");
+            } else if (s.index >= 2) {
+                // Send 3 and Send 4: their return level.
+                root.send("{\"cmd\":\"bus_return\",\"bus\":" + (s.index - 2) + ",\"delta_db\":" + d + "}");
             } else {
                 root.send("{\"cmd\":\"fx\",\"unit\":" + s.index + ",\"param\":\"level\",\"delta\":" + d + "}");
             }
@@ -630,7 +635,7 @@ export component MixerPage inherits Rectangle {
                 width: parent.width;
                 horizontal-alignment: center;
                 text: m.name;
-                font-size: 12px;
+                font-size: Type.sz(12px);
             }
         }
         Rectangle {
@@ -659,7 +664,7 @@ export component MixerPage inherits Rectangle {
                 width: parent.width;
                 horizontal-alignment: center;
                 text: "LIM";
-                font-size: 12px;
+                font-size: Type.sz(12px);
             }
         }
         // dB scale beside the meters.
@@ -667,7 +672,7 @@ export component MixerPage inherits Rectangle {
             x: 152px;
             y: 56px + (1 - (t + 60) / 66) * 200px - 6px;
             text: t > 0 ? "+" + t : t;
-            font-size: 12px;
+            font-size: Type.sz(12px);
             font-weight: 400;
             color: t == 0 ? Palette.text2 : Palette.muted;
         }
@@ -675,34 +680,34 @@ export component MixerPage inherits Rectangle {
             x: 188px;
             y: 40px;
             text: "PEAK";
-            font-size: 12px;
+            font-size: Type.sz(12px);
         }
         Mono {
             x: 188px;
             y: 56px;
             width: 132px;
             text: root.peak-text;
-            font-size: 32px;
+            font-size: Type.sz(32px);
             color: root.mix-clip ? Palette.red : Palette.text;
         }
         Label {
             x: 188px;
             y: 98px;
             text: "dBFS";
-            font-size: 12px;
+            font-size: Type.sz(12px);
         }
         Label {
             x: 188px;
             y: 128px;
             text: "LIMITER";
-            font-size: 12px;
+            font-size: Type.sz(12px);
         }
         Mono {
             x: 188px;
             y: 144px;
             width: 132px;
             text: root.limiter-on ? root.reduction-text : "OFF";
-            font-size: 22px;
+            font-size: Type.sz(22px);
             color: !root.limiter-on ? Palette.red : (root.reduction > 0.08 ? Palette.orange : Palette.text2);
         }
         Pressable {
@@ -729,7 +734,7 @@ export component MixerPage inherits Rectangle {
                 vertical-alignment: center;
                 text: root.limiter-on ? "ON" : "OFF";
                 font-family: Type.face;
-                font-size: 18px;
+                font-size: Type.sz(18px);
                 font-weight: 700;
                 color: root.limiter-on ? Palette.amber-ink : Palette.red;
             }
@@ -781,7 +786,7 @@ export component MixerPage inherits Rectangle {
             width: 28px;
             horizontal-alignment: center;
             text: f.t;
-            font-size: 12px;
+            font-size: Type.sz(12px);
             font-weight: 400;
             color: Palette.muted;
         }
@@ -814,7 +819,7 @@ export component MixerPage inherits Rectangle {
                 y: 9px;
                 text: r.label;
                 font-family: Type.face;
-                font-size: 12px;
+                font-size: Type.sz(12px);
                 letter-spacing: 1px;
                 color: r.warn ? Palette.orange : Palette.muted;
             }
@@ -833,7 +838,7 @@ export component MixerPage inherits Rectangle {
                 y: 30px;
                 width: parent.width - 16px;
                 text: r.value;
-                font-size: 19px;
+                font-size: Type.sz(19px);
                 color: r.warn ? Palette.orange : Palette.text;
                 overflow: elide;
             }

@@ -138,15 +138,19 @@ pub struct Strip {
     pub solo: bool,
     /// "loading", "stopped" or "" when it plays.
     pub status: String,
-    /// Reverb and delay sends, 0..1 (sounds only).
-    pub sends: [f32; 2],
+    /// Reverb, delay, Send 3 and Send 4 sends, 0..1 (sounds only).
+    pub sends: [f32; 4],
     pub level: Level,
 }
 
 pub const LINE_RGB: [u8; 3] = [0xc8, 0xcb, 0xd4];
-pub const FX_RGB: [[u8; 3]; 2] = [[0x8f, 0x7b, 0xff], [0x3f, 0xd5, 0xff]];
+/// Reverb and delay, as on the FX page (`Palette.fx-reverb`, `fx-delay`, dark).
+pub const FX_RGB: [[u8; 3]; 2] = [[0x50, 0x8c, 0xfe], [0x00, 0xe0, 0xcc]];
+/// Send 3 and Send 4, as on the FX page (`Palette.fx-rack1`, `fx-rack2`, dark).
+pub const SEND_RGB: [[u8; 3]; 2] = [[0xfe, 0x7a, 0x30], [0xc0, 0x60, 0xfe]];
 
-/// The strips of the view's step, in order: sounds, the line in, then reverb and delay when a sound sends there.
+/// The strips of the view's step, in order: sounds, the line in, then reverb, delay, Send 3 and
+/// Send 4 when a sound sends there.
 pub fn strips(v: &View, b: &mut Ballistics, now: Instant) -> Vec<Strip> {
     let mut out: Vec<Strip> = v
         .layers
@@ -170,7 +174,7 @@ pub fn strips(v: &View, b: &mut Ballistics, now: Instant) -> Vec<Strip> {
                 "stopped" => "stopped".into(),
                 _ => String::new(),
             },
-            sends: [l.sends.first().copied().unwrap_or(0.0), l.sends.get(1).copied().unwrap_or(0.0)],
+            sends: std::array::from_fn(|u| l.sends.get(u).copied().unwrap_or(0.0)),
             level: b.update(&format!("sound{i}"), l.peak, now),
         })
         .collect();
@@ -188,7 +192,7 @@ pub fn strips(v: &View, b: &mut Ballistics, now: Instant) -> Vec<Strip> {
         in_i: true,
         solo: false,
         status: String::new(),
-        sends: [0.0; 2],
+        sends: [0.0; 4],
         level: b.update("line", v.line_peak, now),
     });
     for (u, (name, db)) in [("Reverb", v.reverb_db), ("Delay", v.delay_db)].into_iter().enumerate() {
@@ -211,8 +215,33 @@ pub fn strips(v: &View, b: &mut Ballistics, now: Instant) -> Vec<Strip> {
             in_i: true,
             solo: false,
             status: String::new(),
-            sends: [0.0; 2],
+            sends: [0.0; 4],
             level: b.update(&format!("fx{u}"), v.fx_peaks.get(u).copied().unwrap_or(0.0), now),
+        });
+    }
+    // The shared sends after them (Send 3 is bus 0, index 2), the same way.
+    for (r, bus) in v.buses.iter().enumerate() {
+        let u = 2 + r;
+        if !v.layers.iter().any(|l| l.sends.get(u).is_some_and(|&s| s > 0.0)) {
+            continue;
+        }
+        let detail = if bus.pedals.is_empty() { "empty".to_string() } else { bus.pedals.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(" · ") };
+        out.push(Strip {
+            kind: StripKind::Fx,
+            index: u,
+            name: format!("Send {}", u + 1),
+            detail,
+            color: SEND_RGB[r % SEND_RGB.len()],
+            level_db: bus.return_db,
+            lo_db: -40.0,
+            hi_db: 6.0,
+            mute: false,
+            in_ii: true,
+            in_i: true,
+            solo: false,
+            status: String::new(),
+            sends: [0.0; 4],
+            level: b.update(&format!("fx{u}"), bus.peak, now),
         });
     }
     out
@@ -304,6 +333,26 @@ mod tests {
         let fx: Vec<_> = s.iter().filter(|s| s.kind == StripKind::Fx).collect();
         assert_eq!(fx.len(), 1);
         assert_eq!((fx[0].name.as_str(), fx[0].index), ("Delay", 1));
+    }
+
+    #[test]
+    fn a_shared_send_shows_as_an_fx_return_when_a_sound_sends_to_it() {
+        // Ours (2026-12-13): Send 3 and Send 4 are returns on the mixer like reverb and delay.
+        let mut v = sound::demo_view();
+        for l in &mut v.layers {
+            l.sends = vec![0.0; 4];
+        }
+        let s = strips(&v, &mut Ballistics::default(), Instant::now());
+        assert!(s.iter().all(|s| s.kind != StripKind::Fx));
+        v.layers[1].sends[3] = 0.4;
+        v.buses[1].peak = 0.5;
+        v.buses[1].return_db = -3.0;
+        let s = strips(&v, &mut Ballistics::default(), Instant::now());
+        let fx: Vec<_> = s.iter().filter(|s| s.kind == StripKind::Fx).collect();
+        assert_eq!(fx.len(), 1);
+        assert_eq!((fx[0].name.as_str(), fx[0].index, fx[0].level_db), ("Send 4", 3, -3.0));
+        assert_eq!(fx[0].detail, v.buses[1].pedals.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(" · "));
+        assert!(fx[0].level.meter > 0.0);
     }
 
     #[test]

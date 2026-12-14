@@ -49,13 +49,13 @@ export component SetupsSheet inherits Rectangle {
     TouchArea { mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none; }
 
     Label { x: 24px; y: 18px; text: "SETTINGS  ·  SETUPS"; color: Palette.amber-ink; }
-    Text { x: 24px; y: 36px; text: "Setups"; font-size: 30px; font-weight: 800; color: Palette.text; }
+    Text { x: 24px; y: 36px; text: "Setups"; font-size: Type.sz(30px); font-weight: 800; color: Palette.text; }
     Text {
         x: 220px;
         y: 44px;
         width: 720px;
         text: root.status;
-        font-size: 16px;
+        font-size: Type.sz(16px);
         color: root.busy ? Palette.edit : Palette.text2;
         overflow: elide;
     }
@@ -90,7 +90,7 @@ export component SetupsSheet inherits Rectangle {
         border-color: root.typing ? Palette.edit : Palette.border;
         clicked => { root.typing = !root.typing; }
         Label { x: 16px; y: 8px; text: "NAME"; }
-        Text { x: 16px; y: 26px; width: parent.width - 32px; text: root.name + (root.typing ? "▏" : ""); font-size: 21px; font-weight: 700; color: Palette.text; overflow: elide; }
+        Text { x: 16px; y: 26px; width: parent.width - 32px; text: root.name + (root.typing ? "▏" : ""); font-size: Type.sz(21px); font-weight: 700; color: Palette.text; overflow: elide; }
     }
     Pressable {
         x: 24px;
@@ -103,7 +103,7 @@ export component SetupsSheet inherits Rectangle {
         border-color: root.samples ? Palette.amber : Palette.border;
         clicked => { root.samples = !root.samples; }
         Icon { x: 16px; y: 15px; width: 26px; height: 26px; name: "wave"; tint: root.samples ? Palette.amber : Palette.text2; }
-        Text { x: 56px; height: parent.height; vertical-alignment: center; text: root.samples ? "With samples" : "Without samples"; font-size: 18px; font-weight: 700; color: Palette.text; }
+        Text { x: 56px; height: parent.height; vertical-alignment: center; text: root.samples ? "With samples" : "Without samples"; font-size: Type.sz(18px); font-weight: 700; color: Palette.text; }
     }
     Pressable {
         x: 24px;
@@ -118,8 +118,8 @@ export component SetupsSheet inherits Rectangle {
         border-color: Palette.amber;
         clicked => { root.typing = false; root.save(); }
         Icon { x: 20px; y: 32px; width: 32px; height: 32px; name: "sd"; tint: Palette.amber; }
-        Text { x: 70px; y: 20px; text: "Save to card"; font-size: 24px; font-weight: 800; color: Palette.amber-ink; }
-        Text { x: 70px; y: 56px; width: parent.width - 86px; text: root.target != "" ? root.target : "Put in an SD card or a USB stick"; font-size: 15px; color: Palette.text2; overflow: elide; }
+        Text { x: 70px; y: 20px; text: "Save to card"; font-size: Type.sz(24px); font-weight: 800; color: Palette.amber-ink; }
+        Text { x: 70px; y: 56px; width: parent.width - 86px; text: root.target != "" ? root.target : "Put in an SD card or a USB stick"; font-size: Type.sz(15px); color: Palette.text2; overflow: elide; }
     }
     Text {
         x: 24px;
@@ -128,7 +128,7 @@ export component SetupsSheet inherits Rectangle {
         wrap: word-wrap;
         text: (root.unsaved > 0 ? root.unsaved + " song(s) have unsaved edits: save them first, or they are not in it. " : "")
             + "Settings, every song's sounds, presets, the set and" + (root.samples ? " samples" : " (no) samples") + ". Plugins and extensions stay on the MPC.";
-        font-size: 15px;
+        font-size: Type.sz(15px);
         color: root.unsaved > 0 ? Palette.orange : Palette.text2;
     }
 
@@ -147,13 +147,13 @@ export component SetupsSheet inherits Rectangle {
         border-color: root.asking == i ? Palette.amber : Palette.border;
         clicked => { root.typing = false; root.asking = i; }
         Icon { x: 16px; y: 23px; width: 26px; height: 26px; name: r.place; tint: r.place == "keep" ? Palette.text2 : Palette.edit; }
-        Text { x: 58px; y: 10px; width: parent.width - 74px; text: r.name; font-size: 20px; font-weight: 700; color: Palette.text; overflow: elide; }
+        Text { x: 58px; y: 10px; width: parent.width - 74px; text: r.name; font-size: Type.sz(20px); font-weight: 700; color: Palette.text; overflow: elide; }
         Text {
             x: 58px;
             y: 42px;
             width: parent.width - 74px;
             text: r.warn != "" ? "⚠ " + r.warn : r.detail;
-            font-size: 14px;
+            font-size: Type.sz(14px);
             color: r.warn != "" ? Palette.orange : Palette.text2;
             overflow: elide;
         }
@@ -173,7 +173,7 @@ export component SetupsSheet inherits Rectangle {
         width: 64px;
         horizontal-alignment: center;
         text: (root.page + 1) + "/" + root.pages;
-        font-size: 14px;
+        font-size: Type.sz(14px);
     }
     if root.pages > 1: Button {
         x: 1192px;
@@ -210,15 +210,15 @@ export component SetupsSheet inherits Rectangle {
             border-color: Palette.amber;
             TouchArea { }
             Label { x: 32px; y: 24px; text: "RESTORE SETUP"; color: Palette.amber-ink; }
-            Text { x: 32px; y: 44px; width: parent.width - 64px; text: root.rows[root.asking].name; font-size: 28px; font-weight: 800; color: Palette.text; overflow: elide; }
-            Text { x: 32px; y: 88px; width: parent.width - 64px; text: root.rows[root.asking].detail; font-size: 15px; color: Palette.text2; overflow: elide; }
+            Text { x: 32px; y: 44px; width: parent.width - 64px; text: root.rows[root.asking].name; font-size: Type.sz(28px); font-weight: 800; color: Palette.text; overflow: elide; }
+            Text { x: 32px; y: 88px; width: parent.width - 64px; text: root.rows[root.asking].detail; font-size: Type.sz(15px); color: Palette.text2; overflow: elide; }
             Text {
                 x: 32px;
                 y: 124px;
                 width: parent.width - 64px;
                 wrap: word-wrap;
                 text: "It replaces the settings, every song's sounds, the presets, the set and the samples it holds. The setup you have now is kept on the MPC: it shows in this list to go back. Live OS restarts for it, so the sound stops for a moment.";
-                font-size: 17px;
+                font-size: Type.sz(17px);
                 color: Palette.text;
             }
             if root.rows[root.asking].warn != "": Text {
@@ -227,7 +227,7 @@ export component SetupsSheet inherits Rectangle {
                 width: parent.width - 64px;
                 wrap: word-wrap;
                 text: "⚠ " + root.rows[root.asking].warn;
-                font-size: 15px;
+                font-size: Type.sz(15px);
                 color: Palette.orange;
             }
             Button {

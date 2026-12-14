@@ -67,7 +67,72 @@ fn pct(us: u32, period_us: u32) -> u32 {
     }
 }
 
+/// A step is too heavy from this share of a block on the busiest big core...
+pub const HEAVY_PCT: u32 = 90;
+/// How often the watch looks, and how fast a sound's time forgets a busy moment (per look).
+const HEAVY_EVERY: Duration = Duration::from_secs(1);
+const HEAVY_FORGET: f32 = 0.93;
+/// The big cores the instruments share (`lived`'s HOST_CPUS).
+const BIG_CORES: usize = 3;
+
+/// The too-heavy watch: each sound's time per block, held at its highest while it decays, and
+/// the steps measured too heavy (song id, step id -> %). Ours (2026-12-13).
+#[derive(Default)]
+pub(super) struct Heavy {
+    weight_us: Vec<f32>,
+    next: Option<Instant>,
+    /// The step the weights are of: a new one starts from zero.
+    step: Option<(String, String)>,
+    steps: HashMap<(String, String), u32>,
+}
+
+impl Heavy {
+    pub(super) fn pct(&self, k: &(String, String)) -> u32 {
+        self.steps.get(k).copied().unwrap_or(0)
+    }
+
+    pub(super) fn forget(&mut self, k: &(String, String)) {
+        self.steps.remove(k);
+        self.weight_us.iter_mut().for_each(|w| *w = 0.0);
+    }
+}
+
 impl Brain {
+    /// The step the too-heavy watch speaks of: the song and the step whose sounds play.
+    pub(super) fn heavy_key(&self) -> Option<(String, String)> {
+        Some((self.song()?.song_id.clone(), self.source()?))
+    }
+
+    /// Every second: the current step's instruments, spread at best over the big cores; over
+    /// `HEAVY_PCT` of a block, the step is marked too heavy (it stays until it is edited).
+    fn heavy_tick(&mut self, h: &dyn Hosts, now: Instant) {
+        if self.heavy.next.is_some_and(|t| now < t) {
+            return;
+        }
+        self.heavy.next = Some(now + HEAVY_EVERY);
+        let Some(key) = self.heavy_key() else { return };
+        let Some((period, p99)) = h.host_times() else { return };
+        if self.heavy.step.as_ref() != Some(&key) {
+            self.heavy.step = Some(key.clone());
+            self.heavy.weight_us = vec![0.0; p99.len()];
+        }
+        self.heavy.weight_us.resize(p99.len(), 0.0);
+        let mask = self.current_mask;
+        let instrument: Vec<bool> = (0..p99.len()).map(|s| s < 64 && mask >> s & 1 == 1 && !(self.is_rack(s) || self.is_insert(s) || self.is_fx_host(s))).collect();
+        let mut on = Vec::new();
+        for (s, (w, &t)) in self.heavy.weight_us.iter_mut().zip(&p99).enumerate() {
+            *w = (t as f32).max(*w * HEAVY_FORGET);
+            if instrument[s] {
+                on.push(*w as u32);
+            }
+        }
+        let p = pct(engine::balance::spread_worst(&on, BIG_CORES), period);
+        if p >= HEAVY_PCT && p > self.heavy.pct(&key) {
+            self.heavy.steps.insert(key, p);
+            self.changed = true;
+        }
+    }
+
     pub(super) fn engine_stats_open(&mut self, open: bool) {
         self.stats_sheet = open.then(StatsSheet::default);
         self.changed = true;
@@ -75,6 +140,7 @@ impl Brain {
 
     /// Rebuilds the sheet when it is open and due. From the brain's loop.
     pub fn stats_tick(&mut self, h: &dyn Hosts, now: Instant) {
+        self.heavy_tick(h, now);
         let due = self.stats_sheet.as_ref().is_some_and(|s| s.next.is_none_or(|t| now >= t));
         if !due {
             return;

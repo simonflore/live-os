@@ -16,6 +16,11 @@
 //! try: one thing to try now.
 //! ```
 //!
+//! A part that moves with what is on the screen (a song with one step, the mixer's number of
+//! strips) names a layout instead of pixels, `area: @mixer-sounds`: `anchor` works it out from
+//! the same numbers the screen is laid out with. A window that covers the footer starts with
+//! `covers: footer`, so the footer's topics from `common.md` stay out of its help.
+//!
 //! `buttons.md` has a topic per `engine::controls::Button` (its Rust name), with `label:` (what is
 //! printed on the MPC), `shift:` (with SHIFT held) and `when <screen>:` lines that replace the
 //! general text on screens whose help id starts with `<screen>`.
@@ -35,13 +40,17 @@ pub const FILES: &[(&str, &str)] = &[
     ("sound-arp", include_str!("../help/sound-arp.md")),
     ("sound-midi", include_str!("../help/sound-midi.md")),
     ("chain", include_str!("../help/chain.md")),
+    ("fx-send", include_str!("../help/fx-send.md")),
     ("same-as", include_str!("../help/same-as.md")),
     ("rename", include_str!("../help/rename.md")),
     ("name", include_str!("../help/name.md")),
     ("rig-device", include_str!("../help/rig-device.md")),
     ("play", include_str!("../help/play.md")),
+    ("play-notes", include_str!("../help/play-notes.md")),
+    ("trying", include_str!("../help/trying.md")),
     ("touch", include_str!("../help/touch.md")),
     ("pads", include_str!("../help/pads.md")),
+    ("morphs", include_str!("../help/morphs.md")),
     ("picker", include_str!("../help/picker.md")),
     ("presets", include_str!("../help/presets.md")),
     ("bank", include_str!("../help/bank.md")),
@@ -53,6 +62,11 @@ pub const FILES: &[(&str, &str)] = &[
     ("fx", include_str!("../help/fx.md")),
     ("mixer", include_str!("../help/mixer.md")),
     ("settings", include_str!("../help/settings.md")),
+    ("settings-pedals", include_str!("../help/settings-pedals.md")),
+    ("settings-audio", include_str!("../help/settings-audio.md")),
+    ("settings-features", include_str!("../help/settings-features.md")),
+    ("settings-system", include_str!("../help/settings-system.md")),
+    ("shortcuts", include_str!("../help/shortcuts.md")),
     ("setups", include_str!("../help/setups.md")),
     ("engine", include_str!("../help/engine.md")),
     ("feedback", include_str!("../help/feedback.md")),
@@ -66,6 +80,7 @@ pub const FILES: &[(&str, &str)] = &[
     ("samples-chop", include_str!("../help/samples-chop.md")),
     ("samples-clean", include_str!("../help/samples-clean.md")),
     ("samples-send", include_str!("../help/samples-send.md")),
+    ("samples-pads", include_str!("../help/samples-pads.md")),
 ];
 
 /// The top bar and the footer, the same on every screen: their topics follow each screen's own.
@@ -82,6 +97,8 @@ pub struct Topic {
     pub try_this: String,
     /// x, y, w, h in landscape pixels; None when the topic is not one place on the screen.
     pub area: Option<[f32; 4]>,
+    /// `area: @name`: a part whose place depends on the layout (see `anchor`).
+    pub anchor: String,
     /// buttons.md only.
     pub label: String,
     pub shift: String,
@@ -94,6 +111,8 @@ pub struct Page {
     pub title: String,
     pub lead: String,
     pub topics: Vec<Topic>,
+    /// `covers: footer`: the window hides the footer, so common.md's footer topics are left out.
+    pub covers_footer: bool,
 }
 
 /// Square brackets mark a printed key: shown without them.
@@ -133,6 +152,11 @@ pub fn parse(src: &str) -> Result<Page, String> {
         let Some(t) = cur.as_mut() else {
             if let Some(l) = line.strip_prefix("lead:") {
                 page.lead = l.trim().to_string();
+            } else if let Some(c) = line.strip_prefix("covers:") {
+                if c.trim() != "footer" {
+                    return Err(format!("line {n}: covers: footer is the only cover"));
+                }
+                page.covers_footer = true;
             } else if !line.trim().is_empty() {
                 if page.lead.is_empty() {
                     return Err(format!("line {n}: text before the first topic must start with lead:"));
@@ -142,7 +166,13 @@ pub fn parse(src: &str) -> Result<Page, String> {
             }
             continue;
         };
-        if let Some(a) = line.strip_prefix("area:") {
+        if let Some(a) = line.strip_prefix("area:").map(str::trim).and_then(|a| a.strip_prefix('@')) {
+            if !ANCHORS.contains(&a) {
+                return Err(format!("line {n}: no layout called @{a} (help::ANCHORS)"));
+            }
+            t.anchor = a.to_string();
+            t.area = anchor(a, &Layout::default()).flatten();
+        } else if let Some(a) = line.strip_prefix("area:") {
             let v: Vec<f32> = a.split_whitespace().map(|x| x.parse::<f32>().map_err(|_| format!("line {n}: area wants four numbers"))).collect::<Result<_, _>>()?;
             if v.len() != 4 {
                 return Err(format!("line {n}: area wants four numbers: x y w h"));
@@ -183,9 +213,130 @@ pub fn page(id: &str) -> Option<Page> {
     let src = FILES.iter().find(|(k, _)| *k == id)?.1;
     let mut p = parse(src).ok()?;
     if let Ok(c) = parse(COMMON) {
-        p.topics.extend(c.topics);
+        let hidden = |t: &Topic| p.covers_footer && t.area.is_some_and(|a| a[1] >= FOOTER_Y);
+        let common: Vec<Topic> = c.topics.into_iter().filter(|t| !hidden(t)).collect();
+        p.topics.extend(common);
     }
     Some(p)
+}
+
+/// Where the footer starts on the 1280 x 800 screen.
+const FOOTER_Y: f32 = 736.0;
+
+/// What the parts that move depend on, read from the app when help opens.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Layout {
+    /// Perform: the song has one step (no steps band, everything under it 132 px higher).
+    pub one_step: bool,
+    /// Perform: the Q-Links on stage are shown (the columns stop above them).
+    pub perform_knobs: bool,
+    /// Mixer: its strips (sounds, line in, FX returns) and how many of them are sounds.
+    pub strips: usize,
+    pub sounds: usize,
+    /// Setlist: the LIBRARY key shows (a band app with a library), SAVE shows (no setlist app).
+    pub library: bool,
+    pub standalone: bool,
+}
+
+impl Default for Layout {
+    /// The demo set's look: a song with steps, pinned Q-Links, three sounds with the line in
+    /// and two FX returns.
+    fn default() -> Self {
+        Layout { one_step: false, perform_knobs: true, strips: 6, sounds: 3, library: false, standalone: false }
+    }
+}
+
+impl Layout {
+    pub fn of(app: &crate::App) -> Layout {
+        use slint::Model;
+        Layout {
+            one_step: app.get_steps().row_count() <= 1,
+            perform_knobs: app.get_show_perform_knobs(),
+            strips: app.get_strips().row_count(),
+            sounds: app.get_strip_sounds().max(0) as usize,
+            library: app.get_library_on(),
+            standalone: app.get_standalone(),
+        }
+    }
+}
+
+/// Every `area: @name` the help files may use.
+pub const ANCHORS: &[&str] = &[
+    "perform-now",
+    "perform-prev-next",
+    "perform-steps",
+    "perform-songs",
+    "perform-splits",
+    "perform-coming",
+    "perform-sounds",
+    "perform-qlinks",
+    "parts-bar",
+    "parts-variations",
+    "parts-start",
+    "parts-import",
+    "parts-cards",
+    "mixer-sounds",
+    "mixer-returns",
+    "setlist-set",
+    "setlist-jam",
+    "setlist-new",
+    "setlist-save",
+    "setlist-library",
+];
+
+/// Where a part that moves is now: Some(Some(area)), Some(None) for a topic that stays without
+/// a place on the screen, None for a part this layout doesn't show (the topic is left out).
+/// The numbers are app.slint's and mixer.slint's own; a change there changes them here.
+pub fn anchor(name: &str, l: &Layout) -> Option<Option<[f32; 4]>> {
+    // Perform (app.slint, the Perform page at y 72): `lift`, `coming-y`, `column-bottom`.
+    let lift = if l.one_step { 192.0 } else { 60.0 };
+    let bottom = if l.perform_knobs { 530.0 } else { 646.0 };
+    let coming_y: f32 = if l.one_step { 162.0 } else { 250.0 - lift };
+    let coming_label = if l.one_step { 138.0 } else { 220.0 - lift } + 72.0;
+    let rows = ((bottom - 180.0 - coming_y) / 56.0).floor().clamp(0.0, 4.0);
+    let sounds_y = coming_y + rows * 56.0 + 8.0 + 72.0;
+    // Mixer (mixer.slint at y 104): one slot more per group, `w` and `gap`, `group-gap`.
+    let slots = (l.strips + 2) as f32;
+    let w = f32::min(96.0, (880.0 - 16.0 - (slots - 1.0) * 6.0) / slots);
+    let sound_slots = (l.sounds + 1) as f32;
+    let return_slots = (l.strips.saturating_sub(l.sounds) + 1) as f32;
+    // Setlist (app.slint, the keys from the right at y 86): `lib-x`, `save-x`, `new-x`, `jam-x`.
+    let save_x = 1172.0 - 92.0 * if l.library { 2.0 } else { 1.0 };
+    let new_x = save_x - if l.standalone { 92.0 } else { 0.0 };
+    let jam_x = new_x - 92.0;
+    let at = |x: f32, y: f32, w: f32, h: f32| Some(Some([x, y, w, h]));
+    match name {
+        "perform-now" if l.one_step => None,
+        "perform-now" => at(256.0, 90.0, 680.0, 60.0),
+        "perform-prev-next" if l.one_step => at(948.0, 90.0, 308.0, 102.0),
+        "perform-prev-next" => at(24.0, 90.0, 1232.0, 60.0),
+        "perform-steps" if l.one_step => None,
+        "perform-steps" => at(24.0, 162.0, 1232.0, 40.0),
+        "perform-songs" => {
+            let y = 282.0 - lift;
+            at(24.0, y, 902.0, bottom + 72.0 - y)
+        }
+        "perform-splits" => at(256.0, 280.0 - lift, 670.0, 38.0),
+        "perform-coming" => at(948.0, coming_label, 308.0, coming_y + 72.0 + rows * 56.0 - coming_label),
+        "perform-sounds" => at(948.0, sounds_y, 308.0, bottom + 72.0 - sounds_y),
+        "perform-qlinks" if l.perform_knobs => at(24.0, 610.0, 1232.0, 116.0),
+        "perform-qlinks" => Some(None),
+        // The PARTS tab (`PartsTab` at 250 - lift): its row of keys, then the part cards.
+        "parts-bar" => at(24.0, 322.0 - lift, 334.0, 54.0),
+        "parts-variations" => at(364.0, 322.0 - lift, 252.0, 54.0),
+        "parts-start" => at(622.0, 322.0 - lift, 220.0, 54.0),
+        "parts-import" => at(846.0, 322.0 - lift, 78.0, 54.0),
+        "parts-cards" => at(24.0, 384.0 - lift, 900.0, bottom + 72.0 - (384.0 - lift)),
+        "mixer-sounds" => at(24.0, 140.0, sound_slots * (w + 6.0) - 6.0, 588.0),
+        "mixer-returns" => at(24.0 + sound_slots * (w + 6.0) + 16.0, 140.0, return_slots * (w + 6.0) - 6.0, 588.0),
+        "setlist-set" => at(24.0, 90.0, jam_x - 40.0, 56.0),
+        "setlist-jam" => at(jam_x, 86.0, 84.0, 56.0),
+        "setlist-new" => at(new_x, 86.0, 84.0, 56.0),
+        "setlist-save" if l.standalone => at(save_x, 86.0, 84.0, 56.0),
+        "setlist-library" if l.library => at(1080.0, 86.0, 84.0, 56.0),
+        "setlist-save" | "setlist-library" => None,
+        _ => Some(None),
+    }
 }
 
 /// The topic of one control pressed while help is open: a button by its Rust name ("Plus"),
@@ -239,7 +390,20 @@ pub fn show(app: &crate::App, id: &str) {
         app.set_help_at(-1);
         app.set_help_hand_on(false);
     }
-    let p = page(id).unwrap_or_else(|| Page { title: "Help".into(), lead: format!("No help for this screen yet ({id})."), topics: Vec::new() });
+    let mut p = page(id).unwrap_or_else(|| Page { title: "Help".into(), lead: format!("No help for this screen yet ({id})."), ..Default::default() });
+    let layout = Layout::of(app);
+    p.topics.retain_mut(|t| {
+        if t.anchor.is_empty() {
+            return true;
+        }
+        match anchor(&t.anchor, &layout) {
+            Some(a) => {
+                t.area = a;
+                true
+            }
+            None => false,
+        }
+    });
     app.set_help_title(SharedString::from(p.title.as_str()));
     app.set_help_lead(SharedString::from(plain(&p.lead)));
     let topics: Vec<_> = p.topics.iter().enumerate().map(|(i, t)| to_slint(t, i + 1)).collect();
@@ -273,6 +437,7 @@ pub fn show_control(app: &crate::App, name: &str) {
 
 /// Hooks the help callbacks; both the unit's screen and the offscreen renders call this.
 pub fn wire(app: &crate::App) {
+    crate::shortcuts::fill(app);
     let weak = slint::ComponentHandle::as_weak(app);
     app.on_help_load(move |id| {
         if let Some(a) = weak.upgrade() {
@@ -312,6 +477,57 @@ mod tests {
         assert!(!t.body.is_empty());
         let pad = control("pad:3", "perform", false).expect("pads");
         assert_eq!(pad.title, "PAD 3");
+    }
+
+    #[test]
+    fn mixer_groups_follow_the_number_of_strips() {
+        for sounds in 1..=8 {
+            let l = Layout { strips: sounds + 3, sounds, ..Layout::default() };
+            let s = anchor("mixer-sounds", &l).flatten().unwrap();
+            let r = anchor("mixer-returns", &l).flatten().unwrap();
+            // The sounds and their + slot, a 16 px gap, then the returns and theirs: side by
+            // side, inside the 880 px the strips get.
+            assert!((r[0] - (s[0] + s[2] + 6.0 + 16.0)).abs() < 0.5, "{sounds} sounds: {s:?} {r:?}");
+            assert!(r[0] + r[2] <= 24.0 + 880.0 + 0.5, "{sounds} sounds: {r:?}");
+        }
+        // The demo's three sounds: 96 px strips.
+        assert_eq!(anchor("mixer-sounds", &Layout::default()), Some(Some([24.0, 140.0, 402.0, 588.0])));
+    }
+
+    #[test]
+    fn a_one_step_song_has_no_steps_band_and_its_columns_move_up() {
+        let one = Layout { one_step: true, ..Layout::default() };
+        assert_eq!(anchor("perform-now", &one), None);
+        assert_eq!(anchor("perform-steps", &one), None);
+        let songs = anchor("perform-songs", &one).flatten().unwrap();
+        assert!(songs[1] < 100.0, "{songs:?}");
+        let full = anchor("perform-songs", &Layout::default()).flatten().unwrap();
+        assert_eq!(songs[1] + songs[3], full[1] + full[3], "both columns stop above the Q-Links");
+        // Without pinned Q-Links the right column runs down to the footer.
+        let free = Layout { perform_knobs: false, ..Layout::default() };
+        let sounds = anchor("perform-sounds", &free).flatten().unwrap();
+        assert_eq!(sounds[1] + sounds[3], 718.0);
+        assert_eq!(anchor("perform-qlinks", &free), Some(None));
+    }
+
+    #[test]
+    fn setlist_keys_line_up_from_the_right() {
+        let all = Layout { library: true, standalone: true, ..Layout::default() };
+        let x = |n: &str, l: &Layout| anchor(n, l).flatten().map(|a| a[0]);
+        assert_eq!(x("setlist-library", &all), Some(1080.0));
+        assert_eq!(x("setlist-save", &all), Some(988.0));
+        assert_eq!(x("setlist-new", &all), Some(896.0));
+        assert_eq!(x("setlist-jam", &all), Some(804.0));
+        let plain = Layout::default();
+        assert_eq!(anchor("setlist-save", &plain), None);
+        assert_eq!(anchor("setlist-library", &plain), None);
+        assert_eq!(x("setlist-jam", &plain), Some(988.0));
+    }
+
+    #[test]
+    fn an_unknown_layout_names_the_line() {
+        let e = parse("# P\nlead: x\n## A\narea: @nowhere\n").unwrap_err();
+        assert!(e.contains("line 4"), "{e}");
     }
 
     #[test]

@@ -4,7 +4,8 @@
 //!
 //!   cargo run -p ui --example shots -- OUTDIR [--set PATH]
 //!
-//! SHOTS_QUICK=1 writes only Perform, Setlist and Sound.
+//! SHOTS_QUICK=1 writes only Perform, Setlist and Sound. SHOTS_TEXT=1 or 2 renders every shot at
+//! the large or larger text size (Settings > TEXT).
 
 use setlist::Position;
 use ui::{render, Page, Source, Stage};
@@ -28,6 +29,9 @@ fn main() {
         Some(p) => (setlist::Cache::new(p).load().expect("cached set"), Source::Cached),
         None => (ui::demo::demo_set(), Source::Cached),
     };
+    if std::env::var("SHOTS_SAMPLES").is_ok() {
+        return sample_shots(&set, &source, &out);
+    }
     let shots = [
         ("perform-song1-step1", Position { song: 0, step: 0 }, Page::Perform),
         ("perform-song1-last-step", Position { song: 0, step: 5 }, Page::Perform),
@@ -46,6 +50,67 @@ fn main() {
         let p = out.join(format!("{name}.png"));
         write_png(&snap, &p);
         println!("{}", p.display());
+    }
+    // The split glimpse (2026-12-13; SHOTS_SPLITS=1: only these): an 88-key main keyboard split
+    // into bass and piano with strings over the top, and a pad on a 37-key aux, in both looks,
+    // a one-step song, and the chords tab.
+    {
+        let mut v = ui::sound::demo_view();
+        for (i, (lo, hi)) in [(60u8, 108u8), (72, 108), (21, 59)].into_iter().enumerate() {
+            if let Some(l) = v.layers.get_mut(i) {
+                (l.lo, l.hi) = (lo, hi);
+                l.keyboard = Some((21, 108));
+            }
+        }
+        let mut pad = v.layers[0].clone();
+        pad.name = "Pad".into();
+        (pad.lo, pad.hi, pad.keyboard, pad.aux) = (0, 127, None, true);
+        v.layers.push(pad);
+        let mut one = set.clone();
+        if let setlist::Entry::Song(s) = &mut one.entries[0] {
+            s.steps.truncate(1);
+            s.step_sequence = vec![s.steps[0].step_id.clone()];
+        }
+        for (name, light, single, chords) in
+            [("splits", false, false, false), ("splits-light", true, false, false), ("splits-one-step", false, true, false), ("splits-chords", false, false, true)]
+        {
+            let mut st = Stage::new(if single { one.clone() } else { set.clone() }, source.clone(), Position { song: 0, step: if single { 0 } else { 1 } });
+            let mut v = v.clone();
+            v.light = light;
+            st.sound = Some(v);
+            let snap = ui::render_extra(&st, Page::Perform, move |app| app.set_perform_chords(chords)).expect("render");
+            let p = out.join(format!("{name}.png"));
+            write_png(&snap, &p);
+            println!("{}", p.display());
+        }
+        if std::env::var("SHOTS_SPLITS").is_ok() {
+            return;
+        }
+    }
+    // Medleys (2026-12-13; SHOTS_MEDLEY=1: only these): a medley on its own lines under its name,
+    // the medley's songs beside the steps; and a medley of songs played whole.
+    {
+        let mut long = set.clone();
+        let group = setlist::GroupRef { id: "g80".into(), instance_id: Some("gi1".into()), name: Some("80s Medley".into()), kind: Some(setlist::GroupKind::Medley) };
+        if let Some(setlist::Entry::Song(s)) = long.entries.iter_mut().filter(|e| matches!(e, setlist::Entry::Song(_))).nth(4) {
+            s.group = Some(group);
+        }
+        let shots = [
+            ("medley-first", set.clone(), Position { song: 2, step: 0 }),
+            ("medley-second", set.clone(), Position { song: 3, step: 2 }),
+            ("medley-whole-song", long.clone(), Position { song: 4, step: 0 }),
+            ("medley-not-playing", long, Position { song: 0, step: 1 }),
+        ];
+        for (name, s, pos) in shots {
+            let st = Stage::new(s, source.clone(), pos);
+            let snap = render(&st, Page::Perform).expect("render");
+            let p = out.join(format!("{name}.png"));
+            write_png(&snap, &p);
+            println!("{}", p.display());
+        }
+        if std::env::var("SHOTS_MEDLEY").is_ok() {
+            return;
+        }
     }
     // A song with only its Default step (2026-12-12): the short band, no strip, songs, chords
     // and sounds moved up. SHOTS_ONE=1: only these.
@@ -159,6 +224,26 @@ fn main() {
         v.pads.names = names(&["Dm7", "Em7", "Fmaj7", "G7", "Am7", "Bm7b5", "Cmaj7", "Dm7", "Em7", "Fmaj7", "G7", "Am7", "Bm7b5", "Cmaj7", "Dm7", "Em7"]);
         shot("pads-chords", v);
         if std::env::var("SHOTS_PADS").is_ok() {
+            return;
+        }
+    }
+    // The MORPHS window (2026-12-13; SHOTS_MORPHS=1: only these): the demo sound's morphs, the
+    // wheel's filter picked, its end on the big wheel.
+    {
+        let mut st = Stage::new(set.clone(), source.clone(), Position { song: 0, step: 1 });
+        st.sound = Some(ui::sound::demo_view());
+        let p = out.join("morphs.png");
+        write_png(
+            &ui::render_extra(&st, Page::Sound, |app| {
+                app.set_morphs_open(true);
+                app.set_morph_sel(0);
+                app.set_wheel_focus("mto".into());
+            })
+            .expect("render"),
+            &p,
+        );
+        println!("{}", p.display());
+        if std::env::var("SHOTS_MORPHS").is_ok() {
             return;
         }
     }
@@ -354,7 +439,7 @@ fn main() {
         let p = out.join("perform-parts-empty.png");
         write_png(&snap, &p);
         println!("{}", p.display());
-        let snap = ui::render_tapped(&st, Page::Sound, 342.0, 768.0).expect("render");
+        let snap = ui::render_tapped(&st, Page::Sound, 1104.0, 768.0).expect("render");
         let p = out.join("settings-sequencer.png");
         write_png(&snap, &p);
         println!("{}", p.display());
@@ -498,8 +583,19 @@ fn main() {
     write_png(&snap, &p);
     println!("{}", p.display());
     // The Settings page (pedals, scenes and master) and the FX page, opened from the footer.
-    for (name, x) in [("settings", 342.0), ("fx", 250.0)] {
+    for (name, x) in [("settings", 1104.0), ("fx", 250.0)] {
         let snap = ui::render_tapped(&st, Page::Sound, x, 768.0).expect("render");
+        let p = out.join(format!("{name}.png"));
+        write_png(&snap, &p);
+        println!("{}", p.display());
+    }
+    // The Settings subpages (2026-12-13): Pedals, Audio, Features, System.
+    for (name, tab) in [("settings-pedals", 1), ("settings-audio", 2), ("settings-features", 3), ("settings-system", 4)] {
+        let snap = ui::render_extra(&st, Page::Sound, move |app| {
+            app.set_pedals_open(true);
+            app.set_settings_tab(tab);
+        })
+        .expect("render");
         let p = out.join(format!("{name}.png"));
         write_png(&snap, &p);
         println!("{}", p.display());
@@ -515,7 +611,7 @@ fn main() {
     let p = out.join("sound-save-by-hand.png");
     write_png(&snap, &p);
     println!("{}", p.display());
-    let snap = ui::render_tapped(&st4, Page::Sound, 342.0, 768.0).expect("render");
+    let snap = ui::render_tapped(&st4, Page::Sound, 1104.0, 768.0).expect("render");
     let p = out.join("settings-save-by-hand.png");
     write_png(&snap, &p);
     println!("{}", p.display());
@@ -532,7 +628,7 @@ fn main() {
         write_png(&snap, &p);
         println!("{}", p.display());
         if !dirty {
-            let snap = ui::render_tapped(&st, Page::Sound, 342.0, 768.0).expect("render");
+            let snap = ui::render_tapped(&st, Page::Sound, 1104.0, 768.0).expect("render");
             let p = out.join("settings-locked.png");
             write_png(&snap, &p);
             println!("{}", p.display());
@@ -568,7 +664,7 @@ fn main() {
         v.voice_in = voice.into();
         let mut st5 = Stage::new(set.clone(), source.clone(), Position { song: 0, step: 1 });
         st5.sound = Some(v);
-        let snap = ui::render_tapped(&st5, Page::Sound, 342.0, 768.0).expect("render");
+        let snap = ui::render_tapped(&st5, Page::Sound, 1104.0, 768.0).expect("render");
         let p = out.join(format!("{name}.png"));
         write_png(&snap, &p);
         println!("{}", p.display());
@@ -654,15 +750,59 @@ fn main() {
         write_png(&snap, &p);
         println!("{}", p.display());
     }
-    // The Sound page editing FX rack 1.
-    let mut v = ui::sound::demo_rack_view();
-    v.editing_rack = Some(0);
+    // The effects boards (2026-12-13, one board everywhere). A sound's FX tab: its own chain's
+    // units and two effect plugins (the second bypassed), its sends under them.
+    let mut v = ui::sound::demo_view();
+    ui::sound::demo_board(&mut v);
+    v.effects = ["gmorb - VST - Dragonfly Hall", "Adison - VST - Poli-delay", "Proxi - VST - TriPhase Chorus", "GreasyCratez - VST - Wobblez", "sd88me - VST - Phaser PHS-103", "gmorb - VST - Liminal Amp"].map(String::from).to_vec();
     st.sound = Some(v.clone());
-    let snap = render(&st, Page::Sound).expect("render");
-    let p = out.join("rack.png");
+    let snap = ui::render_tapped(&st, Page::Sound, 962.0, 118.0).expect("render");
+    let p = out.join("sound-fx-board.png");
     write_png(&snap, &p);
     println!("{}", p.display());
-    // The FX picker on the amp (unit 2), and on a new unit.
+    // The effect picker: a rack unit first, then the installed effects (and with none).
+    let snap = ui::render_extra(&st, Page::Sound, |app| app.set_fx_picker_open(true)).expect("render");
+    let p = out.join("effect-picker.png");
+    write_png(&snap, &p);
+    println!("{}", p.display());
+    let mut e = v.clone();
+    e.effects.clear();
+    e.has_rack_plugin = false;
+    e.fx_pedals.clear();
+    st.sound = Some(e);
+    let snap = ui::render_extra(&st, Page::Sound, |app| app.set_fx_picker_open(true)).expect("render");
+    let p = out.join("effect-picker-empty.png");
+    write_png(&snap, &p);
+    println!("{}", p.display());
+    // A plugin pedal edited: its sections in a row and its knobs; it has a panel.
+    let mut fxv = v.clone();
+    fxv.editing_fx = Some(0);
+    fxv.fx_pedals[2].selected = true;
+    fxv.sections = vec!["Mod".into(), "Mix".into(), "Stereo".into()];
+    fxv.section_rgb = vec![[100, 40, 127], [40, 70, 127], [40, 120, 30]];
+    fxv.section = 0;
+    fxv.knobs = vec![
+        rig::proto::KnobView { name: "Rate".into(), display: "0.8 Hz".into(), value: 0.3, keep: false, source: String::new() },
+        rig::proto::KnobView { name: "Depth".into(), display: "62 %".into(), value: 0.62, keep: false, source: String::new() },
+        rig::proto::KnobView { name: "Delay".into(), display: "7.0 ms".into(), value: 0.4, keep: false, source: String::new() },
+        rig::proto::KnobView { name: "Feedback".into(), display: "12 %".into(), value: 0.12, keep: false, source: String::new() },
+    ];
+    st.sound = Some(fxv);
+    let snap = render(&st, Page::Sound).expect("render");
+    let p = out.join("fx-plugin-edit.png");
+    write_png(&snap, &p);
+    println!("{}", p.display());
+    // A rack unit edited: its knobs with QUICK and PERFORM, and morphs.
+    let mut uv = ui::sound::demo_rack_view();
+    ui::sound::demo_board(&mut uv);
+    uv.editing_insert = true;
+    uv.fx_pedals[1].selected = true;
+    st.sound = Some(uv.clone());
+    let snap = render(&st, Page::Sound).expect("render");
+    let p = out.join("own-fx.png");
+    write_png(&snap, &p);
+    println!("{}", p.display());
+    // The unit type picker on the amp (unit 2), and on a new unit.
     for (name, unit, fam) in [("fx-picker", 1, 5), ("fx-picker-new", -2, 1)] {
         let snap = ui::render_extra(&st, Page::Sound, move |app| {
             app.set_picker_unit(unit);
@@ -673,50 +813,26 @@ fn main() {
         write_png(&snap, &p);
         println!("{}", p.display());
     }
-    // An empty rack.
-    v.units = vec![rig::proto::UnitView::default(); 8];
-    v.knobs.clear();
-    st.sound = Some(v);
+    // Send 3's board: no pedal edited (its return), then its plugin edited.
+    let mut bv = ui::sound::demo_view();
+    bv.has_rack_plugin = true;
+    bv.board_bus = Some(0);
+    bv.fx_pedals = bv.buses[0].pedals.clone();
+    st.sound = Some(bv.clone());
     let snap = render(&st, Page::Sound).expect("render");
-    let p = out.join("rack-empty.png");
+    let p = out.join("fx-send.png");
     write_png(&snap, &p);
     println!("{}", p.display());
-    // The Sound page editing the selected sound's own chain.
-    let mut v = ui::sound::demo_rack_view();
-    v.editing_insert = true;
-    st.sound = Some(v);
+    // Send 4's board, with the rack's units, the amp edited.
+    let mut rv = ui::sound::demo_rack_view();
+    rv.has_rack_plugin = true;
+    rv.board_bus = Some(1);
+    rv.editing_rack = Some(1);
+    rv.fx_pedals = rv.buses[1].pedals.clone();
+    rv.fx_pedals[1].selected = true;
+    st.sound = Some(rv);
     let snap = render(&st, Page::Sound).expect("render");
-    let p = out.join("own-fx.png");
-    write_png(&snap, &p);
-    println!("{}", p.display());
-    // The FX tab of a sound that plays through two effect plugins (the second bypassed), the
-    // page of one of them, and the effect picker (with effects, and with none installed yet).
-    let mut v = ui::sound::demo_view();
-    v.layers[v.selected].fx_plugins = vec![
-        rig::proto::FxPluginView { plugin: "Proxi - VST - TriPhase Chorus".into(), on: true },
-        rig::proto::FxPluginView { plugin: "GreasyCratez - VST - Wobblez".into(), on: false },
-    ];
-    v.effects = ["gmorb - VST - Dragonfly Hall", "Adison - VST - Poli-delay", "Proxi - VST - TriPhase Chorus", "GreasyCratez - VST - Wobblez", "sd88me - VST - Phaser PHS-103", "gmorb - VST - Liminal Amp"].map(String::from).to_vec();
-    st.sound = Some(v.clone());
-    let snap = ui::render_tapped(&st, Page::Sound, 962.0, 118.0).expect("render");
-    let p = out.join("sound-fx-plugins.png");
-    write_png(&snap, &p);
-    println!("{}", p.display());
-    let snap = ui::render_extra(&st, Page::Sound, |app| app.set_fx_picker_open(true)).expect("render");
-    let p = out.join("effect-picker.png");
-    write_png(&snap, &p);
-    println!("{}", p.display());
-    let mut e = v.clone();
-    e.effects.clear();
-    st.sound = Some(e);
-    let snap = ui::render_extra(&st, Page::Sound, |app| app.set_fx_picker_open(true)).expect("render");
-    let p = out.join("effect-picker-empty.png");
-    write_png(&snap, &p);
-    println!("{}", p.display());
-    v.editing_fx = Some(0);
-    st.sound = Some(v);
-    let snap = render(&st, Page::Sound).expect("render");
-    let p = out.join("fx-plugin-edit.png");
+    let p = out.join("rack.png");
     write_png(&snap, &p);
     println!("{}", p.display());
     // A sound's panel, for each plugin folder in SHOTS_PANELS (colon-separated): every page of its
@@ -794,6 +910,19 @@ fn main() {
             app.set_wifi_pick(pick);
             app.set_wifi_pass("backstage2".into());
             app.set_wifi_status("Connected to Home".into());
+        })
+        .expect("render");
+        let p = out.join(format!("{name}.png"));
+        write_png(&snap, &p);
+        println!("{}", p.display());
+    }
+    // Settings > SHORTCUTS: the hardware shortcut guide, on its first and its longest group.
+    for (name, tab, size) in [("shortcuts", 0, 0), ("shortcuts-sound", 3, 0), ("shortcuts-larger", 0, 2)] {
+        let snap = ui::render_extra(&st, Page::Perform, move |app| {
+            slint::ComponentHandle::global::<ui::Type>(app).set_size(size);
+            app.set_pedals_open(true);
+            app.set_shortcuts_open(true);
+            app.set_shortcuts_tab(tab);
         })
         .expect("render");
         let p = out.join(format!("{name}.png"));
@@ -1054,19 +1183,7 @@ fn main() {
         write_png(&snap, &p);
         println!("{}", p.display());
     }
-    // The sample screens: a stick's folder of breaks, then a break in Chop, Clean and Send.
-    for (tab, name) in [(0, "samples-import"), (1, "samples-chop"), (2, "samples-clean"), (3, "samples-send")] {
-        let mut st = Stage::new(set.clone(), source.clone(), Position { song: 0, step: 1 });
-        st.sound = Some(ui::samples::demo_view());
-        let snap = ui::render_extra(&st, Page::Perform, move |app| {
-            app.set_samples_open(true);
-            app.set_samples_tab(tab);
-        })
-        .expect("render");
-        let p = out.join(format!("{name}.png"));
-        write_png(&snap, &p);
-        println!("{}", p.display());
-    }
+    sample_shots(&set, &source, &out);
     // The Mixer page mid-chorus: the bass clipping on its own, the limiter catching the mix.
     st.sound = Some(ui::mixer::demo_view());
     let snap = render(&st, Page::Mixer).expect("render");
@@ -1113,7 +1230,7 @@ fn main() {
     let mut v = ui::sound::demo_view();
     v.light = true;
     st.sound = Some(v);
-    let snap = ui::render_tapped(&st, Page::Sound, 342.0, 768.0).expect("render");
+    let snap = ui::render_tapped(&st, Page::Sound, 1104.0, 768.0).expect("render");
     let p = out.join("light-settings.png");
     write_png(&snap, &p);
     println!("{}", p.display());
@@ -1219,4 +1336,27 @@ fn qlinks(kind: &str, tab: &str) -> Vec<rig::proto::KnobView> {
             ..Default::default()
         })
         .collect()
+}
+
+/// The sample screens (SHOTS_SAMPLES=1: only these).
+fn sample_shots(set: &setlist::Set, source: &Source, out: &std::path::Path) {
+    let (set, source) = (set.clone(), source.clone());
+    // The sample screens: a stick's folder of breaks, then a break in Chop, Clean and Send.
+    // Then the pad board (2026-12-13): a loop playing, one waiting for its bar; a MIDI pad.
+    for (tab, name) in [(0, "samples-import"), (1, "samples-chop"), (2, "samples-clean"), (3, "samples-send"), (4, "samples-pads"), (4, "samples-pads-midi")] {
+        let mut st = Stage::new(set.clone(), source.clone(), Position { song: 0, step: 1 });
+        let mut v = ui::samples::demo_view();
+        if name == "samples-pads-midi" {
+            v.board = Some(ui::samples::demo_board(true));
+        }
+        st.sound = Some(v);
+        let snap = ui::render_extra(&st, Page::Perform, move |app| {
+            app.set_samples_open(true);
+            app.set_samples_tab(tab);
+        })
+        .expect("render");
+        let p = out.join(format!("{name}.png"));
+        write_png(&snap, &p);
+        println!("{}", p.display());
+    }
 }

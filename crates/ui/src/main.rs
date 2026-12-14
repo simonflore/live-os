@@ -340,6 +340,12 @@ fn engine_view(app: &ui::App, mut v: rig::proto::View) {
                     ui::help::show_control(app, &s["help:".len()..]);
                 }
             }
+            // The wheel while a sheet with a long list is up: scroll it (or turn the store's page).
+            s if s.starts_with("scroll:") => {
+                if let Ok(d) = s["scroll:".len()..].parse::<i32>() {
+                    app.invoke_list_wheel(d);
+                }
+            }
             "sound" => ui::set_page(app, Page::Sound),
             "perform" => ui::set_page(app, Page::Perform),
             "setlist" => ui::set_page(app, Page::Setlist),
@@ -1252,9 +1258,14 @@ fn run(args: &[String]) -> i32 {
     app.on_page_shown(move |p| {
         let simple = weak.upgrade().is_some_and(|a| a.get_simple());
         to_engine(&rig::proto::Cmd::Screen { name: ui::screen_name(p, simple).into() });
-        // The engine lets go of a tapped value on another page; so does the screen.
+        // The engine lets go of a tapped value on another page; so does the screen. A sheet with
+        // a long list that is up keeps the wheel.
         if let Some(a) = weak.upgrade() {
             a.set_wheel_focus("".into());
+            if a.get_wheel_list() {
+                a.set_wheel_focus("list".into());
+                to_engine(&rig::proto::Cmd::Wheel { run: a.get_wheel_list_run().to_string(), step: 1.0 });
+            }
         }
     });
     // A value tapped on the screen: the big wheel turns it from now on (2026-12-08).

@@ -9,11 +9,13 @@ when sound: Hold it with another button for that button's second job. Hold SHIFT
 ## Plus
 label: +
 Next step. On the last step of a song, the first step of the next song. The MPC's own footswitch does the same. It acts even while help is open, so the set never waits.
+when trying: The next preset, on this step. It acts even while help is open.
 shift: on to the next song.
 
 ## Minus
 label: −
 Back one step in the song. On the first step, the song before.
+when trying: The preset before, on this step.
 shift: back to the song before.
 
 ## PlayStart
@@ -53,7 +55,7 @@ Add a sound to this step: the instrument picker opens.
 
 ## Menu
 label: MENU
-Settings, again to close them. Pedals, saving, line in, master EQ, MIDI devices, Wi-Fi.
+Settings, again to close them. Saving, the screen, the set and the limiter, with Pedals, Audio, MIDI devices, Features and System one tap further.
 shift: held 2 s, back to the stock MPC app (the MPC app starts, Live OS stops).
 
 ## Mixer
@@ -96,6 +98,7 @@ label: WHEEL PUSH
 Saves the song now.
 when samples-chop: Snaps the slice edge to the nearest zero crossing.
 when samples-clean: Snaps to the nearest zero crossing.
+when trying: Adds the preset playing to the song (Add to song).
 
 ## FullLevel
 label: FULL LEVEL
@@ -107,7 +110,7 @@ Learn CC: move a knob or fader on a MIDI controller and it takes the parameter y
 
 ## SampleEdit
 label: SAMPLE EDIT
-Gives the selected sound its own FX chain and opens it on the Sound page.
+Opens the selected sound's board of pedals on the Sound page, starting its FX rack if it has none yet.
 
 ## TapTempo
 label: TAP TEMPO

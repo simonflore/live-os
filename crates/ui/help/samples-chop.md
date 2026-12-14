@@ -1,5 +1,6 @@
 # Samples: chop
 lead: Cut a sample into slices, one per pad: by hand, at its hits, on a grid or evenly.
+covers: footer
 
 ## The sample
 area: 28 198 1224 270

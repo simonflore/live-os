@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Gigmeister
+// The hardware shortcut guide (Settings > SHORTCUTS): every MPC button, knob and pedal by what it
+// is for. The words come from crates/ui/help/hardware.md (src/shortcuts.rs), the same file the
+// website's shortcuts page is made from; this file only places them.
+//
+// Ours (2026-12-13): groups down the left like the Settings cards, the picked group's rows on the
+// right, each row its key caps and one line. No scrolling: a group holds at most 12 rows (the
+// help_coverage test keeps it so).
+
+import { Pointer, Palette, Label, Pressable, Key, Type, Shape } from "theme.slint";
+import { Button, KeyCap } from "widgets.slint";
+
+export struct ShortcutPart {
+    text: string,
+    // A printed key cap; else the words between caps ("+", "held 2 s").
+    cap: bool,
+}
+
+export struct ShortcutRow {
+    keys: [ShortcutPart],
+    text: string,
+}
+
+export struct ShortcutGroup {
+    title: string,
+    rows: [ShortcutRow],
+}
+
+export component ShortcutsSheet inherits Rectangle {
+    in property <[ShortcutGroup]> groups;
+    in property <string> lead;
+    in-out property <int> tab;
+    callback close();
+    background: Palette.bg;
+    TouchArea { mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none; }
+    Label { x: 24px; y: 18px; text: "SETTINGS  ·  SHORTCUTS"; color: Palette.amber-ink; }
+    Text {
+        x: 24px;
+        y: 36px;
+        text: "Hardware shortcuts";
+        font-size: Type.sz(30px);
+        font-weight: 800;
+        color: Palette.text;
+    }
+    Text {
+        x: 24px;
+        y: 76px;
+        width: 1060px;
+        text: root.lead;
+        font-size: Type.sz(15px);
+        color: Palette.text2;
+        overflow: elide;
+    }
+    Button {
+        x: 1116px;
+        y: 14px;
+        width: 140px;
+        height: 56px;
+        label: "Done";
+        clicked => { root.close(); }
+    }
+    for g[i] in root.groups: Key {
+        x: 24px;
+        y: 112px + i * 54px;
+        width: 248px;
+        height: 48px;
+        on: i == root.tab;
+        tone: Palette.edit-role;
+        clicked => { root.tab = i; }
+        Text {
+            x: 14px;
+            text: g.title;
+            font-family: Type.face;
+            font-size: Type.body;
+            font-weight: 600;
+            color: Palette.ink;
+            vertical-alignment: center;
+            height: parent.height;
+        }
+    }
+    for r[j] in root.tab >= 0 && root.tab < root.groups.length ? root.groups[root.tab].rows : []: Rectangle {
+        x: 296px;
+        y: 112px + j * 44px;
+        width: 960px;
+        height: 44px;
+        Rectangle { y: 0; height: 1px; background: Palette.rule; }
+        // Five key caps fit at the largest text size.
+        HorizontalLayout {
+            x: 0;
+            width: 420px;
+            spacing: 6px;
+            alignment: start;
+            for p in r.keys: VerticalLayout {
+                alignment: center;
+                if p.cap: KeyCap { key: p.text; height: 28px; tone: Palette.ink; }
+                if !p.cap: Text {
+                    text: p.text;
+                    font-family: Type.face;
+                    font-size: Type.sz(15px);
+                    color: Palette.text2;
+                }
+            }
+        }
+        Text {
+            x: 432px;
+            width: 528px;
+            height: parent.height;
+            text: r.text;
+            font-family: Type.face;
+            font-size: Type.sz(17px);
+            color: Palette.text;
+            vertical-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+}

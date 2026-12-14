@@ -42,6 +42,7 @@ impl Brain {
             let Some(Resp::Params { params }) = h.call(s, Req::Params { first: 0, count: (sounds::RACK_UNITS * sounds::RACK_PER_UNIT) as i32 }) else { continue };
             let on: Vec<String> = params.iter().step_by(sounds::RACK_PER_UNIT).map(|p| fxunits::by_name(&p.display).map_or(p.display.clone(), |i| fxunits::TYPES[i].label.to_string())).filter(|d| !d.is_empty() && d != "Off").collect();
             self.rack_names[r] = on.join(" · ");
+            self.unit_kinds.insert(s, fxunits::unit_types(&params.iter().map(|p| p.value).collect::<Vec<f32>>()));
         }
     }
 
@@ -60,6 +61,9 @@ impl Brain {
     /// Starts the sound on slot `s` its own chain with `state`'s units, or gives the chain it
     /// has those units if it holds others.
     pub(super) fn give_insert(&mut self, s: usize, state: &PluginState, h: &mut dyn Hosts, o: &mut dyn Out) {
+        let mut state = state.clone();
+        fxunits::with_clocks(&mut state); // a chain given before keeps no Clock of its old units
+        let state = &state;
         if let Some(&(r, _)) = self.inserts.get(&s) {
             if self.insert_given.get(&r) != Some(state) {
                 h.remember(r, state); // first: a host restarted mid-call comes back with this sound
@@ -86,6 +90,7 @@ impl Brain {
         self.inserts.insert(s, (r, bus));
         self.insert_given.insert(r, state.clone());
         self.insert_names.insert(r, String::new());
+        self.unit_kinds.remove(&r);
     }
 
     /// What a chain's units are, read from their Type parameters.
@@ -93,6 +98,7 @@ impl Brain {
         if let Some(Resp::Params { params }) = h.call(r, Req::Params { first: 0, count: (sounds::RACK_UNITS * sounds::RACK_PER_UNIT) as i32 }) {
             let on: Vec<String> = params.iter().step_by(sounds::RACK_PER_UNIT).map(|p| fxunits::by_name(&p.display).map_or(p.display.clone(), |i| fxunits::TYPES[i].label.to_string())).filter(|d| !d.is_empty() && d != "Off").collect();
             self.insert_names.insert(r, on.join(" · "));
+            self.unit_kinds.insert(r, fxunits::unit_types(&params.iter().map(|p| p.value).collect::<Vec<f32>>()));
         }
     }
 
@@ -139,7 +145,8 @@ impl Brain {
         let fx = self.step_fx();
         let mut changed = false;
         for (r, &s) in self.rack_slot.clone().iter().enumerate() {
-            let want = fx.racks.get(r).filter(|st| !st.params.is_empty() || st.chunk.is_some()).cloned().unwrap_or_else(fxunits::clean_state);
+            let mut want = fx.racks.get(r).filter(|st| !st.params.is_empty() || st.chunk.is_some()).cloned().unwrap_or_else(fxunits::clean_state);
+            fxunits::with_clocks(&mut want);
             if self.rack_given.get(r) != Some(&want) {
                 h.remember(s, &want); // first: a host restarted mid-call comes back with this sound
                 if h.call(s, Req::SetState { state: want.clone() }) == Some(Resp::Ok) {
@@ -291,6 +298,17 @@ impl Brain {
         for (u, vals) in [(unit, &b), (other, &a)] {
             for (i, v) in vals.iter().enumerate() {
                 h.call(s, Req::SetParam { index: (u * n + i) as i32, value: *v });
+            }
+        }
+        // Their Clocks too, where the rack plugin has them (from 2026-12-13).
+        let clock = |h: &mut dyn Hosts, u: usize| match h.call(s, Req::Params { first: (sounds::RACK_CLOCKS + u) as i32, count: 1 }) {
+            Some(Resp::Params { params }) => params.first().map(|p| p.value),
+            _ => None,
+        };
+        if let (Some(ca), Some(cb)) = (clock(h, unit), clock(h, other)) {
+            if ca != cb {
+                h.call(s, Req::SetParam { index: (sounds::RACK_CLOCKS + unit) as i32, value: cb });
+                h.call(s, Req::SetParam { index: (sounds::RACK_CLOCKS + other) as i32, value: ca });
             }
         }
         let mut kept = self.kept();

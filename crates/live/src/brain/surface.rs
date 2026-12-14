@@ -6,6 +6,10 @@ use super::*;
 
 impl Brain {
     pub(super) fn next(&mut self, h: &mut dyn Hosts, o: &mut dyn Out) {
+        // While trying presets, + and a footswitch tap go to the next preset, as the wheel does.
+        if self.trying.is_some() {
+            return self.try_move(1, h, o);
+        }
         if let Some(p) = self.set.next_position(self.pos) {
             self.go(p, h, o);
         }
@@ -53,6 +57,10 @@ impl Brain {
             FromRender::Next => {
                 self.changed = true;
                 self.next(h, o)
+            }
+            FromRender::Prev if self.trying.is_some() => {
+                self.changed = true;
+                self.try_move(-1, h, o)
             }
             FromRender::Prev => {
                 self.changed = true;
@@ -165,12 +173,19 @@ impl Brain {
             FromRender::Pad { .. } => {}
             FromRender::NotePad { pad, down } => self.note_pad(pad, down, o),
             FromRender::Retire(addr) => self.retire_kit(addr),
+            FromRender::SamplePad(pad) => {
+                if self.screen == "padboard" && self.board_selected != pad {
+                    self.board_selected = pad;
+                    self.changed = true;
+                }
+            }
             // SAFETY: the render loop hands back each box of parts it got from `tell_parts` once.
             FromRender::RetireParts(addr) => drop(unsafe { crate::parts::from_addr(addr) }),
             FromRender::Tap { pad, velocity, at } => {
                 let fx = self.desk.tap(pad, velocity, at);
                 self.take_effect(fx, o);
             }
+            FromRender::Held(m) => self.keys_held = m,
             FromRender::Playhead(at) => {
                 self.desk.set_playhead(at);
                 self.changed = true;
@@ -297,8 +312,12 @@ impl Brain {
                     Button::FullLevel => self.command(Cmd::Curve, h, o),
                     // Ours: ERASE is Panic and nothing else. The engine ran its Panic before it
                     // sent the button on, so only the brain's own part is left, and no Panic goes
-                    // back to the engine.
-                    Button::Erase => self.midi_panic(),
+                    // back to the engine. What the step does not play leaves the mix at once,
+                    // as with the screen's PANIC.
+                    Button::Erase => {
+                        self.midi_panic();
+                        self.quiet_left(o);
+                    }
                     Button::Rec => self.command(Cmd::LearnCc, h, o),
                     Button::SampleEdit => {
                         self.ask_screen("sound", o);
@@ -368,6 +387,9 @@ impl Brain {
         self.screen_seq = self.screen_seq.wrapping_add(1);
         if matches!(name, "global" | "jam" | "set" | "pads" | "pads-off") {
             // A sheet over whatever page is up.
+        } else if name.starts_with("scroll:") {
+            // A turn of the wheel for the list on the screen's sheet: the page stays as it is.
+            return;
         } else if name != "setlist" && name != "perform" && name != "mixer" {
             self.screen = "sound".into();
         } else {

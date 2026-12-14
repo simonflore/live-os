@@ -350,3 +350,29 @@ fn same_pitch_on_different_channels_pairs_offs_per_channel() {
         assert_eq!(on_cnt, off_cnt, "channel {ch} unbalanced ons/offs: {ev:?}");
     }
 }
+
+/// Seen 13 Dec (Bad Name): a latched arp kept playing after the set moved to the next song, and
+/// was there again when it came back. A latched arp whose sound leaves the step lets go of its
+/// latch: it plays on only while keys are still down (gapless), and stops once they are up.
+#[test]
+fn a_latched_arp_stops_when_its_sound_leaves_the_step() {
+    let mut a = arp(|s| s.latch = true);
+    press(&mut a, &[60, 64]);
+    release(&mut a, &[60, 64]);
+    assert!(!ons(&run(&mut a, 0, 8, 1000, |_| free(120.0))).is_empty(), "latched: plays on");
+    a.leave();
+    let after = run(&mut a, 8000, 16, 1000, |_| free(120.0));
+    assert!(ons(&after).is_empty(), "left the step: no new notes {after:?}");
+    // A key still down when the step changes plays on until it is let go.
+    let mut b = arp(|s| s.latch = true);
+    press(&mut b, &[67]);
+    b.leave();
+    assert!(!ons(&run(&mut b, 0, 16, 1000, |_| free(120.0))).is_empty(), "held over the change: rings on");
+    release(&mut b, &[67]);
+    assert!(ons(&run(&mut b, 16000, 16, 1000, |_| free(120.0))).is_empty(), "let go: it stops");
+    // Back on its step, it latches again.
+    b.enter();
+    press(&mut b, &[62]);
+    release(&mut b, &[62]);
+    assert!(!ons(&run(&mut b, 32000, 16, 1000, |_| free(120.0))).is_empty(), "latched again");
+}

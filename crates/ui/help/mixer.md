@@ -2,14 +2,14 @@
 lead: Every sound of this step as a fader strip, the line in and the FX returns, and the health of the output. It opens over any page; swipe it down or press MIXER to close it.
 
 ## Sounds
-area: 24 140 402 588
+area: @mixer-sounds
 hands: TRACK MUTE
-One strip per sound in its pad colour: its level meter and fader (double tap for 0 dB), its reverb send, solo [S] and mute. CLIP lights when a sound overloads. + adds a sound. Drag a strip by its name to move the sound in the order.
+One strip per sound in its pad colour: its level meter and fader (double tap for 0 dB), the sends it uses (R reverb, D delay, 3 and 4 in their FX colours), solo [S] and mute. CLIP lights when a sound overloads. The + after the sounds adds one. Drag a strip by its name to move the sound in the order.
 try: Drag a fader down and up again.
 
 ## Line in and FX
-area: 448 140 260 588
-The line in (another keyboard, a phone) and the FX returns, with their levels.
+area: @mixer-returns
+The line in (another keyboard, a phone) and the FX returns: reverb, delay, Send 3 and Send 4, each once a sound of the step sends there. An FX return's fader is its return level; Send 3 and 4 show their first effect's name. The + after them opens the FX page.
 
 ## Main out
 area: 924 140 332 290

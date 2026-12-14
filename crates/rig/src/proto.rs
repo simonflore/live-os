@@ -67,6 +67,8 @@ pub enum Cmd {
     EngineStats { open: bool },
     /// The screen's look: light (for daylight) or dark. Kept with the global settings.
     Look { light: bool },
+    /// The screen's text size: 0 as designed, 1 large, 2 larger. Kept with the global settings.
+    TextSize { size: u8 },
     /// Scenes in use or not (`sounds::Global::scenes`). Kept with the global settings.
     Scenes { on: bool },
     /// The sequencer in use or not (`sounds::Global::sequencer`), saved with the global settings.
@@ -296,6 +298,17 @@ pub enum Cmd {
     RemoveFx { index: usize },
     /// The selected sound's own effect chain: added if it has none, then edited on the Sound page.
     Insert,
+    /// The effects board of shared send `bus` (send 3 is 0) on the Sound page: its effect
+    /// plugins and its rack's units. `AddFx`, `EditFx`, `BypassFx`, `MoveFx` and `RemoveFx` then
+    /// work on that send; selecting a sound goes back to the sound's own board. Ours (2026-12-13).
+    EditBus { bus: usize },
+    /// Unit `unit` of the FX rack plugin on the board shown (the sound's own chain, or the
+    /// send's rack): its knobs on the Q-Links. The sound's chain is added if it has none.
+    EditUnit { unit: usize },
+    /// Leaves the pedal being edited: the board shows no pedal's knobs.
+    BoardOverview,
+    /// Shared send `bus`'s return level, by `delta_db`.
+    BusReturn { bus: usize, delta_db: f32 },
     RemoveInsert,
     /// The selected sound follows the expression pedal, or stops following it.
     Expression,
@@ -307,6 +320,8 @@ pub enum Cmd {
     Fade { delta: i32 },
     /// The current song's transpose, by `delta` semitones.
     SongTranspose { delta: i32 },
+    /// The current song's Gapless setting flips (`sounds::SongSounds::gapless`).
+    SongGapless,
     /// The next controller moved becomes the expression pedal.
     LearnExpression,
     /// Perform Q-Link `knob` (1-4) follows the wheel, aftertouch, the pedal, then nothing, in
@@ -320,6 +335,19 @@ pub enum Cmd {
     MorphLearn { source: String },
     /// Takes away morph `index` (`MorphView::index`) of what the Sound page edits.
     MorphRemove { index: usize },
+    /// Nudges morph `index` (`MorphView::index`) of what the Sound page edits: its start
+    /// (`field` "from", the source at rest) or its end ("to", the source at full), by `delta`
+    /// (plugin values 0..=1).
+    MorphEdit { index: usize, field: String, delta: f32 },
+    /// Copies morph `index` of what the Sound page edits to another `source` ("wheel",
+    /// "aftertouch", "pedal", "q1".."q4"), with its own start and end; `all`: every morph of
+    /// its source there, as a stage piano copies a source's morphs. The original stays.
+    MorphCopy {
+        index: usize,
+        source: String,
+        #[serde(default)]
+        all: bool,
+    },
     /// Every rotary speaker between slow and fast, as the rotary pedal does.
     Rotary,
     /// The step between scene I and II, as the scene pedal does; a step without a scene II
@@ -415,6 +443,51 @@ pub struct PresetLink {
 pub struct FxPluginView {
     pub plugin: String,
     pub on: bool,
+}
+
+/// One pedal of an effects board (a sound's chain or a shared send's): a unit of the FX rack
+/// plugin (`unit` 0..8, `kind` its `fxunits::TYPES` index, the kept one when bypassed) or an
+/// effect plugin (`plugin`, its place). Ours (2026-12-13: one board everywhere).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PedalView {
+    #[serde(default = "minus_one")]
+    pub unit: i32,
+    #[serde(default = "minus_one")]
+    pub plugin: i32,
+    #[serde(default)]
+    pub kind: u16,
+    /// What it is ("Twin Amp 1", "TriPhase Chorus"), and who made a plugin ("Proxi").
+    pub name: String,
+    #[serde(default)]
+    pub maker: String,
+    pub on: bool,
+    /// Its knobs are on the Q-Links now.
+    #[serde(default)]
+    pub selected: bool,
+    /// It has a panel of its own (a plugin's skin).
+    #[serde(default)]
+    pub panel: bool,
+}
+
+fn minus_one() -> i32 {
+    -1
+}
+
+/// Neither a unit nor a plugin, as an old message without them reads.
+impl Default for PedalView {
+    fn default() -> Self {
+        PedalView { unit: -1, plugin: -1, kind: 0, name: String::new(), maker: String::new(), on: false, selected: false, panel: false }
+    }
+}
+
+/// One shared send after the reverb and the delay (send 3 is 0): its pedals and return level.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct BusView {
+    pub pedals: Vec<PedalView>,
+    pub return_db: f32,
+    /// Its peak as it goes into the mix (linear, the Mixer's meter).
+    #[serde(default)]
+    pub peak: f32,
 }
 
 /// One unit of the chain the Sound page edits: its type (`fxunits::TYPES` index, the kept one
@@ -849,6 +922,9 @@ pub struct View {
     /// The screen's look, light or dark (Global, saved).
     #[serde(default)]
     pub light: bool,
+    /// The screen's text size, 0 to 2 (Global, saved).
+    #[serde(default)]
+    pub text_size: u8,
     /// The top bar's ? key hidden (Global, saved; Settings). Shown by default.
     #[serde(default)]
     pub hide_help: bool,
@@ -968,6 +1044,9 @@ pub struct View {
     /// The sample screens, when they changed (None: as before).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub samples: Option<crate::samples::SamplesView>,
+    /// The pad board, while the Samples sheet shows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<crate::samples::BoardView>,
     /// The edited sample's waveform, when the sample or its window changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wave: Option<crate::samples::Wave>,
@@ -1018,13 +1097,22 @@ pub struct View {
     /// The render loop's busiest period since the last view, % of the time a period lasts.
     #[serde(default)]
     pub load_pct: u32,
-    /// Blocks a plugin gave late or not at all since lived started: each is a short gap in that
+    /// Blocks a plugin gave late or not at all since lived started while its sound was heard: each is a short gap in that
     /// one sound (faded, not a click), and never shows as a dropout or in the load.
     #[serde(default)]
     pub late: u64,
+    /// Every block a plugin gave late since lived started, heard or not (`late` is the heard ones:
+    /// a gap while the sound was playing). For the engine stats and diagnosis.
+    #[serde(default)]
+    pub late_total: u64,
     /// A plugin was late in the last minute.
     #[serde(default)]
     pub late_recent: bool,
+    /// The step's instruments were measured needing this much of a block on the busiest big
+    /// core, spread at best: shown, steady, from 90 (too heavy: a sound would miss blocks) until
+    /// the step is edited. 0: not too heavy, or not measured.
+    #[serde(default)]
+    pub step_heavy_pct: u32,
     /// The plugin that was late most in the last minute, "" when none was.
     #[serde(default)]
     pub late_who: String,
@@ -1072,6 +1160,15 @@ pub struct View {
     /// There is an FX rack plugin (`devices.json`): a sound can have its own chain of units.
     #[serde(default)]
     pub has_rack_plugin: bool,
+    /// The effects board the Sound page's FX tab shows: the selected sound's pedals (its own
+    /// chain's units, then its effect plugins), or a shared send's when `board_bus` is set.
+    #[serde(default)]
+    pub fx_pedals: Vec<PedalView>,
+    #[serde(default)]
+    pub board_bus: Option<usize>,
+    /// The shared sends after the reverb and the delay, for the FX page.
+    #[serde(default)]
+    pub buses: Vec<BusView>,
     /// The units of the chain being edited (a rack or an own chain), all eight; empty otherwise.
     /// The unit whose knobs the Q-Links turn is `section`.
     #[serde(default)]
@@ -1079,6 +1176,13 @@ pub struct View {
     /// The current song's transpose, semitones.
     #[serde(default)]
     pub song_transpose: i8,
+    /// The current song has Gapless off (`sounds::SongSounds::gapless`).
+    #[serde(default)]
+    pub song_gapless_off: bool,
+    /// The songs (set indexes) whose change is not gapless: Gapless off, or they share a Stage
+    /// 4 with a song beside them for want of memory. Only songs loaded now are known.
+    #[serde(default)]
+    pub not_gapless: Vec<usize>,
     /// The expression pedal: its controller, where it is (0..1), and whether the next
     /// controller moved is learned as it.
     #[serde(default)]

@@ -236,8 +236,9 @@ pub(super) fn drain_din(progs: &DinRing, keys: &DinRing, batch: &mut Vec<([u8; 3
 /// The DIN port: the keybed (from the render loop) and program changes (from the brain).
 /// The DIN out: program changes then keys as they come (polled each millisecond), clock bytes at
 /// their deadlines (the thread sleeps until the next one when it is sooner).
-pub(super) fn din_thread(dev: String, mut out: MidiOut, keys: Arc<DinRing>, progs: &'static DinRing, clock: Arc<ClockRing>) {
+pub(super) fn din_thread(dev: String, mut out: MidiOut, keys: Arc<DinRing>, progs: &'static DinRing, clock: Arc<ClockRing>, timed: Arc<TimedRing>) {
     let mut due: Option<(u8, u64)> = None;
+    let (mut pads, mut pad_bytes) = (live::din::Timed::default(), Vec::with_capacity(64));
     let (mut batch, mut buf) = (Vec::with_capacity(512), Vec::with_capacity(1536));
     loop {
         // Program changes first, then keys, each continuous controller at its latest value
@@ -245,11 +246,28 @@ pub(super) fn din_thread(dev: String, mut out: MidiOut, keys: Arc<DinRing>, prog
         if let Err(e) = drain_din(progs, &keys, &mut batch, &mut buf, |b| out.send(b)) {
             eprintln!("lived: {dev}: {e}: opening it again");
             out = reopen(&dev, Duration::MAX, MidiOut::open).expect("retries for ever");
-            while keys.pop().is_some() {}
+            while keys.pop().is_some() || timed.pop().is_some() {}
             due = None;
+            pads.clear();
         }
         let poll = rt::now_ns() + 1_000_000;
         let mut wake = poll;
+        // The pads' MIDI at its time.
+        while let Some(m) = timed.pop() {
+            pads.push(m);
+        }
+        if let Some(at) = pads.due(rt::now_ns(), &mut pad_bytes) {
+            wake = wake.min(at);
+        }
+        if !pad_bytes.is_empty() {
+            if let Err(e) = out.send(&pad_bytes) {
+                eprintln!("lived: {dev}: {e}: opening it again");
+                out = reopen(&dev, Duration::MAX, MidiOut::open).expect("retries for ever");
+                while keys.pop().is_some() || timed.pop().is_some() {}
+                due = None;
+                pads.clear();
+            }
+        }
         loop {
             if due.is_none() {
                 due = clock.pop();
@@ -301,6 +319,7 @@ pub(super) struct PortThreads {
     pub(super) ins: Vec<Arc<Ring<[u8; 3], 256>>>,
     pub(super) keys: Vec<Arc<DinRing>>,
     pub(super) progs: Vec<&'static DinRing>,
+    pub(super) timed: Vec<Arc<TimedRing>>,
     /// Per port: its reader, its writer runs.
     pub(super) alive: Arc<[[AtomicBool; 2]; MAX_PORTS]>,
     pub(super) rt: bool,
@@ -336,7 +355,8 @@ pub(super) fn ports_thread(skip: Vec<u32>, t: PortThreads) {
                     Ok(out) => {
                         t.alive[i][1].store(true, Ordering::Release);
                         let (k, p, alive, table, name) = (t.keys[i].clone(), t.progs[i], t.alive.clone(), t.table.clone(), f.name.clone());
-                        std::thread::spawn(move || port_out_thread(id, name, out, k, p, alive, table));
+                        let tm = t.timed[i].clone();
+                        std::thread::spawn(move || port_out_thread(id, name, out, k, p, tm, alive, table));
                     }
                     Err(e) => {
                         eprintln!("lived: {}: {e}", f.name);
@@ -512,10 +532,25 @@ pub(super) fn port_in_thread(id: u8, name: String, mut port: MidiIn, ring: Arc<R
 
 /// A USB device's MIDI out: what queued for it, each continuous controller at its latest value
 /// (`live::din`), until it is unplugged. What queued while it was away is dropped, not played late.
-pub(super) fn port_out_thread(id: u8, name: String, mut out: MidiOut, keys: Arc<DinRing>, progs: &'static DinRing, alive: Arc<[[AtomicBool; 2]; MAX_PORTS]>, table: Arc<Mutex<PortTable>>) {
-    while keys.pop().is_some() || progs.pop().is_some() {}
+#[allow(clippy::too_many_arguments)]
+pub(super) fn port_out_thread(id: u8, name: String, mut out: MidiOut, keys: Arc<DinRing>, progs: &'static DinRing, timed: Arc<TimedRing>, alive: Arc<[[AtomicBool; 2]; MAX_PORTS]>, table: Arc<Mutex<PortTable>>) {
+    while keys.pop().is_some() || progs.pop().is_some() || timed.pop().is_some() {}
     let (mut batch, mut buf) = (Vec::with_capacity(512), Vec::with_capacity(1536));
+    let (mut pads, mut pad_bytes) = (live::din::Timed::default(), Vec::with_capacity(64));
     loop {
+        // The pads' MIDI at its time (this thread looks every millisecond).
+        while let Some(m) = timed.pop() {
+            pads.push(m);
+        }
+        pads.due(rt::now_ns(), &mut pad_bytes);
+        if !pad_bytes.is_empty() {
+            if let Err(e) = out.send(&pad_bytes) {
+                eprintln!("lived: {name}: {e}: gone");
+                alive[id as usize][1].store(false, Ordering::Release);
+                table.lock().unwrap_or_else(|e| e.into_inner()).lost(id);
+                return;
+            }
+        }
         for r in [progs, &*keys] {
             batch.clear();
             while let Some(m) = r.pop() {

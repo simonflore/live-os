@@ -3,6 +3,7 @@
 //! A minimal VST 2.4 host that behaves like the MPC's (see the SDK's `docs/host-contract.md`).
 pub mod abi;
 pub mod host;
+pub mod idle;
 mod plugin;
 pub mod resolve;
 pub mod testing;

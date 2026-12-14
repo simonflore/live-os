@@ -61,6 +61,40 @@ fn folder_resolves_to_its_library() {
     assert!(matches!(library_path(&one.join("missing.so")), Err(PluginError::NotFound)));
 }
 
+/// As on the MPC, plugin.json's `file64` (`file32` on a 32-bit host) names the library when a
+/// folder ships one per architecture (The Sample Network's Mini D: VST/mini-d-arm32.so +
+/// VST/mini-d-arm64.so).
+#[test]
+fn plugin_json_names_the_library_of_a_two_architecture_folder() {
+    let both = temp_dir("both");
+    std::fs::create_dir_all(both.join("VST")).unwrap();
+    std::fs::write(both.join("VST/p-arm32.so"), "").unwrap();
+    std::fs::write(both.join("VST/p-arm64.so"), "").unwrap();
+    std::fs::write(
+        both.join("plugin.json"),
+        r#"{"name":"P","file32":"VST/p-arm32.so","file64":"VST/p-arm64.so"}"#,
+    )
+    .unwrap();
+    let want = if cfg!(target_pointer_width = "64") { "VST/p-arm64.so" } else { "VST/p-arm32.so" };
+    assert_eq!(library_path(&both).unwrap(), both.join(want));
+
+    // A plugin.json naming a missing file, or one outside the folder, is not followed.
+    for bad in [r#"{"file64":"VST/gone.so","file32":"VST/gone.so"}"#, r#"{"file64":"../x.so","file32":"../x.so"}"#] {
+        let d = temp_dir("bad");
+        std::fs::create_dir_all(d.join("VST")).unwrap();
+        std::fs::write(d.join("VST/a.so"), "").unwrap();
+        std::fs::write(d.join("VST/b.so"), "").unwrap();
+        std::fs::write(d.join("plugin.json"), bad).unwrap();
+        assert!(matches!(library_path(&d), Err(PluginError::AmbiguousFolder(v)) if v.len() == 2), "{bad}");
+    }
+
+    // With a single library, plugin.json is not needed (and an unreadable one changes nothing).
+    let one = temp_dir("one-json");
+    std::fs::write(one.join("x.so"), "").unwrap();
+    std::fs::write(one.join("plugin.json"), "not json").unwrap();
+    assert_eq!(library_path(&one).unwrap(), one.join("x.so"));
+}
+
 #[test]
 fn host_answers_like_the_mpc() {
     let p = Plugin::load(&testplug_path()).unwrap();

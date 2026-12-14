@@ -121,7 +121,29 @@ pub fn type_value(index: usize) -> f32 {
 /// A rack with every unit off and its knobs in the middle, as the plugin starts: what a step
 /// without units of its own gives a rack.
 pub fn clean_state() -> vst2::PluginState {
-    vst2::PluginState { program: 0, chunk: None, params: (0..UNITS * PER_UNIT).map(|i| (i as i32, if i % PER_UNIT == 0 { 0.0 } else { 64.0 / 127.0 })).collect() }
+    let mut st = vst2::PluginState { program: 0, chunk: None, params: (0..UNITS * PER_UNIT).map(|i| (i as i32, if i % PER_UNIT == 0 { 0.0 } else { 64.0 / 127.0 })).collect() };
+    with_clocks(&mut st);
+    st
+}
+
+/// Where the rack plugin's Clocks start, one per unit after the units' parameters (1: the
+/// unit's time follows the host's tempo), in rack plugins from 2026-12-13 on. Ours.
+pub const CLOCKS: usize = UNITS * PER_UNIT;
+
+/// A rack state built from parameters gets every Clock it does not set, off: the plugin keeps
+/// what it is not given, so a unit would otherwise go on following the tempo after a step
+/// whose unit did. A rack plugin from before has no Clocks and is not given them (the host
+/// sets only the parameters a plugin has).
+pub fn with_clocks(st: &mut vst2::PluginState) {
+    if st.chunk.is_some() || !st.params.iter().any(|(i, _)| (*i as usize) < CLOCKS) {
+        return;
+    }
+    for u in 0..UNITS {
+        let i = (CLOCKS + u) as i32;
+        if !st.params.iter().any(|(p, _)| *p == i) {
+            st.params.push((i, 0.0));
+        }
+    }
 }
 
 /// The type a Type parameter's value stands for, as the plugin rounds it.
@@ -146,9 +168,10 @@ pub fn step_in_family(index: usize, delta: i32) -> usize {
     fam[(at as i32 + delta).rem_euclid(fam.len() as i32) as usize]
 }
 
-/// The parameters are the FX rack plugin's: "Unit 1 Type" first, as the plugin names them.
+/// The parameters are the FX rack plugin's: "Unit 1 Type" first, as the plugin names them
+/// (its Clocks after the units, in plugins from 2026-12-13 on).
 pub fn is_rack(names: &[String]) -> bool {
-    names.len() == UNITS * PER_UNIT && names.first().is_some_and(|n| n == "Unit 1 Type")
+    names.len() >= UNITS * PER_UNIT && names.first().is_some_and(|n| n == "Unit 1 Type")
 }
 
 /// A knob the unit's type uses: the plugin names the others "Unit N Knob K".
@@ -256,5 +279,22 @@ mod tests {
         assert_eq!(free_unit(&[5, 0, 9, 0, 0, 0, 0, 0], &[0, 0, 0, 7]), Some(4), "a bypassed unit is taken");
         assert_eq!(free_unit(&[5, 0, 9, 9, 9, 9, 9, 9], &[]), Some(1));
         assert_eq!(free_unit(&[1; 8], &[]), None);
+    }
+
+    #[test]
+    fn a_rack_state_gives_every_clock_it_does_not_set_off_so_none_stays_on_from_before() {
+        let clocked = crate::sounds::rack_state_clocked(&[(1, [0; 6]), (2, [0; 6])], &[false, true]);
+        let clock = |st: &vst2::PluginState, u: usize| st.params.iter().find(|(i, _)| *i == (CLOCKS + u) as i32).map(|(_, v)| *v);
+        assert_eq!((clock(&clocked, 0), clock(&clocked, 1), clock(&clocked, 7)), (Some(0.0), Some(1.0), Some(0.0)));
+        assert!((0..UNITS).all(|u| clock(&clean_state(), u) == Some(0.0)), "a clean rack follows no tempo");
+        // A state saved from a rack plugin from before (no Clocks) gets them off; a chunk is left alone.
+        let mut old = vst2::PluginState { program: 0, chunk: None, params: (0..CLOCKS as i32).map(|i| (i, 0.5)).collect() };
+        with_clocks(&mut old);
+        assert_eq!(old.params.len(), CLOCKS + UNITS);
+        let mut chunk = vst2::PluginState { program: 0, chunk: Some(vec![1]), params: Vec::new() };
+        with_clocks(&mut chunk);
+        assert!(chunk.params.is_empty());
+        let names: Vec<String> = (0..CLOCKS + UNITS).map(|i| if i == 0 { "Unit 1 Type".into() } else { format!("P{i}") }).collect();
+        assert!(is_rack(&names), "a rack plugin with Clocks is still a rack");
     }
 }

@@ -36,4 +36,4 @@ try: Turn Q1 slowly, then fast.
 
 ## Morphs
 area: 444 694 812 40
-[MORPH] lets one source (the wheel, aftertouch, the expression pedal, a free Perform Q-Link, or a knob of a USB controller) sweep parameters between where they are and where you turn them. Tap MORPH, pick the source, turn each parameter to where the source at full should take it, tap DONE. × takes one away.
+[MORPH] lets one source (the wheel, aftertouch, the expression pedal, a free Perform Q-Link, or a knob of a USB controller) sweep parameters between where they are and where you turn them. Tap MORPH, pick the source, turn each parameter to where the source at full should take it, tap DONE. Tap a morph to nudge its start and end or copy it to another source (MORPHS window); × takes one away.

@@ -34,7 +34,7 @@ If you own a One G2, Live III or XL:
 
 1. Open an issue on the public Live OS repository with the "My MPC is not a Key 37 G2" form
    (the landing page's Try it section links to it), or send feedback
-   from Settings › FEEDBACK. The model goes with the feedback by itself.
+   from Settings › System › FEEDBACK. The model goes with the feedback by itself.
 2. With Developer Mode and SSH: `journalctl -u mpc-live | grep unmapped` lists what your controls
    send that Live OS does not understand. Press each control once, in reading order, and send that.
 3. For a full capture, stop Live OS and run safe mode's engine with a log:

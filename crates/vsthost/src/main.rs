@@ -129,6 +129,11 @@ fn main() {
     let (mut l, mut r) = (vec![0.0f32; block], vec![0.0f32; block]);
     let mut todo: Vec<Job> = Vec::with_capacity(16);
     let mut fade = Fade::default();
+    // A plugin silent this long (`vst2::idle::WAIT_SECS`) with nothing held stops being called until
+    // something comes in (`vst2::idle`). VSTHOST_NO_IDLE=1 calls it every block, for a plugin
+    // that makes sound on its own; VSTHOST_IDLE_BLOCKS sets the wait (tests).
+    let idle_blocks = std::env::var("VSTHOST_IDLE_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(vst2::idle::wait_blocks(block, 44100));
+    let mut idle = (!std::env::var_os("VSTHOST_NO_IDLE").is_some_and(|v| v == "1")).then(|| vst2::idle::Idle::new(idle_blocks));
     loop {
         // An FX host's job carries audio in; it is processed in place.
         let (k, frames) = host.next_job_with_input(&mut events, &mut l, &mut r);
@@ -137,12 +142,22 @@ fn main() {
         if bpm != 0 {
             plugin.set_tempo(f64::from_bits(bpm));
         }
-        if frames == 0 {
-            plugin.process(&events, &mut l, &mut r);
+        let input_heard = frames > 0 && vst2::idle::peak(&l[..frames], &r[..frames]) >= vst2::idle::SILENT;
+        if idle.as_mut().is_some_and(|i| !i.should_process(&events, input_heard)) {
+            // Silent a while with nothing held or coming in: silence, without the plugin.
+            l.fill(0.0);
+            r.fill(0.0);
         } else {
-            l[frames..].fill(0.0);
-            r[frames..].fill(0.0);
-            plugin.process_in_place(&events, &mut l, &mut r);
+            if frames == 0 {
+                plugin.process(&events, &mut l, &mut r);
+            } else {
+                l[frames..].fill(0.0);
+                r[frames..].fill(0.0);
+                plugin.process_in_place(&events, &mut l, &mut r);
+            }
+            if let Some(i) = idle.as_mut() {
+                i.processed(vst2::idle::peak(&l, &r));
+            }
         }
         fade.apply(&audio, &mut l, &mut r);
         host.publish(k, &l, &r, t0.elapsed().as_nanos() as u64);

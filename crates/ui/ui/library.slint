@@ -38,7 +38,7 @@ component Tab inherits Pressable {
         horizontal-alignment: center;
         text: root.label;
         font-family: Type.face;
-        font-size: 12px;
+        font-size: Type.sz(12px);
         letter-spacing: 1px;
         color: root.active ? Palette.edit : Palette.text2;
     }
@@ -75,7 +75,7 @@ export component LibrarySheet inherits Rectangle {
         width: 560px;
         height: 48px;
         Icon { x: 0; y: 12px; name: "warn"; tint: Palette.orange; }
-        Text { x: 34px; width: parent.width - 34px; height: parent.height; vertical-alignment: center; text: root.error; font-size: 15px; color: Palette.orange; overflow: elide; }
+        Text { x: 34px; width: parent.width - 34px; height: parent.height; vertical-alignment: center; text: root.error; font-size: Type.sz(15px); color: Palette.orange; overflow: elide; }
     }
 
     // Back to the next upcoming setlist.
@@ -116,7 +116,7 @@ export component LibrarySheet inherits Rectangle {
                 horizontal-alignment: center;
                 vertical-alignment: center;
                 text: l;
-                font-size: 17px;
+                font-size: Type.sz(17px);
                 color: root.letter == l ? Palette.edit : Palette.text;
             }
         }
@@ -151,7 +151,7 @@ export component LibrarySheet inherits Rectangle {
                 y: 12px;
                 width: parent.width - 32px;
                 text: it.name;
-                font-size: 21px;
+                font-size: Type.sz(21px);
                 font-weight: 700;
                 color: Palette.text;
                 overflow: elide;

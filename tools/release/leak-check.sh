@@ -13,25 +13,40 @@ shift
 PATTERNS_FILE="${LIVEOS_LEAK_PATTERNS:-$(dirname "$0")/leak-patterns}"
 [ -f "$PATTERNS_FILE" ] || { echo "leak-check: no pattern file $PATTERNS_FILE" >&2; exit 2; }
 pat="$(mktemp)"
-trap 'rm -f "$pat"' EXIT
-grep -v -e '^#' -e '^$' "$PATTERNS_FILE" > "$pat"
-ALLOW_FILE="$(dirname "$PATTERNS_FILE")/leak-allow"
 allow="$(mktemp)"
 trap 'rm -f "$pat" "$allow"' EXIT
-if [ -f "$ALLOW_FILE" ]; then grep -v -e '^#' -e '^$' "$ALLOW_FILE" > "$allow"; fi
-[ -s "$allow" ] || echo '^$^' > "$allow"
+grep -v -e '^#' -e '^$' "$PATTERNS_FILE" > "$pat" || true
+# An empty pattern file would pass everything.
+[ -s "$pat" ] || { echo "leak-check: no patterns in $PATTERNS_FILE" >&2; exit 2; }
+ALLOW_FILE="$(dirname "$PATTERNS_FILE")/leak-allow"
+if [ -f "$ALLOW_FILE" ]; then grep -v -e '^#' -e '^$' "$ALLOW_FILE" > "$allow" || true; fi
 set -- "$@" "$(basename "$PATTERNS_FILE")" "$(basename "$ALLOW_FILE")"
 ex=""
 for s in "$@"; do ex="$ex --exclude=$s"; done
+# The lines of file $1 with a name that must not be released, lower case, after the allowed phrases
+# are taken out: a forbidden name beside an allowed phrase on the same line still counts.
+left() {
+    # NUL bytes out first (a binary's "lines" hold them, and macOS awk ends a record at one),
+    # and bytes as bytes (LC_ALL=C), so a name inside a binary is still seen.
+    grep -aiE -f "$pat" "$1" | tr -d '\000' | LC_ALL=C awk -v allowf="$allow" -v patf="$pat" '
+        BEGIN {
+            while ((getline l < allowf) > 0) a[++na] = tolower(l)
+            while ((getline l < patf) > 0) p[++np] = tolower(l)
+        }
+        {
+            s = tolower($0)
+            for (i = 1; i <= na; i++) gsub(a[i], "", s)
+            for (i = 1; i <= np; i++) if (s ~ p[i]) { print s; next }
+        }'
+}
 # shellcheck disable=SC2086
-# Files with a matching line that the allow file does not cover.
 hits="$(grep -rlaiE -f "$pat" "$DIR" --exclude-dir=.git --exclude-dir=target $ex | while IFS= read -r f; do
-    if grep -aiE -f "$pat" "$f" | grep -qviE -f "$allow"; then echo "$f"; fi
+    if [ -n "$(left "$f")" ]; then echo "$f"; fi
 done || true)"
 if [ -n "$hits" ]; then
     echo "leak-check: names that must not be released, in:" >&2
     echo "$hits" | while IFS= read -r f; do
-        printf '  %s: %s\n' "$f" "$(grep -aiE -f "$pat" "$f" | grep -viE -f "$allow" | grep -oaiE -f "$pat" | sort -u | tr '\n' ' ')" >&2
+        printf '  %s: %s\n' "$f" "$(left "$f" | grep -oaiE -f "$pat" | sort -u | tr '\n' ' ')" >&2
     done
     exit 1
 fi

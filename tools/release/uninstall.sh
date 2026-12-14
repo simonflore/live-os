@@ -15,9 +15,10 @@ for a in "$@"; do
 done
 if systemctl is-active -q mpc-live 2>/dev/null; then
     systemctl stop mpc-live || true
-    systemctl stop mpc-live-net.timer 2>/dev/null || true
-    systemctl start acvs
 fi
+systemctl stop mpc-live-net.timer 2>/dev/null || true
+# Also when Live OS had already ended (a failed start, a crashed supervisor): the MPC app comes back.
+systemctl is-active -q acvs 2>/dev/null || systemctl start acvs
 rm -rf "/storage/VST2 Plugins/Live OS - VST - Basic Keys"
 if [ "$all" = 1 ]; then
     rm -rf "$ROOT"

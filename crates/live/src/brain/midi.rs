@@ -11,6 +11,10 @@ use crate::zone::{PORT_DIN, PORT_KEYBED_AUX, PORT_KEYS, PORT_NONE};
 use rig::midi::{ControlMap, DeviceRoles, MidiOut, Role, Shape, Target, PASS_NAMES};
 use rig::proto::{MapView, MidiDeviceView, MidiOutView};
 
+/// How long after a MIDI out layer sent a program the same program coming back from that device
+/// is taken for its echo (MIDI thru or a local echo answers within milliseconds).
+const ECHO_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The brain's MIDI state.
 pub(super) struct MidiState {
     /// The devices lived knows (`crate::ports::PortTable`), as last told.
@@ -28,6 +32,10 @@ pub(super) struct MidiState {
     pub plays: u64,
     /// Per (port, channel): the bank and program last sent, and the volume.
     pub programs: HashMap<(u8, u8), Vec<[u8; 3]>>,
+    /// Per (device name, channel): the program a MIDI out layer last sent there and when. An
+    /// instrument that is also an input may send it back; Follow PC ignores that echo for
+    /// [`ECHO_WINDOW`] (ours, review 10 Dec).
+    pub echoes: HashMap<(String, u8), (u8, Instant)>,
     pub volumes: HashMap<(u8, u8), u8>,
     /// Q-Link ticks not yet a whole step, per Q-Link (a MIDI out layer's settings are stepped).
     pub knob_ticks: [i32; 4],
@@ -73,6 +81,7 @@ impl MidiState {
             played: [0; MAX_OUT],
             plays: 0,
             programs: HashMap::new(),
+            echoes: HashMap::new(),
             volumes: HashMap::new(),
             knob_ticks: [0; 4],
             sent: HashMap::new(),
@@ -166,7 +175,7 @@ impl MidiState {
     }
 
     /// The devices a MIDI out layer can play: the instruments (Sound) first.
-    fn outputs(&self) -> Vec<String> {
+    pub(super) fn outputs(&self) -> Vec<String> {
         let mut outs: Vec<&PortInfo> = self.ports.iter().filter(|p| p.output).collect();
         outs.sort_by_key(|p| !self.has(p, Role::Sound));
         let mut v: Vec<String> = outs.iter().map(|p| p.name.clone()).collect();
@@ -289,6 +298,9 @@ impl Brain {
             if !bytes.is_empty() && self.midi.programs.get(&(port, key.1)) != Some(&bytes) {
                 for b in &bytes {
                     o.midi(port, &b[..rig::midi::msg_len(b[0]) as usize]);
+                }
+                if let Some(pc) = bytes.last().filter(|b| b[0] & 0xF0 == 0xC0).map(|b| b[1]) {
+                    self.midi.echoes.insert((m.device.clone(), key.1), (pc, Instant::now()));
                 }
                 self.midi.programs.insert((port, key.1), bytes);
                 fresh = true;
@@ -479,6 +491,9 @@ impl Brain {
             return;
         }
         if !self.midi.follow_pc {
+            return;
+        }
+        if self.midi.echoes.get(&(device.clone(), ch)).is_some_and(|&(pc, at)| pc == program && at.elapsed() < ECHO_WINDOW) {
             return;
         }
         let Some(p) = self.midi.patches.iter().find(|p| p.matches(&device, ch, msb, lsb, program)).cloned() else { return };

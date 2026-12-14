@@ -24,12 +24,23 @@ export global Pointer {
 export global Type {
     out property <string> face: "Barlow Semi Condensed";
     out property <string> digits: "DSEG7 Classic";
+    // The player's text size (Settings > TEXT): 0 as designed, 1 large, 2 larger. The engine keeps
+    // the choice with the global settings.
+    in-out property <int> size: 0;
+    // How much bigger small words get at that size. Ours (2026-12-13): words under 26 px grow by
+    // the whole factor, bigger ones (titles, readouts, already easy to read) by half of it, so
+    // the fixed 1280x800 screen keeps its layout.
+    out property <float> scale: root.size == 2 ? 1.3 : root.size == 1 ? 1.15 : 1.0;
+    // Every font size on every screen goes through here.
+    public pure function sz(px: length) -> length {
+        px < 26px ? px * root.scale : px * (1 + (root.scale - 1) / 2)
+    }
     // Printed labels on the panel (always capitals, spaced).
-    out property <length> small: 14px;
+    out property <length> small: root.sz(14px);
     // Names, values, list rows.
-    out property <length> body: 18px;
+    out property <length> body: root.sz(18px);
     // What is playing now.
-    out property <length> big: 28px;
+    out property <length> big: root.sz(28px);
 }
 
 // Two radii and one edge. Keys are nearly square like the hardware's; panels have no radius.
@@ -176,7 +187,7 @@ export component Mono inherits Text {
 export component Readout inherits Rectangle {
     in property <string> text;
     in property <string> ghost;
-    in property <length> font-size: 28px;
+    in property <length> font-size: Type.sz(28px);
     in property <color> tone: Palette.amber-ink;
     in property <TextHorizontalAlignment> horizontal-alignment: left;
     if root.ghost != "": Text {
@@ -261,7 +272,7 @@ export component QBadge inherits Rectangle {
     Text {
         text: "Q" + root.number;
         font-family: Type.face;
-        font-size: 14px;
+        font-size: Type.sz(14px);
         font-weight: 700;
         color: root.on ? root.tone : Palette.over;
         horizontal-alignment: center;

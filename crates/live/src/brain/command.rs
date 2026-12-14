@@ -32,6 +32,8 @@ impl Brain {
                 self.lists_sent = None;
             }
             Cmd::Next => self.next(h, o),
+            // While trying presets, back one preset, as `next` goes on one.
+            Cmd::Prev if self.trying.is_some() => self.try_move(-1, h, o),
             Cmd::Prev => {
                 if let Some(p) = self.set.prev_position(self.pos) {
                     self.go(p, h, o);
@@ -190,6 +192,13 @@ impl Brain {
                     }
                 }
             }
+            Cmd::SongGapless => {
+                if self.song().is_some_and(|s| self.loaded.contains_key(&s.song_id)) {
+                    self.mark = Mark::Nothing;
+                    self.edited();
+                    self.flip_gapless(h, o);
+                }
+            }
             Cmd::MorphSource { knob } if (1..=PERFORM_KNOBS as u8).contains(&knob) => {
                 let k = knob as usize - 1;
                 let values = self.morph_values(k, h);
@@ -241,6 +250,8 @@ impl Brain {
                 self.morph_learn(src, h);
             }
             Cmd::MorphRemove { index } => self.morph_remove(index, h),
+            Cmd::MorphEdit { index, field, delta } => self.morph_nudge(index, &field, delta, h),
+            Cmd::MorphCopy { index, source, all } => self.morph_copy(index, &source, all, h),
             Cmd::MorphSource { .. } | Cmd::MorphEnd { .. } => {}
             Cmd::Rotary => {
                 self.rotary(h);
@@ -307,6 +318,11 @@ impl Brain {
             Cmd::Look { light } => {
                 self.light = light;
                 self.save_global();
+            }
+            Cmd::TextSize { size } => {
+                self.text_size = size.min(2);
+                self.save_global();
+                self.changed = true;
             }
             Cmd::HelpKey { on } => {
                 self.hide_help = !on;
@@ -451,6 +467,9 @@ impl Brain {
             Cmd::Panic => {
                 self.midi_panic();
                 o.render(ToRender::Panic);
+                // A plugin's own latched arp ignores all notes off: what the step does not play
+                // leaves the mix at once, not after its tail (2026-12-13, Bad Name's JE-8086).
+                self.quiet_left(o);
             }
             Cmd::Restart => {
                 if self.save_mode == SaveMode::Manual {
@@ -485,7 +504,7 @@ impl Brain {
             }
             Cmd::Send { unit, delta } => {
                 let u = unit as usize;
-                let racks = self.rack_slot.len();
+                let racks = self.bus_count();
                 let step = |x: f32| ((x + delta) * 20.0).round().clamp(0.0, 20.0) / 20.0;
                 if u < FX_UNITS {
                     self.edit_layer(o, |l| l.sends[u] = step(l.sends[u]));
@@ -530,12 +549,17 @@ impl Brain {
                     self.editing_rack = None;
                     self.editing_insert = true;
                     self.editing_fx = None;
+                    self.fx_bus = None;
                     self.sections_for = None;
                     self.presets.clear();
                     self.refresh(h);
                     self.ask_screen("sound", o);
                 }
             }
+            Cmd::EditBus { bus } => self.edit_bus(bus, h, o),
+            Cmd::EditUnit { unit } => self.edit_unit(unit, h, o),
+            Cmd::BoardOverview => self.board_overview(h, o),
+            Cmd::BusReturn { bus, delta_db } => self.bus_return(bus, delta_db, o),
             Cmd::AddFx { plugin } => self.add_fx_plugin(&plugin, h, o),
             Cmd::EditFx { index } => self.edit_fx_plugin(index, h, o),
             Cmd::BypassFx { index } => self.bypass_fx_plugin(index, h, o),
@@ -555,6 +579,7 @@ impl Brain {
             Cmd::RemoveInsert => {
                 self.editing_insert = false;
                 self.editing_fx = None;
+                self.fx_bus = None;
                 if self.sel_layer_mut().is_some_and(|l| l.insert.is_some()) {
                     self.edit_layer(o, |l| l.insert = None);
                     self.sections_for = None;
@@ -565,6 +590,7 @@ impl Brain {
                 if rack < self.rack_slot.len() {
                     self.editing_insert = false;
                     self.editing_fx = None;
+                    self.fx_bus = Some(rack);
                     self.editing_rack = Some(rack);
                     self.sections_for = None;
                     self.presets.clear();

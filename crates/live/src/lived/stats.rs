@@ -115,6 +115,8 @@ mod tests {
 /// moment (per publish): about 10 s to halve, so a song's hits keep counting between them.
 const BALANCE_EVERY: Duration = Duration::from_secs(3);
 const FORGET: f32 = 0.965;
+/// A host that moved stays on its core this long: a move costs its sounds a few late blocks.
+const HOLD_AFTER_MOVE: Duration = Duration::from_secs(30);
 
 /// Spreads the plugin hosts over the host cores by their time per block (`engine::balance`).
 /// Ours: a host's weight is its 99th percentile, held while it decays, so one quiet second
@@ -122,15 +124,22 @@ const FORGET: f32 = 0.965;
 pub(super) struct Balancer {
     weight_us: Vec<f32>,
     next: Instant,
+    /// When each slot's host last moved.
+    moved: Vec<Option<Instant>>,
+    /// The light hosts' core's busy and total ticks at the last balance (`/proc/stat`).
+    light_ticks: Option<(u64, u64)>,
 }
 
 impl Balancer {
     pub(super) fn new(slots: usize) -> Balancer {
-        Balancer { weight_us: vec![0.0; slots], next: Instant::now() + BALANCE_EVERY }
+        Balancer { weight_us: vec![0.0; slots], next: Instant::now() + BALANCE_EVERY, moved: vec![None; slots], light_ticks: None }
     }
 
-    /// After each `publish`: takes in the hosts' times, and now and then moves hosts.
-    pub(super) fn tick(&mut self, m: &mut HostManager, slots: &[SlotId], sh: &Shared, cores: &[usize], now: Instant) {
+    /// After each `publish`: takes in the hosts' times, and now and then moves hosts. `cores`:
+    /// the instruments' (big) cores, spread among them; `light`: the effects' core beside the
+    /// engine and the spare one they go to when it gets too busy. A host never moves between
+    /// the two kinds.
+    pub(super) fn tick(&mut self, m: &mut HostManager, slots: &[SlotId], sh: &Shared, cores: &[usize], light: (usize, usize), now: Instant) {
         let st = &sh.stats;
         for (i, w) in self.weight_us.iter_mut().enumerate().take(slots.len().min(SLOTS)) {
             *w = (st.p99_us[i].load(Ordering::Relaxed) as f32).max(*w * FORGET);
@@ -141,17 +150,41 @@ impl Balancer {
         self.next = now + BALANCE_EVERY;
         let mut ids = Vec::new();
         let mut hosts = Vec::new();
+        let mut held = Vec::new();
         for (i, &id) in slots.iter().enumerate().take(SLOTS) {
             if let (Some(cpu), Some(HostState::Running)) = (m.cpu(id), m.state(id)) {
-                ids.push(id);
+                ids.push((i, id));
                 hosts.push(engine::balance::Host { cpu, weight_us: self.weight_us[i] as u32 });
+                held.push(self.moved.get(i).copied().flatten().is_some_and(|t| now < t + HOLD_AFTER_MOVE));
             }
         }
         let period_us = st.period_us.load(Ordering::Relaxed);
-        if let Some(next) = engine::balance::plan(&hosts, cores, period_us / 10) {
-            for ((id, h), cpu) in ids.iter().zip(&hosts).zip(next) {
-                if h.cpu != cpu {
-                    m.move_to(*id, cpu);
+        if let Some(next) = engine::balance::plan_holding(&hosts, cores, period_us / 10, &held) {
+            for ((&(i, id), h), cpu) in ids.iter().zip(&hosts).zip(next) {
+                if h.cpu != cpu && m.move_to(id, cpu) {
+                    if let Some(t) = self.moved.get_mut(i) {
+                        *t = Some(now);
+                    }
+                }
+            }
+            return; // one move per balance
+        }
+        // The light hosts: beside the engine while its core has room, else on the spare core.
+        let ticks = cpu_busy().get(light.0).copied();
+        let busy_pct = match (ticks, self.light_ticks) {
+            (Some((b1, t1)), Some((b0, t0))) if t1 > t0 => (b1.saturating_sub(b0) * 100 / (t1 - t0)) as u32,
+            _ => {
+                self.light_ticks = ticks;
+                return;
+            }
+        };
+        self.light_ticks = ticks;
+        if let Some((k, cpu)) = engine::balance::light_move(&hosts, &held, busy_pct, period_us, light.0, light.1) {
+            let (i, id) = ids[k];
+            if m.move_to(id, cpu) {
+                eprintln!("lived: light host on slot {i} to core {cpu} (core {} {busy_pct}% busy)", light.0);
+                if let Some(t) = self.moved.get_mut(i) {
+                    *t = Some(now);
                 }
             }
         }

@@ -26,6 +26,7 @@ pub mod surface;
 pub mod usbin;
 pub mod usbout;
 pub mod volume;
+pub mod warp;
 
 use std::time::Instant;
 
@@ -59,6 +60,10 @@ struct Slot {
     last_ready: bool,
     /// Renders where the host was `Running` but its result was missing or late.
     missed: u64,
+    /// Of those, the ones heard: the slot's last real block reached the mix above `HEARD`.
+    missed_heard: u64,
+    /// The peak in the mix of the slot's last real block.
+    last_real_peak: f32,
     nonfinite: u64,
     /// The peak of its sound before its level (`slot_pre_peak`).
     pre_peak: f32,
@@ -88,6 +93,8 @@ pub const LINE_IN_BUS: usize = BUSES;
 /// The USB audio input (`usbin`) as another bus no slot sends to, set by `set_usb_in`. Ours
 /// (2026-12-09).
 pub const USB_IN_BUS: usize = BUSES + 1;
+/// A slot's level in the mix above which a gap in it is heard: -60 dBFS.
+const HEARD: f32 = 0.001;
 
 pub struct Engine {
     block: usize,
@@ -133,6 +140,8 @@ impl Engine {
             n_events: 0,
             last_ready: false,
             missed: 0,
+            missed_heard: 0,
+            last_real_peak: 0.0,
             nonfinite: 0,
             pre_peak: 0.0,
             gain: 1.0,
@@ -171,6 +180,13 @@ impl Engine {
     /// `Collected::Missed` counted on the engine side.
     pub fn missed(&self, i: usize) -> u64 {
         self.slots.get(i).map_or(0, |s| s.missed)
+    }
+
+    /// Of `missed`, the blocks missed while the slot was sounding (its last real block reached
+    /// the mix above -60 dBFS): the gaps one can hear. A host that is silent, muted or not playing
+    /// (loaded ahead, a song left) misses blocks no one hears.
+    pub fn missed_heard(&self, i: usize) -> u64 {
+        self.slots.get(i).map_or(0, |s| s.missed_heard)
     }
 
     /// Blocks from slot `i` that held a NaN or an infinity and were played as a miss.
@@ -332,6 +348,9 @@ impl Engine {
                 s.last_ready = ready;
                 if running && !ready {
                     s.missed += 1;
+                    if s.last_real_peak > HEARD {
+                        s.missed_heard += 1;
+                    }
                 }
                 let got = if ready { Some((&s.buf_l[..], &s.buf_r[..])) } else { None };
                 s.mix_l.fill(0.0);
@@ -370,6 +389,9 @@ impl Engine {
                 }
                 s.peak = peak;
                 s.pre_peak = pre_peak;
+                if ready {
+                    s.last_real_peak = peak;
+                }
             }
         }
         // Posted every period so a restarted host picks up from `k`. While the host is not

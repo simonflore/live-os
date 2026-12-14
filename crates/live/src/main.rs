@@ -79,8 +79,43 @@ const MIDI_CPU: usize = 3;
 const MIDI_PRIO: i32 = 70;
 const ENGINE_CPU: usize = 7;
 const ENGINE_PRIO: i32 = 80;
+/// The plugin hosts' cores: the big ones (Cortex-A76, 2.4 GHz) beside the engine's. Cores 0-3 are
+/// little Cortex-A55s at 1.8 GHz: seen 2026-12-13, a device synth that took ~77% of a block on
+/// core 5 took 126% on core 2 and was late nearly every block. Core 1 also runs the audio DMA's
+/// interrupt thread (PREEMPT_RT, FIFO 50, below the hosts' 75): hosts there starved it and the
+/// codec write failed within seconds. 0 stays for the screen, the brain and the system, 3 for
+/// MIDI and the keybed's USB, 7 for the engine.
 const HOST_CPUS: [usize; 3] = [4, 5, 6];
+/// The core of the audio DMA's interrupt (fea10000.dma-controller, /proc/irq/34).
+const AUDIO_IRQ_CPU: usize = 1;
+const _: () = {
+    let mut i = 0;
+    while i < HOST_CPUS.len() {
+        assert!(HOST_CPUS[i] != 0 && HOST_CPUS[i] != AUDIO_IRQ_CPU && HOST_CPUS[i] != MIDI_CPU && HOST_CPUS[i] != ENGINE_CPU);
+        i += 1;
+    }
+};
 const HOST_PRIO: i32 = 75;
+/// The light hosts' core: effects (FX racks, sounds' own chains, effect plugins) run beside the
+/// engine, below its priority, in the time it waits for the codec; the big host cores are the
+/// instruments'. Seen 2026-12-13: effect hosts took about a fifth of the host cores' time.
+const LIGHT_CPU: usize = ENGINE_CPU;
+/// Where a light host goes when the engine's core gets too busy (`stats::Balancer`): a little
+/// core nothing else real-time runs on. Effects are light enough for its 1.6x slower blocks.
+const LIGHT_SPARE_CPU: usize = 2;
+const _: () = assert!(LIGHT_SPARE_CPU != 0 && LIGHT_SPARE_CPU != AUDIO_IRQ_CPU && LIGHT_SPARE_CPU != MIDI_CPU);
+
+/// The core a slot's host starts on: an instrument on a big host core, an effect beside the engine.
+fn host_cpu(slot: usize, light: bool) -> usize {
+    if light {
+        LIGHT_CPU
+    } else {
+        HOST_CPUS[slot % HOST_CPUS.len()]
+    }
+}
+/// The pads' Warp worker (`engine::warp`): on the plugins' big cores, below them and the audio,
+/// above everything that is not real-time. It keeps about 140 ms ahead, so it can wait.
+const WARP_PRIO: i32 = 20;
 /// The MPC's keybed/pads stayed gone past `MIDI_REOPEN_FOR`: exit gracefully for a restart.
 const EXIT_MIDI_GONE: u8 = 70;
 /// Powering off, the sound fades to silence in this long.
@@ -122,6 +157,8 @@ type DinRing = Ring<([u8; 3], u8), 512>;
 const DIN_RESERVE: usize = 128;
 /// MIDI clock bytes to MIDI OUT, each with the CLOCK_MONOTONIC time it is due (ns).
 type ClockRing = Ring<(u8, u64), 512>;
+/// Pads' MIDI to a device, each message with the time it is due (`live::din::Timed`).
+type TimedRing = Ring<live::din::TimedMsg, 256>;
 
 fn main() -> ExitCode {
     let mut argv: Vec<String> = std::env::args().skip(1).collect();
@@ -256,12 +293,13 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
     let din_keys: Arc<DinRing> = Arc::new(Ring::new(([0; 3], 0)));
     let din_progs: &'static DinRing = &sh.progs[PORT_DIN as usize];
     let din_clock: Arc<ClockRing> = Arc::new(Ring::new((0, 0)));
+    let port_timed: Vec<Arc<TimedRing>> = (0..MAX_PORTS).map(|_| Arc::new(Ring::new(([0; 3], 0, 0)))).collect();
     if let Some(dev) = &args.din_out {
         match MidiOut::open(dev) {
             Ok(o) => {
                 din_out_ok = true;
-                let (dev, k, p, c) = (dev.clone(), din_keys.clone(), din_progs, din_clock.clone());
-                std::thread::spawn(move || din_thread(dev, o, k, p, c));
+                let (dev, k, p, c, t) = (dev.clone(), din_keys.clone(), din_progs, din_clock.clone(), port_timed[PORT_DIN as usize].clone());
+                std::thread::spawn(move || din_thread(dev, o, k, p, c, t));
             }
             Err(e) => eprintln!("lived: MIDI OUT {dev}: {e} (no MIDI OUT this run)"),
         }
@@ -274,7 +312,7 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
     let ports = Arc::new(Mutex::new(PortTable::new(din_in_ok, din_out_ok)));
     {
         let skip: Vec<u32> = args.midi_in.iter().chain(&args.surface_out).chain(&args.din_in).chain(&args.din_out).filter_map(|d| live::ports::card_of(d)).collect();
-        let threads = PortThreads { table: ports.clone(), ins: port_in.clone(), keys: port_keys.clone(), progs: port_progs.clone(), alive: Arc::new(std::array::from_fn(|_| [AtomicBool::new(false), AtomicBool::new(false)])), rt: args.rt, sh };
+        let threads = PortThreads { table: ports.clone(), ins: port_in.clone(), keys: port_keys.clone(), progs: port_progs.clone(), timed: port_timed.clone(), alive: Arc::new(std::array::from_fn(|_| [AtomicBool::new(false), AtomicBool::new(false)])), rt: args.rt, sh };
         std::thread::Builder::new().name("ports".into()).spawn(move || ports_thread(skip, threads)).expect("ports thread");
     }
     // A USB mic or interface (`live::usbaudio`, `engine::usbin`): its own thread opens and reads
@@ -327,7 +365,7 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
                     if now >= stats_at {
                         stats::publish(&m, &slots, block, sh, &mut bufs);
                         // Hosts without a core (no real-time) are left alone.
-                        balancer.tick(&mut m, &slots, sh, &HOST_CPUS, now);
+                        balancer.tick(&mut m, &slots, sh, &HOST_CPUS, (LIGHT_CPU, LIGHT_SPARE_CPU), now);
                         stats_at = now + stats::STATS_EVERY;
                     }
                 }
@@ -377,7 +415,9 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
     // What each port's MIDI is for (`ToRender::PortRoles`), until the brain says.
     let mut roles: [PortRole; MAX_PORTS] = std::array::from_fn(|p| PortRole { clock: p == PORT_DIN as usize, controller: p > PORT_DIN as usize, ..PortRole::default() });
     // MIDI out layers: where each sends, and the devices' rings (`live::midiout`).
-    let mut mo = OutPorts { outs: Outs::default(), keys: port_keys.clone(), meters, arps: live::arp::Arps::new(SLOTS + MAX_OUT) };
+    // The slots on the current step, as the arps last heard (`ToRender::Current`).
+    let mut arp_current: u64 = 0;
+    let mut mo = OutPorts { outs: Outs::default(), keys: port_keys.clone(), timed: port_timed.clone(), meters, arps: live::arp::Arps::new(SLOTS + MAX_OUT) };
     let mut keybed = live::zone::KeybedShift::default();
     // The keys held now, for the screen's keyboards (`Meters::keys`).
     let mut keys_down = live::zone::KeysDown::default();
@@ -414,10 +454,30 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
     let mut exit_code = 0u8;
     // The sampler and what the pads do (`docs/samples.md`); the playhead last told the brain.
     let mut sampler = engine::sampler::Sampler::new();
+    // Warp loops: stretched ahead on their own thread, only copied here.
+    let warp = Arc::new(engine::warp::Lanes::new());
+    sampler.set_warp(warp.clone());
+    {
+        let (lanes, rt_on) = (warp.clone(), args.rt);
+        std::thread::Builder::new()
+            .name("warp".into())
+            .spawn(move || {
+                if rt_on {
+                    rt::helper("lived warp", &HOST_CPUS, WARP_PRIO);
+                }
+                let mut w = engine::warp::Worker::new(lanes, SAMPLE_RATE as f32);
+                loop {
+                    w.step();
+                    std::thread::sleep(std::time::Duration::from_millis(3));
+                }
+            })
+            .expect("warp thread");
+    }
     let mut pad_router = live::pads::PadRouter::default();
     let mut playhead_told: Option<u64> = None;
     let mut takeover = live::volume::Takeover::new(volume_start);
     let mut volume_told = false;
+    let mut held_told = 0u64;
     let _ = MAX_EVENTS;
     leds.push(Led::Button { note: Button::Erase.note(), value: 3 });
     leds.push(Led::Button { note: Button::Plus.note(), value: 3 });
@@ -506,7 +566,7 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
                 player.release_all(&mut |i, off, m| part_out(&mut engine, &slots, &mut mo, i as usize, off, m));
                 player.panic();
                 for i in 0..mo.arps.len() {
-                    let OutPorts { outs, keys, meters, arps } = &mut mo;
+                    let OutPorts { outs, keys, meters, arps, .. } = &mut mo;
                     if let Some(a) = arps.get_mut(i) {
                         a.panic(&mut |off, m| deliver(&mut engine, &slots, outs, keys, meters, i, off, m));
                     }
@@ -517,9 +577,62 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
                 }
             }};
         }
+        // The sample pads keep the song's time: they wait for their beat or bar on the transport.
+        macro_rules! pads_clock {
+            () => {
+                warp.tick(frame, transport.beat(), transport.samples_per_beat(), transport.running());
+                sampler.set_clock(engine::sampler::Clock {
+                    beat: transport.beat(),
+                    spb: transport.samples_per_beat(),
+                    bar_beats: transport.bar_beats(),
+                    running: transport.running(),
+                    free: !transport_grid && !player.playing(),
+                })
+            };
+        }
+        // What the pads asked for: MIDI to a device, the song's next step, or bar 1 now.
+        macro_rules! pads_events {
+            ($block_ns:expr) => {{
+                let mut bar1 = None;
+                sampler.events(|e| match e {
+                    engine::sampler::Event::Midi { port, msg, len, frame } => {
+                        // At its frame, a period later as the clock's bytes (`Anchor::deadline`),
+                        // so it lines up with the pads' audio.
+                        if let Some(r) = mo.timed.get(port as usize) {
+                            r.push((msg, len, anchor.deadline($block_ns, frame as usize)));
+                        }
+                        if let Some(t) = meters.port_tx.get(port as usize) {
+                            t.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    engine::sampler::Event::NextStep => {
+                        from_render.push(FromRender::Next);
+                    }
+                    engine::sampler::Event::Bar1 { lead } => bar1 = Some(lead),
+                });
+                if let Some(lead) = bar1 {
+                    transport.restart_ahead(lead as f64 / transport.samples_per_beat());
+                    pads_clock!();
+                }
+            }};
+        }
+        pads_clock!();
         while let Some(c) = to_render.pop() {
             match c {
                 ToRender::Current(mask) => {
+                    // A latched arp lets go when its sound leaves the step (and latches again
+                    // when it comes back): seen 13 Dec, Bad Name's arp ran on into later songs.
+                    for i in 0..mo.arps.len().min(64) {
+                        let (was, is) = (arp_current & (1 << i) != 0, mask & (1 << i) != 0);
+                        if let Some(a) = mo.arps.get_mut(i) {
+                            if was && !is {
+                                a.leave();
+                            } else if is && !was {
+                                a.enter();
+                            }
+                        }
+                    }
+                    arp_current = mask;
                     let from = keybed_from([0x80, 0, 0], keybed_as).0;
                     router.set_current(mask, &mut |i, d| send_from(&mut engine, &slots, &mut zones, &mut mo, i, d, from));
                     for (p, r) in ext_routers.iter_mut().enumerate().skip(1) {
@@ -530,7 +643,7 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
                 ToRender::Zone { slot, zone } => {
                     let i = slot as usize;
                     zones.set_releasing(i, zone, &mut |d| {
-                        let OutPorts { outs, keys, meters, arps } = &mut mo;
+                        let OutPorts { outs, keys, meters, arps, .. } = &mut mo;
                         if arps.get_mut(i).is_some_and(|a| a.pedal(false)) {
                             return;
                         }
@@ -580,7 +693,7 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
                 ToRender::Clock { bpm, start: false } => clock.set_tempo(bpm),
                 ToRender::ClockStop => clock.stop(),
                 ToRender::Arp { slot, arp } => {
-                    let OutPorts { outs, keys, meters, arps } = &mut mo;
+                    let OutPorts { outs, keys, meters, arps, .. } = &mut mo;
                     arps.set(slot as usize, arp, &mut |off, m| deliver(&mut engine, &slots, outs, keys, meters, slot as usize, off, m));
                 }
                 ToRender::Transport { bpm, beats, unit, swing, grid, start } => {
@@ -661,6 +774,7 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
         }
         // The setting may have changed since the last block (the brain writes it).
         footswitch.set_reversed(sh.footswitch_reversed.load(Ordering::Relaxed));
+        pads_clock!();
         // A message on the MPC keys' path (the keybed after its octave move, or a pad playing
         // notes): the keys-down meter, the layers, learning a split, the brain's controls.
         macro_rules! keys_play {
@@ -748,7 +862,12 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
                     }
                 },
                 Event::Pad { pad, velocity } => match pad_router.pad(pad, velocity) {
-                    live::pads::PadAction::Play { pad, velocity } => sampler.hit(pad, velocity),
+                    live::pads::PadAction::Play { pad, velocity } => {
+                        sampler.hit(pad, velocity);
+                        if velocity > 0 {
+                            from_render.push_leaving(FromRender::SamplePad(pad as u8), FLOOD_RESERVE);
+                        }
+                    }
                     live::pads::PadAction::Forward { pad, velocity } => {
                         from_render.push(FromRender::Pad { pad, velocity });
                     }
@@ -922,6 +1041,7 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
             Meters::hold(&meters.usb, peak);
         }
         engine.set_usb_in(&usb_l, &usb_r);
+        pads_events!(block_ns);
         // The sequencer's notes for this period, each at its sample (into a slot's arp when it
         // has one), then the arps', then the transport moves on.
         let (beat, spb, running) = (transport.beat(), transport.samples_per_beat(), transport.running());
@@ -945,7 +1065,7 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
             song_swing: transport.swing(),
         };
         for i in 0..mo.arps.len() {
-            let OutPorts { outs, keys, meters, arps } = &mut mo;
+            let OutPorts { outs, keys, meters, arps, .. } = &mut mo;
             if let Some(a) = arps.get_mut(i) {
                 a.render(block, &arp_clock, &mut |off, m| deliver(&mut engine, &slots, outs, keys, meters, i, off, m));
             }
@@ -955,8 +1075,21 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
         // The sample pads, at the master volume, with their sends to the reverb and the delay.
         let master = engine.volume();
         sampler.render((&mut l, &mut r), engine.fx_buses_mut(), master);
+        pads_events!(block_ns);
         if let Some(old) = sampler.reap() {
             from_render.push(FromRender::Retire(live::pads::kit_to_addr(old)));
+        }
+        if p % 8 == 0 {
+            // The slots the keys still sound, so the brain keeps a chord held over a song change
+            // in the mix. Told only when it changes; a full ring tries again next time.
+            let held = ext_routers.iter().fold(router.held_mask(), |m, r| m | r.held_mask());
+            if held != held_told && from_render.push_leaving(FromRender::Held(held), FLOOD_RESERVE) {
+                held_told = held;
+            }
+            let (playing, waiting) = sampler.state();
+            meters.pads[0].store(playing, Ordering::Relaxed);
+            meters.pads[1].store(waiting, Ordering::Relaxed);
+            meters.pad_bank.store(pad_router.bank as u32, Ordering::Relaxed);
         }
         if p % 8 == 0 && sampler.preview_pos() != playhead_told {
             playhead_told = sampler.preview_pos();
@@ -965,6 +1098,7 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
         for i in 0..SLOTS {
             Meters::hold(&meters.slots[i], engine.slot_pre_peak(i)); // the brain applies each strip's level
             meters.missed[i].store(engine.missed(i), Ordering::Relaxed);
+            meters.missed_heard[i].store(engine.missed_heard(i), Ordering::Relaxed);
         }
         // The line in (a keyboard or any source), at its level and the master volume, unless the step gives it
         // only to a sound that takes it (a vocoder: its mic is not heard dry).
@@ -1104,6 +1238,8 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
 struct OutPorts {
     outs: Outs,
     keys: Vec<Arc<DinRing>>,
+    /// The pads' MIDI per device, at the frame each message lands on.
+    timed: Vec<Arc<TimedRing>>,
     meters: &'static Meters,
     /// Each slot's arpeggiator, between its zone and its sound.
     arps: live::arp::Arps,
@@ -1173,7 +1309,7 @@ fn send(engine: &mut Engine, slots: &[SlotId], zones: &mut live::zone::Zones, mo
 /// layer on every device and channel it played (`Outs::silence`).
 fn silence(engine: &mut Engine, slots: &[SlotId], zones: &mut live::zone::Zones, mo: &mut OutPorts, i: usize) {
     {
-        let OutPorts { outs, keys, meters, arps } = &mut *mo;
+        let OutPorts { outs, keys, meters, arps, .. } = &mut *mo;
         if let Some(a) = arps.get_mut(i) {
             a.panic(&mut |off, m| deliver(engine, slots, outs, keys, meters, i, off, m));
         }
@@ -1230,7 +1366,7 @@ fn panic_all(engine: &mut Engine, slots: &[SlotId], zones: &mut live::zone::Zone
 /// device, filtered and on its channel.
 fn send_from(engine: &mut Engine, slots: &[SlotId], zones: &mut live::zone::Zones, mo: &mut OutPorts, i: usize, d: [u8; 3], port: u8) {
     let Some(d) = zones.apply_from(i, d, port) else { return };
-    let OutPorts { outs, keys, meters, arps } = mo;
+    let OutPorts { outs, keys, meters, arps, .. } = mo;
     // A slot with an arp: its keys go to the arp, which plays them (the pedal too when it latches).
     if let Some(a) = arps.get_mut(i) {
         let mut out = |off: usize, m: [u8; 3]| deliver(engine, slots, outs, keys, meters, i, off, m);
@@ -1259,7 +1395,7 @@ fn part_out(engine: &mut Engine, slots: &[SlotId], mo: &mut OutPorts, i: usize, 
     if i >= SLOTS + MAX_OUT {
         return;
     }
-    let OutPorts { outs, keys, meters, arps } = mo;
+    let OutPorts { outs, keys, meters, arps, .. } = mo;
     if let Some(a) = arps.get_mut(i) {
         let mut out = |o: usize, m: [u8; 3]| deliver(engine, slots, outs, keys, meters, i, o, m);
         match d[0] & 0xF0 {

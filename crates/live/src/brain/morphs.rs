@@ -241,7 +241,87 @@ impl Brain {
         });
         // The parameter stays where the source at rest leaves it.
         h.call(slot, Req::SetParam { index: m.param, value: m.from });
+        self.shapes.remove(&slot); // that value is saved with the sound
         self.message = "Morph removed".into();
+        self.refresh(h);
+        self.changed = true;
+    }
+
+    /// Nudges the start (`field` "from") or end ("to") of morph `index` of what the Sound page
+    /// edits by `delta`, and puts its parameter where its source is now, so the change is heard.
+    pub(super) fn morph_nudge(&mut self, index: usize, field: &str, delta: f32, h: &mut dyn Hosts) {
+        let Some(m) = self.edit_morphs().get(index).copied() else { return };
+        let to_end = match field {
+            "from" => false,
+            "to" => true,
+            _ => return,
+        };
+        let mut new = m;
+        if to_end {
+            new.to = (m.to + delta).clamp(0.0, 1.0);
+        } else {
+            new.from = (m.from + delta).clamp(0.0, 1.0);
+        }
+        if new == m {
+            return;
+        }
+        self.edit_morphs_mut(|l| {
+            if let Some(x) = l.iter_mut().find(|x| **x == m) {
+                *x = new;
+            }
+        });
+        // Sources on one parameter share the start of its first morph (`apply_morphs_of`):
+        // a new start moves theirs along.
+        if !to_end {
+            let d = new.from - m.from;
+            self.edit_morphs_mut(|l| {
+                for x in l.iter_mut().filter(|x| x.same_target(m.on, m.param) && x.source != m.source) {
+                    x.from = (x.from + d).clamp(0.0, 1.0);
+                }
+            });
+        }
+        self.message = format!("{} morph {}: {:.0} %", m.source.label(), if to_end { "end" } else { "start" }, if to_end { new.to } else { new.from } * 100.0);
+        self.apply_morphs_of(true, h);
+        self.refresh(h);
+        self.changed = true;
+    }
+
+    /// Copies morph `index` of what the Sound page edits (`all`: every morph of its source
+    /// there) to source `to`, each with its own start and end. A morph `to` already has on the
+    /// same parameter takes the copied range.
+    pub(super) fn morph_copy(&mut self, index: usize, to: &str, all: bool, h: &mut dyn Hosts) {
+        let Some(m) = self.edit_morphs().get(index).copied() else { return };
+        let Some(src) = sounds::MorphSource::from_label(to) else { return };
+        if src == m.source {
+            return;
+        }
+        if let sounds::MorphSource::Knob(k) = src {
+            if self.cur_step().is_some_and(|(st, _)| (k as usize).checked_sub(1).and_then(|k| st.perform_knob(k)).is_some()) {
+                self.message = format!("Q{k} on Perform holds a parameter: take it off to morph with it");
+                self.changed = true;
+                return;
+            }
+        }
+        let list: Vec<sounds::Morph> = if all { self.edit_morphs().into_iter().filter(|x| x.source == m.source).collect() } else { vec![m] };
+        self.edit_morphs_mut(|l| {
+            for c in &list {
+                match l.iter_mut().find(|x| x.source == src && x.same_target(c.on, c.param)) {
+                    Some(x) => {
+                        x.from = c.from;
+                        x.to = c.to;
+                    }
+                    None => l.push(sounds::Morph { source: src, ..*c }),
+                }
+            }
+        });
+        let n = list.len();
+        self.message = format!(
+            "{} copied to the {}: both move {}, and add up when both move",
+            if n == 1 { "Morph".to_string() } else { format!("{n} {} morphs", m.source.label()) },
+            src.label(),
+            if n == 1 { "it" } else { "them" }
+        );
+        self.apply_morphs_of(true, h);
         self.refresh(h);
         self.changed = true;
     }

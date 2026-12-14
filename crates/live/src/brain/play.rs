@@ -44,6 +44,7 @@ impl Brain {
         self.editing_rack = None;
         self.editing_insert = false;
         self.editing_fx = None;
+        self.fx_bus = None;
         self.section = 0;
         self.page = 0;
         self.refresh(h);

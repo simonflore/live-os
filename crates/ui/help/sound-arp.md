@@ -23,4 +23,4 @@ Accent, octave down or up, which note of the chord, ratchet (the note repeated t
 
 ## Hands and timing
 area: 444 592 812 64
-[LATCH] keeps it playing after you let go (a new chord takes over once all keys are up). [PEDAL LATCHES] lets the sustain pedal latch. [STARTS AGAIN] says when the pattern starts over. [SONG TIMING]: Grid locks to the beat, Free starts when you play. [REMOVE ARP] takes it off.
+[LATCH] keeps it playing after you let go (a new chord takes over once all keys are up). [PEDAL LATCHES] lets the sustain pedal latch. [STARTS AGAIN] says when the pattern starts over. [VELOCITY]: the notes as hard as you played them, or one fixed level. [SONG TIMING]: Grid locks to the beat, Free starts when you play. [REMOVE ARP] takes it off.

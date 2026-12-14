@@ -5,7 +5,7 @@
 
 import { Pointer, Palette, Label, Mono, Pressable, Key, Readout, QBadge, Type, Shape } from "theme.slint";
 import { Icon } from "icons.slint";
-import { Row, LayerItem, KnobItem } from "types.slint";
+import { Row, LayerItem, KnobItem, BoardItem } from "types.slint";
 
 // A small printed tag: "Tested Gen2", "High CPU", "Beta".
 export component Badge inherits Rectangle {
@@ -61,7 +61,7 @@ export component Button inherits Key {
         y: root.active && root.height >= 52px ? 3px : 0px;
         text: root.label;
         font-family: Type.face;
-        font-size: root.size * 1px;
+        font-size: Type.sz(root.size * 1px);
         font-weight: 600;
         color: root.enabled ? Palette.ink : Palette.over;
         horizontal-alignment: center;
@@ -100,7 +100,7 @@ export component MidiField inherits Rectangle {
         height: 40px;
         text: root.value;
         ghost: root.value == "–" ? "" : "888";
-        font-size: 30px;
+        font-size: Type.sz(30px);
         tone: root.on ? Palette.edit : Palette.muted;
     }
     for d[j] in [-1, 1]: Key {
@@ -139,7 +139,7 @@ export component IconButton inherits Key {
         horizontal-alignment: center;
         text: root.label;
         font-family: Type.face;
-        font-size: 13px;
+        font-size: Type.sz(13px);
         font-weight: 600;
         letter-spacing: 1.2px;
         overflow: elide;
@@ -263,7 +263,7 @@ export component Light inherits Rectangle {
         height: parent.height;
         vertical-alignment: center;
         text: root.label;
-        font-size: 15px;
+        font-size: Type.sz(15px);
         color: Palette.text2;
         overflow: elide;
     }
@@ -349,7 +349,7 @@ export component Knob inherits Rectangle {
         horizontal-alignment: center;
         vertical-alignment: center;
         text: root.item.name == "" ? "–" : root.item.display;
-        font-size: 21px;
+        font-size: Type.sz(21px);
         overflow: elide;
     }
     Text {
@@ -358,7 +358,7 @@ export component Knob inherits Rectangle {
         width: parent.width - 20px;
         horizontal-alignment: center;
         text: root.item.name;
-        font-size: 18px;
+        font-size: Type.sz(18px);
         font-weight: 600;
         color: Palette.text2;
         overflow: elide;
@@ -371,7 +371,7 @@ export component Knob inherits Rectangle {
         width: parent.width / 2 - 9px;
         height: 56px;
         enabled: root.item.name != "";
-        Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: d < 0 ? "−" : "+"; font-size: 28px; color: parent.enabled ? Palette.ink : Palette.over; }
+        Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: d < 0 ? "−" : "+"; font-size: Type.sz(28px); color: parent.enabled ? Palette.ink : Palette.over; }
         clicked => { root.select(); root.turn(d * 10); }
     }
     // Under them, full-size (2026-12-08: the corner chips were too tiny): on the sound's
@@ -405,7 +405,7 @@ export component Knob inherits Rectangle {
             horizontal-alignment: center;
             text: t.label;
             font-family: Type.face;
-            font-size: 13px;
+            font-size: Type.sz(13px);
             font-weight: 600;
             letter-spacing: 1.2px;
             color: !parent.enabled ? Palette.past : (t.on ? Palette.ink : Palette.text2);
@@ -465,7 +465,7 @@ export component PerformTile inherits Rectangle {
         y: 8px;
         width: parent.width - 58px;
         text: root.free ? "–" : root.item.name;
-        font-size: 18px;
+        font-size: Type.sz(18px);
         font-weight: 600;
         color: root.free ? Palette.muted : Palette.text;
         overflow: elide;
@@ -477,7 +477,7 @@ export component PerformTile inherits Rectangle {
         height: root.chip-h;
         vertical-alignment: center;
         text: root.free ? "" : root.item.display;
-        font-size: 24px;
+        font-size: Type.sz(24px);
         overflow: elide;
     }
     // The value as a bar along the bottom.
@@ -530,7 +530,7 @@ export component PerformTile inherits Rectangle {
             height: parent.height - 6px;
             text: root.item.source == "aftertouch" ? "AT" : (root.item.source == "wheel" ? "WHL" : "PED");
             font-family: Type.face;
-            font-size: 16px;
+            font-size: Type.sz(16px);
             font-weight: 700;
             color: Palette.ink;
             vertical-alignment: center;
@@ -634,7 +634,7 @@ export component Keys inherits Rectangle {
             background: Palette.card;
             mpc := Label {
                 text: "MPC KEYS";
-                font-size: 12px;
+                font-size: Type.sz(12px);
             }
         }
     }
@@ -663,7 +663,7 @@ export component Keys inherits Rectangle {
             horizontal-alignment: center;
             text: "C" + (Math.floor((root.lo-note + i) / 12) - 1);
             font-family: Type.face;
-            font-size: min(15px, root.ww * 0.55);
+            font-size: Type.sz(min(15px, root.ww * 0.55));
             font-weight: 700;
             color: parent.held ? Palette.on-lit : Palette.key-ink;
         }
@@ -679,7 +679,7 @@ export component Keys inherits Rectangle {
             horizontal-alignment: center;
             text: "C" + (Math.floor((root.lo-note + i) / 12) - 1);
             font-family: Type.face;
-            font-size: 12px;
+            font-size: Type.sz(12px);
             font-weight: 700;
             color: Palette.label;
         }
@@ -699,6 +699,56 @@ export component Keys inherits Rectangle {
         border-radius: min(Shape.key, root.ww / 8);
         background: self.held ? Palette.now : (self.on && !root.plain ? root.tint.darker(35%) : Palette.black-key);
         opacity: self.on || self.held ? 1 : 0.55;
+    }
+}
+
+// The split glimpse on Perform (ours, 2026-12-13): each keyboard that plays a sound now, small,
+// side by side at one key width so a big keyboard looks bigger, each sound's zone a bar in its
+// colour over the keys. Like the split lights over a stage piano's keys: read at a glance.
+export component Splits inherits Rectangle {
+    in property <[BoardItem]> boards;
+    // The name column grows with the text size, so the name reads in full at every size.
+    property <length> tag: 44px * Type.scale;
+    property <length> gap: 14px;
+    property <int> n: root.boards.length;
+    property <int> total: root.n == 0 ? 1 : root.boards[root.n - 1].before + root.boards[root.n - 1].whites;
+    property <length> kw: min(14px, (root.width - root.n * root.tag - max(0, root.n - 1) * root.gap) / max(1, root.total));
+    // Right-aligned: the boards end where the column ends.
+    property <length> x0: root.width - root.n * root.tag - max(0, root.n - 1) * root.gap - root.total * root.kw;
+    for b[i] in root.boards: Rectangle {
+        x: root.x0 + i * (root.tag + root.gap) + b.before * root.kw;
+        width: root.tag + b.whites * root.kw;
+        height: root.height;
+        Label {
+            x: 0;
+            width: root.tag - 6px;
+            height: parent.height;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+            text: b.label;
+            overflow: elide;
+        }
+        property <length> stride: min(5px, max(3px, (root.height - 20px) / max(1, b.zones.length)));
+        property <length> top: b.zones.length * self.stride + 2px;
+        for z[j] in b.zones: Rectangle {
+            property <int> lo: Math.round(z.from * (b.count - 1));
+            property <int> hi: Math.round(z.to * (b.count - 1));
+            x: root.tag + KeyGeo.left(b.lo, self.lo) * root.kw;
+            y: j * parent.stride;
+            width: max(3px, (KeyGeo.right(b.lo, self.hi) - KeyGeo.left(b.lo, self.lo)) * root.kw - 1px);
+            height: max(2px, parent.stride - 1px);
+            border-radius: 1px;
+            background: z.color;
+        }
+        Keys {
+            x: root.tag;
+            y: parent.top;
+            width: b.whites * root.kw;
+            height: parent.height - parent.top;
+            count: b.count;
+            lo-note: b.lo;
+            plain: true;
+        }
     }
 }
 
@@ -727,7 +777,7 @@ export component RowView inherits Pressable {
         height: parent.height;
         vertical-alignment: center;
         text: root.item.number;
-        font-size: root.large ? 19px : 16px;
+        font-size: Type.sz(root.large ? 19px : 16px);
         color: root.item.current ? Palette.amber-ink : Palette.muted;
     }
     if root.item.kind == 0: Text {
@@ -736,7 +786,7 @@ export component RowView inherits Pressable {
         height: parent.height;
         vertical-alignment: center;
         text: root.item.title;
-        font-size: root.large ? 22px : 19px;
+        font-size: Type.sz(root.large ? 22px : 19px);
         font-weight: 700;
         color: root.item.done ? Palette.past : Palette.text;
         overflow: elide;
@@ -782,7 +832,7 @@ export component RowView inherits Pressable {
         horizontal-alignment: right;
         text: root.item.detail;
         font-weight: 400;
-        font-size: root.large ? 18px : 14px;
+        font-size: Type.sz(root.large ? 18px : 14px);
         color: root.item.done ? Palette.past : Palette.text2;
     }
     // A note: a break or cue as a divider line with its words, a plain line in italics.
@@ -804,7 +854,7 @@ export component RowView inherits Pressable {
             height: parent.height;
             vertical-alignment: center;
             text: (root.item.kind == 1 ? "BREAK" : (root.item.kind == 2 ? "CUE" : "")) + (root.item.kind != 3 && root.item.title != "" ? "  " : "") + root.item.title + (root.item.detail != "" ? "  ·  " + root.item.detail : "");
-            font-size: 14px;
+            font-size: Type.sz(14px);
             color: Palette.text2;
         }
     }
@@ -846,7 +896,7 @@ export component LayerRow inherits Pressable {
         x: 16px;
         y: 10px;
         text: root.number;
-        font-size: 17px;
+        font-size: Type.sz(17px);
         color: root.item.color;
     }
     Text {
@@ -854,7 +904,7 @@ export component LayerRow inherits Pressable {
         y: 8px;
         width: parent.width - 120px;
         text: root.item.name;
-        font-size: 20px;
+        font-size: Type.sz(20px);
         font-weight: 700;
         color: root.item.mute ? Palette.muted : Palette.text;
         overflow: elide;
@@ -864,7 +914,7 @@ export component LayerRow inherits Pressable {
         y: 32px;
         width: parent.width - 120px;
         text: root.item.failed ? "stopped: the plugin failed" : (root.item.loading ? "loading…" : root.item.preset);
-        font-size: 15px;
+        font-size: Type.sz(15px);
         color: root.item.failed ? Palette.red : Palette.text2;
         overflow: elide;
     }
@@ -886,7 +936,7 @@ export component LayerRow inherits Pressable {
         width: 50px;
         horizontal-alignment: right;
         text: root.item.mute ? "MUTE" : root.item.level;
-        font-size: 14px;
+        font-size: Type.sz(14px);
         font-weight: 400;
         color: root.item.mute ? Palette.red : Palette.text2;
     }
@@ -896,7 +946,7 @@ export component LayerRow inherits Pressable {
         width: 50px;
         horizontal-alignment: right;
         text: root.item.transpose;
-        font-size: 14px;
+        font-size: Type.sz(14px);
         font-weight: 400;
         color: Palette.muted;
     }
@@ -907,7 +957,7 @@ export component LayerRow inherits Pressable {
         width: 54px;
         horizontal-alignment: right;
         text: root.item.morphs;
-        font-size: 11px;
+        font-size: Type.sz(11px);
         font-weight: 700;
         color: Palette.edit;
     }
@@ -948,8 +998,8 @@ export component SendFader inherits Rectangle {
     border-color: root.focused ? root.tint : (root.value > 0 ? root.tint.transparentize(50%) : Palette.border);
     TouchArea { clicked => { root.select(); } }
     Icon { x: 16px; y: 16px; width: 28px; height: 28px; stroke: 2.4px; name: root.icon; tint: root.live ? root.tint : Palette.muted; }
-    Text { x: 16px; y: 54px; text: root.name; font-size: 20px; font-weight: 800; color: Palette.text; }
-    Mono { x: 16px; y: 86px; text: root.value == 0 ? "off" : round(root.value * 100) + "%"; font-size: 32px; color: root.value > 0 ? root.tint : Palette.text2; }
+    Text { x: 16px; y: 54px; text: root.name; font-size: Type.sz(20px); font-weight: 800; color: Palette.text; }
+    Mono { x: 16px; y: 86px; text: root.value == 0 ? "off" : round(root.value * 100) + "%"; font-size: Type.sz(32px); color: root.value > 0 ? root.tint : Palette.text2; }
     Rectangle { x: 16px; y: root.height - 40px; width: 10px; height: 10px; border-radius: 5px; background: root.live ? root.tint : Palette.border; }
     Label { x: 34px; y: root.height - 44px; text: root.state; color: root.live ? root.tint : Palette.muted; }
     Rectangle {
@@ -1011,8 +1061,29 @@ export component FxRow inherits Rectangle {
         border-width: root.focused ? 2px : 0;
         border-color: root.tint;
         clicked => { root.select(); }
-        Mono { x: 12px; height: parent.height; vertical-alignment: center; text: root.value; font-size: 26px; color: Palette.text; }
+        Mono { x: 12px; height: parent.height; vertical-alignment: center; text: root.value; font-size: Type.sz(26px); color: Palette.text; }
     }
     Button { x: root.width - 132px; y: 20px; width: 62px; height: 64px; label: "−"; size: 24; clicked => { root.step(-1); } }
     Button { x: root.width - 62px; y: 20px; width: 62px; height: 64px; label: "+"; size: 24; clicked => { root.step(1); } }
+}
+
+// A song whose change is not gapless (Gapless off, or no memory for its own device copies): held
+// notes end at the change. Ours, 2026-12-13 (the player asked to see it on the song's tile). Help on Perform
+// and Play explains it.
+export component NotGapless inherits Rectangle {
+    height: t.preferred-height + 4px;
+    width: t.preferred-width + 10px;
+    border-radius: Shape.key;
+    border-width: 1px;
+    border-color: Palette.amber-ink;
+    t := Text {
+        text: "CUT";
+        font-family: Type.face;
+        font-size: Type.sz(12px);
+        font-weight: 700;
+        letter-spacing: 1px;
+        color: Palette.amber-ink;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+    }
 }

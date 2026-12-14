@@ -41,7 +41,7 @@ save_mode: auto writes them two seconds later like a screen edit; manual waits f
 refuses save and preset writes, and drops a song's edits once the set moves to another song. goto moves the whole MPC to another step (what the \
 keybed plays changes), so ask before using it while the player may be playing. set_plugin cannot be undone.\n\
 Beyond the sounds: set_arp (arpeggiator, list_arp_patterns), set_scale_lock (wrong keys play scale or chord notes), set_morph (wheel, aftertouch, pedal or Q-Link sweeps), set_perform_knob (what the Perform \
-Q-Links turn), set_step (scenes I/II, which step's sounds play), set_song (transpose, timing, swing), MIDI out layers (add_midi_out, set_midi_out), \
+Q-Links turn), set_step (scenes I/II, which step's sounds play), set_song (transpose, timing, swing, gapless), MIDI out layers (add_midi_out, set_midi_out), \
 midi_status/set_midi/set_patch (device roles, Follow PC and its program-change table), list_device_sounds/pick_device_sound (a device's pianos and samples), \
 set_settings (master EQ, limiter, line in, clock, scenes), add_song (NEW or JAM after the song playing), \
 set_parts (sequencer parts from a MIDI file), set_pads (library samples on pads) and setups (list_setups, save_setup, restore_setup: the whole setup on the SD card). play_scene, set_settings and the MIDI table act on the whole MPC: say what you change.";
@@ -375,8 +375,8 @@ or catch (listens until it locks, then holds it); later steps inherit it; get_st
         ),
         t(
             "set_song",
-            "The current song's transpose (-12..12 semitones, every sound), timing (free: arps start on the keys; grid: they follow the bar) and swing (50 straight .. 75).",
-            schema(props(vec![("transpose", int("Semitones.")), ("timing", json!({ "type": "string", "enum": ["free", "grid"] })), ("swing", num("50..75."))]), &[]),
+            "The current song's transpose (-12..12 semitones, every sound), timing (free: arps start on the keys; grid: they follow the bar), swing (50 straight .. 75) and gapless (true, the default: notes held over a song change ring on with the old sound, a device sound (piano, organ, synth) on a second instance; false: the song shares the device instances with its neighbours and a change to or from it ends the held notes).",
+            schema(props(vec![("transpose", int("Semitones.")), ("timing", json!({ "type": "string", "enum": ["free", "grid"] })), ("swing", num("50..75.")), ("gapless", json!({ "type": "boolean", "description": "Held notes ring on over a song change." }))]), &[]),
             true,
         ),
         t(
@@ -656,7 +656,7 @@ pub fn question(name: &str, args: &Value, read_only: bool) -> Result<Value, Stri
             q
         }
         "set_step" => pass("set_step", &["scene_ii", "play_scene", "own", "same_as", "tempo"]),
-        "set_song" => pass("set_song", &["transpose", "timing", "swing"]),
+        "set_song" => pass("set_song", &["transpose", "timing", "swing", "gapless"]),
         "set_perform_knob" => pass("set_perform_knob", &["knob", "layer", "param", "name", "keep"]),
         "add_midi_out" => json!({ "ask": "add_midi_out" }),
         "set_midi_out" => pass("set_midi_out", &["layer", "settings"]),

@@ -85,13 +85,13 @@ export component EngineSheet inherits Rectangle {
     TouchArea { mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none; }
 
     Label { x: 24px; y: 18px; text: "MIXER  ·  ENGINE"; color: Palette.amber-ink; }
-    Text { x: 24px; y: 36px; text: "Engine"; font-size: 30px; font-weight: 800; color: Palette.text; }
+    Text { x: 24px; y: 36px; text: "Engine"; font-size: Type.sz(30px); font-weight: 800; color: Palette.text; }
     Text {
         x: 200px;
         y: 30px;
         width: 880px;
         text: root.summary == "" ? "Waiting for the engine…" : root.summary;
-        font-size: 17px;
+        font-size: Type.sz(17px);
         color: Palette.text;
         overflow: elide;
     }
@@ -100,7 +100,7 @@ export component EngineSheet inherits Rectangle {
         y: 54px;
         width: 880px;
         text: root.memory;
-        font-size: 15px;
+        font-size: Type.sz(15px);
         color: root.memory-low ? Palette.orange : Palette.text2;
         overflow: elide;
     }
@@ -124,12 +124,12 @@ export component EngineSheet inherits Rectangle {
         background: Palette.card;
         border-width: 1px;
         border-color: c.worst-pct > 100 ? Palette.red : Palette.border;
-        Mono { x: 12px; y: 8px; text: c.name; font-size: 17px; color: Palette.text; }
-        Text { x: 90px; y: 10px; width: 180px; text: c.hosts; font-size: 14px; color: Palette.text2; overflow: elide; }
-        Text { x: 280px; y: 10px; width: 106px; horizontal-alignment: right; text: c.use; font-size: 14px; color: Palette.text2; }
+        Mono { x: 12px; y: 8px; text: c.name; font-size: Type.sz(17px); color: Palette.text; }
+        Text { x: 90px; y: 10px; width: 180px; text: c.hosts; font-size: Type.sz(14px); color: Palette.text2; overflow: elide; }
+        Text { x: 280px; y: 10px; width: 106px; horizontal-alignment: right; text: c.use; font-size: Type.sz(14px); color: Palette.text2; }
         TimeBar { x: 12px; y: 42px; width: 230px; now: c.now-pct; worst: c.worst-pct; }
-        Mono { x: 252px; y: 36px; width: 60px; horizontal-alignment: right; text: c.now; font-size: 17px; color: c.now-pct > 100 ? Palette.red : Palette.text; }
-        Mono { x: 318px; y: 36px; width: 68px; horizontal-alignment: right; text: c.worst; font-size: 17px; color: c.worst-pct > 100 ? Palette.red : Palette.text2; }
+        Mono { x: 252px; y: 36px; width: 60px; horizontal-alignment: right; text: c.now; font-size: Type.sz(17px); color: c.now-pct > 100 ? Palette.red : Palette.text; }
+        Mono { x: 318px; y: 36px; width: 68px; horizontal-alignment: right; text: c.worst; font-size: Type.sz(17px); color: c.worst-pct > 100 ? Palette.red : Palette.text2; }
     }
 
     // ---------------------------------------------------------------- hosts
@@ -171,21 +171,21 @@ export component EngineSheet inherits Rectangle {
             border-radius: 5px;
             background: r.playing ? Palette.green : Palette.faint;
         }
-        Text { x: 24px; width: 270px; height: parent.height; vertical-alignment: center; text: r.name; font-size: 17px; font-weight: 700; color: r.playing ? Palette.text : Palette.text2; overflow: elide; }
-        Mono { x: 292px; width: 70px; height: parent.height; vertical-alignment: center; text: r.core; font-size: 15px; color: Palette.text2; }
+        Text { x: 24px; width: 270px; height: parent.height; vertical-alignment: center; text: r.name; font-size: Type.sz(17px); font-weight: 700; color: r.playing ? Palette.text : Palette.text2; overflow: elide; }
+        Mono { x: 292px; width: 70px; height: parent.height; vertical-alignment: center; text: r.core; font-size: Type.sz(15px); color: Palette.text2; }
         TimeBar { x: 372px; y: (parent.height - 14px) / 2; width: 250px; now: r.now-pct; worst: r.worst-pct; }
-        Mono { x: 632px; width: 70px; height: parent.height; vertical-alignment: center; horizontal-alignment: right; text: r.now; font-size: 17px; color: r.now-pct > 100 ? Palette.red : r.now-pct >= 80 ? Palette.orange : Palette.text; }
-        Mono { x: 702px; width: 80px; height: parent.height; vertical-alignment: center; horizontal-alignment: right; text: r.worst; font-size: 17px; color: r.worst-pct > 100 ? Palette.red : r.worst-pct >= 80 ? Palette.orange : Palette.text2; }
-        Mono { x: 782px; width: 70px; height: parent.height; vertical-alignment: center; horizontal-alignment: right; text: r.p99; font-size: 15px; color: Palette.text2; }
-        Mono { x: 862px; width: 140px; height: parent.height; vertical-alignment: center; horizontal-alignment: right; text: r.late; font-size: 15px; color: r.late-warn ? Palette.red : Palette.text2; overflow: elide; }
-        Mono { x: 1002px; width: 90px; height: parent.height; vertical-alignment: center; horizontal-alignment: right; text: r.mem; font-size: 15px; color: Palette.text2; }
-        Mono { x: 1092px; width: 70px; height: parent.height; vertical-alignment: center; horizontal-alignment: right; text: r.faults; font-size: 15px; color: r.faults-warn ? Palette.orange : Palette.text2; }
+        Mono { x: 632px; width: 70px; height: parent.height; vertical-alignment: center; horizontal-alignment: right; text: r.now; font-size: Type.sz(17px); color: r.now-pct > 100 ? Palette.red : r.now-pct >= 80 ? Palette.orange : Palette.text; }
+        Mono { x: 702px; width: 80px; height: parent.height; vertical-alignment: center; horizontal-alignment: right; text: r.worst; font-size: Type.sz(17px); color: r.worst-pct > 100 ? Palette.red : r.worst-pct >= 80 ? Palette.orange : Palette.text2; }
+        Mono { x: 782px; width: 70px; height: parent.height; vertical-alignment: center; horizontal-alignment: right; text: r.p99; font-size: Type.sz(15px); color: Palette.text2; }
+        Mono { x: 862px; width: 140px; height: parent.height; vertical-alignment: center; horizontal-alignment: right; text: r.late; font-size: Type.sz(15px); color: r.late-warn ? Palette.red : Palette.text2; overflow: elide; }
+        Mono { x: 1002px; width: 90px; height: parent.height; vertical-alignment: center; horizontal-alignment: right; text: r.mem; font-size: Type.sz(15px); color: Palette.text2; }
+        Mono { x: 1092px; width: 70px; height: parent.height; vertical-alignment: center; horizontal-alignment: right; text: r.faults; font-size: Type.sz(15px); color: r.faults-warn ? Palette.orange : Palette.text2; }
     }
     if root.hosts.length == 0 && root.summary != "": Text {
         x: 24px;
         y: root.row-y;
         text: "No plugin hosts running.";
-        font-size: 17px;
+        font-size: Type.sz(17px);
         color: Palette.text2;
     }
     if root.pages > 1: Button {
@@ -203,7 +203,7 @@ export component EngineSheet inherits Rectangle {
         width: 64px;
         horizontal-alignment: center;
         text: (root.page + 1) + "/" + root.pages;
-        font-size: 14px;
+        font-size: Type.sz(14px);
     }
     if root.pages > 1: Button {
         x: 1192px;

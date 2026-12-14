@@ -37,11 +37,16 @@ impl Brain {
         self.devtab.host(&self.paths.plugins, plugin)
     }
 
+    /// `plugin` is an effect, not an instrument: the FX rack plugin or an installed effect.
+    pub(super) fn is_light(&self, plugin: &str) -> bool {
+        self.devtab.rack_name() == Some(plugin) || self.effects.iter().any(|e| e == plugin)
+    }
+
     pub(super) fn assign(&mut self, h: &mut dyn Hosts, s: usize, plugin: &str, state: &PluginState) {
         self.tempo_told.remove(&s);
         self.rotary_param.remove(&s);
         let (path, env) = self.host_of(plugin);
-        h.assign_with(s, &path, state, &env);
+        h.assign_as(s, &path, state, &env, self.is_light(plugin));
     }
 
     /// Starts one more device of `plugin` on a free slot; its index.
@@ -77,16 +82,31 @@ impl Brain {
         s != NO_SLOT && self.used[s] && self.device_slot.contains(&s)
     }
 
-    /// A device for a new layer of `plugin` on a step whose layers are `taken`: the first one of
-    /// that kind the step does not use yet, or a new one. Ok(None): the plugin is no device.
-    /// A new device starts with `state`, the sound it is wanted for.
-    pub(super) fn free_device(&mut self, plugin: &str, state: &PluginState, taken: &[Layer], h: &mut dyn Hosts) -> Result<Option<u8>, String> {
+    /// A device for a new layer of `plugin` of song `song` on a step whose layers are `taken`:
+    /// the first one of that kind the step does not use yet, or a new one. Ok(None): the
+    /// plugin is no device. A new device starts with `state`, the sound it is wanted for.
+    /// A gapless song keeps off the devices its gapless neighbours play (`gapless`): a second
+    /// instance when there is the memory for one without letting a song go, else it shares.
+    pub(super) fn free_device(&mut self, plugin: &str, state: &PluginState, taken: &[Layer], song: &str, h: &mut dyn Hosts) -> Result<Option<u8>, String> {
         if self.devtab.kind(plugin).is_none() || !self.plugins.iter().any(|p| p == plugin) {
             return Ok(None);
         }
-        let free = (0..self.devices.len()).find(|&d| self.devices[d] == plugin && !taken.iter().any(|l| l.device == Some(d as u8)));
-        match free {
-            Some(d) => Ok(Some(d as u8)),
+        let avoid = self.neighbour_devices(song);
+        let of_kind: Vec<usize> = (0..self.devices.len()).filter(|&d| self.devices[d] == plugin && !taken.iter().any(|l| l.device == Some(d as u8))).collect();
+        if let Some(&d) = of_kind.iter().find(|&&d| !avoid.contains(&(d as u8))) {
+            return Ok(Some(d as u8));
+        }
+        match of_kind.first() {
+            Some(&shared) => {
+                if self.room_for(plugin, h) {
+                    if let Ok(d) = self.new_device_with(plugin, state, h) {
+                        return Ok(Some(d));
+                    }
+                }
+                eprintln!("lived: gapless: no room for another {}, {song} shares it with the song beside it", sounds::short_name(plugin));
+                self.gapless_shared.insert(song.to_string());
+                Ok(Some(shared as u8))
+            }
             None => self.new_device_with(plugin, state, h).map(Some),
         }
     }

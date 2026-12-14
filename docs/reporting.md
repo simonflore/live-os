@@ -1,7 +1,7 @@
 # Crash reports and feedback
 
-Status: 2026-12-10. Built and tested on the Mac (hardware-free tests, screenshots). Not on the unit
-yet, and no report has reached Sentry yet. The Sentry project `live-os` exists (10 Dec 20:35 UTC).
+Status: 2026-12-10, checked 2026-12-14. Built and tested on the Mac (hardware-free tests,
+screenshots); on the unit since 2026-12-10, and feedback from it reached Sentry that evening. The Sentry project `live-os` exists (10 Dec 20:35 UTC).
 
 Testers' units tell us when something crashes, and testers can type feedback in Settings and send
 it. Both go to one Sentry project when the unit is on Wi-Fi.

@@ -354,3 +354,64 @@ fn a_plugin_question_aimed_at_a_midi_out_layer_says_it_is_one() {
         assert!(e.contains("MIDI out layer") && e.contains("no plugin parameters"), "{what}: {e}");
     }
 }
+
+#[test]
+fn a_restored_step_keeps_its_numbers_in_range() {
+    // RestoreStep is an undo-internal ask, but any socket client can send it: what it stores is
+    // brought into range like the screen's own edits (review 10 Dec, round two).
+    use rig::sounds::{Layer, Morph, MorphOn, MorphSource, StepFx};
+    let (_d, mut b, mut h, mut o) = started("review-restore-step-range");
+    let mut r = Remote::new();
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Piano".into() });
+    let plugin = here(&mut r, &mut b, &mut h, &mut o)["sounds"][0]["plugin"].as_str().unwrap().to_string();
+    let mut l = Layer::new(&plugin);
+    l.level_db = 99.0;
+    l.sends = [f32::NAN, 2.0];
+    l.rack_sends = vec![f32::INFINITY, -1.0, 0.5];
+    l.morphs = vec![
+        Morph { source: MorphSource::Knob(1), on: MorphOn::Sound, param: 0, from: f32::NAN, to: 0.5 },
+        Morph { source: MorphSource::Knob(1), on: MorphOn::Sound, param: 1, from: -3.0, to: 7.0 },
+        Morph { source: MorphSource::Knob(1), on: MorphOn::Sound, param: -4, from: 0.1, to: 0.9 },
+    ];
+    let fx = StepFx {
+        bus_db: vec![f32::NAN, 50.0],
+        morphs: vec![Morph { source: MorphSource::Knob(2), on: MorphOn::Rack(0), param: 2, from: 0.0, to: f32::INFINITY }],
+        ..StepFx::default()
+    };
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::RestoreStep { own: true, layers: vec![l], scene_ii: false, fx });
+    let s = here(&mut r, &mut b, &mut h, &mut o);
+    let snd = &s["sounds"][0];
+    assert_eq!(snd["level_db"], 12.0, "{snd}");
+    assert_eq!(snd["reverb_send"], 0.0, "{snd}");
+    assert_eq!(snd["delay_send"], 1.0, "{snd}");
+    assert_eq!(snd["rack_sends"], serde_json::json!([0.0, 0.0, 0.5]), "{snd}");
+    let morphs = snd["morphs"].as_array().unwrap();
+    assert_eq!(morphs.len(), 1, "a morph with a number that is not finite, or no parameter, goes: {snd}");
+    assert_eq!((morphs[0]["from"].as_f64(), morphs[0]["to"].as_f64()), (Some(0.0), Some(1.0)), "{snd}");
+    assert_eq!(s["rack_morphs"], serde_json::json!([]), "{s}");
+    // What is saved holds no return level out of range.
+    b.command(Cmd::Save, &mut h, &mut o);
+    let saved = std::fs::read_dir(_d.join("sounds")).unwrap().filter_map(|e| std::fs::read_to_string(e.unwrap().path()).ok()).find(|t| t.contains("bus_db")).expect("a saved song with return levels");
+    let j: Value = serde_json::from_str(&saved).unwrap();
+    let step = j["steps"].as_object().unwrap().values().next().unwrap();
+    assert_eq!(step["fx"]["bus_db"], serde_json::json!([0.0, 6.0]), "{step}");
+}
+
+#[test]
+fn a_preset_name_notes_and_tags_have_a_size_limit() {
+    let (_d, mut b, mut h, mut o) = started("review-preset-sizes");
+    let mut r = Remote::new();
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::AddSound { plugin: "Piano".into() });
+    let save = |name: String, notes: Option<String>, tags: Option<Vec<String>>| Ask::SavePreset { kind: "sound".into(), name, layer: Some(0), notes, tags, replace: false, layers: None };
+    let e = r.answer(&mut b, save("x".repeat(65), None, None), &mut h, &mut o).unwrap_err();
+    assert!(e.contains("at most 64"), "{e}");
+    let e = r.answer(&mut b, save("Warm".into(), Some("n".repeat(4001)), None), &mut h, &mut o).unwrap_err();
+    assert!(e.contains("notes"), "{e}");
+    let e = r.answer(&mut b, save("Warm".into(), None, Some(vec!["".into()])), &mut h, &mut o).unwrap_err();
+    assert!(e.contains("tag"), "{e}");
+    let e = r.answer(&mut b, save("Warm".into(), None, Some((0..33).map(|i| format!("t{i}")).collect())), &mut h, &mut o).unwrap_err();
+    assert!(e.contains("32 tags"), "{e}");
+    ask(&mut r, &mut b, &mut h, &mut o, save("Warm".into(), Some("soft".into()), Some(vec!["keys".into()])));
+    let e = r.answer(&mut b, Ask::EditPreset { kind: "sound".into(), name: "Warm".into(), new_name: Some("y".repeat(65)), notes: None, tags: None, layer: None, settings: None }, &mut h, &mut o).unwrap_err();
+    assert!(e.contains("at most 64"), "{e}");
+}
