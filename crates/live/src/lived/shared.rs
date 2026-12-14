@@ -94,7 +94,7 @@ impl Shared {
             at!((*p).to_render).write(Ring::new(ToRender::Current(0)));
             at!((*p).from_render).write(Ring::new(FromRender::Next));
             at!((*p).meters).write(Meters::new());
-            at!((*p).leds).write(Ring::new(Led::Button { note: 0, value: 0 }));
+            at!((*p).leds).write(Ring::new(Led::Pad { index: 0, rgb: [0; 3] }));
             for i in 0..MAX_PORTS {
                 at!((*p).progs[i]).write(Ring::new(([0; 3], 0)));
             }

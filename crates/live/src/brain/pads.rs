@@ -332,9 +332,9 @@ impl Brain {
             o.led(Led::Pad { index: i, rgb });
         }
         for (b, button) in [Button::BankA, Button::BankB, Button::BankC, Button::BankD].into_iter().enumerate() {
-            o.led(Led::Button { note: button.note(), value: if self.note_bank as usize % 4 == b { 3 } else { 1 } });
+            o.led(Led::Button { button, value: if self.note_bank as usize % 4 == b { 3 } else { 1 } });
         }
-        o.led(Led::Button { note: Button::KeyRanges.note(), value: if self.learning.is_some() { 3 } else { 1 } });
+        o.led(Led::Button { button: Button::KeyRanges, value: if self.learning.is_some() { 3 } else { 1 } });
         self.button_lights(o);
     }
 

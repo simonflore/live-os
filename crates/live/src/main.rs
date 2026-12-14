@@ -72,45 +72,45 @@ use shared::*;
 use engine_link::*;
 use live::combos::EXIT_SAFE_MODE;
 
-/// The MPC keybed's channel on the surface port (16; `engine::controls`): pads playing notes come on it too.
-const KEYBED_CH: u8 = 0x0F;
+/// The channel the MPC's keys play on behind the decoder (`engine::controls::KEYS_CHANNEL`):
+/// pads playing notes come on it too.
+const KEYBED_CH: u8 = engine::controls::KEYS_CHANNEL;
 const SAMPLE_RATE: u32 = 44100;
-const MIDI_CPU: usize = 3;
+/// This model's profile (`common::device`): its control map, keys, cores and outputs.
+fn profile() -> &'static common::device::Profile {
+    common::device::Profile::here()
+}
+
+// Which core does what is the model's `CpuPlan`. On the Key 37 G2's RK3588S (Seen, 2026-12-13):
+// the engine on 7; the instrument hosts on the other big ones (Cortex-A76, 2.4 GHz), 4-6. Cores
+// 0-3 are little Cortex-A55s at 1.8 GHz: a device synth that took ~77% of a block on core 5
+// took 126% on core 2 and was late nearly every block. Core 1 also runs the audio DMA's
+// interrupt thread (fea10000.dma-controller, /proc/irq/34; PREEMPT_RT, FIFO 50, below the
+// hosts' 75): hosts there starved it and the codec write failed within seconds. 0 stays for the
+// screen, the brain and the system, 3 for MIDI and the keybed's USB. `Profile::problems` holds
+// every plan to these rules.
 const MIDI_PRIO: i32 = 70;
-const ENGINE_CPU: usize = 7;
 const ENGINE_PRIO: i32 = 80;
-/// The plugin hosts' cores: the big ones (Cortex-A76, 2.4 GHz) beside the engine's. Cores 0-3 are
-/// little Cortex-A55s at 1.8 GHz: seen 2026-12-13, a device synth that took ~77% of a block on
-/// core 5 took 126% on core 2 and was late nearly every block. Core 1 also runs the audio DMA's
-/// interrupt thread (PREEMPT_RT, FIFO 50, below the hosts' 75): hosts there starved it and the
-/// codec write failed within seconds. 0 stays for the screen, the brain and the system, 3 for
-/// MIDI and the keybed's USB, 7 for the engine.
-const HOST_CPUS: [usize; 3] = [4, 5, 6];
-/// The core of the audio DMA's interrupt (fea10000.dma-controller, /proc/irq/34).
-const AUDIO_IRQ_CPU: usize = 1;
-const _: () = {
-    let mut i = 0;
-    while i < HOST_CPUS.len() {
-        assert!(HOST_CPUS[i] != 0 && HOST_CPUS[i] != AUDIO_IRQ_CPU && HOST_CPUS[i] != MIDI_CPU && HOST_CPUS[i] != ENGINE_CPU);
-        i += 1;
-    }
-};
 const HOST_PRIO: i32 = 75;
+
 /// The light hosts' core: effects (FX racks, sounds' own chains, effect plugins) run beside the
 /// engine, below its priority, in the time it waits for the codec; the big host cores are the
 /// instruments'. Seen 2026-12-13: effect hosts took about a fifth of the host cores' time.
-const LIGHT_CPU: usize = ENGINE_CPU;
-/// Where a light host goes when the engine's core gets too busy (`stats::Balancer`): a little
-/// core nothing else real-time runs on. Effects are light enough for its 1.6x slower blocks.
-const LIGHT_SPARE_CPU: usize = 2;
-const _: () = assert!(LIGHT_SPARE_CPU != 0 && LIGHT_SPARE_CPU != AUDIO_IRQ_CPU && LIGHT_SPARE_CPU != MIDI_CPU);
+/// When the engine's core gets too busy (`stats::Balancer`) one moves to the plan's
+/// `light_spare`, a little core nothing else real-time runs on; effects are light enough for
+/// its 1.6x slower blocks.
+fn light_cpus() -> (usize, usize) {
+    let c = profile().cpus;
+    (c.engine, c.light_spare)
+}
 
 /// The core a slot's host starts on: an instrument on a big host core, an effect beside the engine.
 fn host_cpu(slot: usize, light: bool) -> usize {
+    let c = profile().cpus;
     if light {
-        LIGHT_CPU
+        c.engine
     } else {
-        HOST_CPUS[slot % HOST_CPUS.len()]
+        c.hosts[slot % c.hosts.len()]
     }
 }
 /// The pads' Warp worker (`engine::warp`): on the plugins' big cores, below them and the audio,
@@ -161,6 +161,8 @@ type ClockRing = Ring<(u8, u64), 512>;
 type TimedRing = Ring<live::din::TimedMsg, 256>;
 
 fn main() -> ExitCode {
+    // The device profile is read once, here, before any real-time thread asks for it.
+    let _ = profile();
     let mut argv: Vec<String> = std::env::args().skip(1).collect();
     // `lived --brain <engine folder> <the engine's arguments>`: the brain's process, started by the engine.
     let brain_of = (argv.first().map(String::as_str) == Some("--brain") && argv.len() >= 2).then(|| {
@@ -236,8 +238,8 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
 
     // On the Key 37 a surface that does not open ends the run (superd starts it again). On a
     // model nobody has tried, Live OS plays on without it: touch, USB and DIN keyboards still work.
-    let model = common::device::Model::read();
-    if let Some(note) = model.untested_note() {
+    eprintln!("lived: device profile {}", profile().id);
+    if let Some(note) = common::device::Profile::untested_note_here() {
         eprintln!("lived: {note}");
     }
     fn optional<T>(r: Result<T, String>, tested: bool) -> Result<Option<T>, String> {
@@ -250,7 +252,7 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
             Err(e) => Err(e),
         }
     }
-    let tested = model.tested();
+    let tested = profile().tested();
     // On the Key 37 a port may still be appearing, so it is waited for (`START_WAIT`). On another
     // model a port that is not there now is most likely never there: one try, so a missing
     // surface doesn't eat superd's startup limit (45 s) over four ports and end in safe mode.
@@ -268,7 +270,7 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
         let both = open_port(dev, tested, MidiOut::open).and_then(|p| Ok((p, open_port(&private_of(dev), tested, MidiOut::open)?)));
         let opened = optional(both, tested)?;
         if let Some((mut public, private)) = opened {
-            for w in engine::surface::STARTUP {
+            for w in profile().surface.startup {
                 public.send(w).map_err(|e| format!("{dev}: {e}"))?;
                 std::thread::sleep(Duration::from_millis(3));
             }
@@ -365,7 +367,7 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
                     if now >= stats_at {
                         stats::publish(&m, &slots, block, sh, &mut bufs);
                         // Hosts without a core (no real-time) are left alone.
-                        balancer.tick(&mut m, &slots, sh, &HOST_CPUS, (LIGHT_CPU, LIGHT_SPARE_CPU), now);
+                        balancer.tick(&mut m, &slots, sh, profile().cpus.hosts, light_cpus(), now);
                         stats_at = now + stats::STATS_EVERY;
                     }
                 }
@@ -463,7 +465,7 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
             .name("warp".into())
             .spawn(move || {
                 if rt_on {
-                    rt::helper("lived warp", &HOST_CPUS, WARP_PRIO);
+                    rt::helper("lived warp", profile().cpus.hosts, WARP_PRIO);
                 }
                 let mut w = engine::warp::Worker::new(lanes, SAMPLE_RATE as f32);
                 loop {
@@ -479,11 +481,11 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
     let mut volume_told = false;
     let mut held_told = 0u64;
     let _ = MAX_EVENTS;
-    leds.push(Led::Button { note: Button::Erase.note(), value: 3 });
-    leds.push(Led::Button { note: Button::Plus.note(), value: 3 });
+    leds.push(Led::Button { button: Button::Erase, value: 3 });
+    leds.push(Led::Button { button: Button::Plus, value: 3 });
 
     let rt_status = args.rt.then(|| {
-        let st = rt::setup("lived", Some(ENGINE_CPU), ENGINE_PRIO);
+        let st = rt::setup("lived", Some(profile().cpus.engine), ENGINE_PRIO);
         rt::flush_to_zero();
         st
     });
@@ -502,7 +504,11 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
     };
     let mut playback = match &args.alsa_out {
         None => None,
-        Some(dev) => Some(Playback::open(dev, block, args.periods)?),
+        Some(dev) => {
+            let mut p = Playback::open(dev, block, args.periods)?;
+            p.set_main(profile().audio.main_out as usize);
+            Some(p)
+        }
     };
     for (dev, port) in midi_ports {
         let (ring, rt_on) = (inputs.producer(), args.rt);

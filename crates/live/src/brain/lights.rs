@@ -45,9 +45,9 @@ impl Brain {
         }
         for (b, button) in [Button::BankA, Button::BankB, Button::BankC, Button::BankD].into_iter().enumerate() {
             let value = if b * 8 >= self.sections.len() { 0 } else if b == bank { 3 } else { 1 };
-            o.led(Led::Button { note: button.note(), value });
+            o.led(Led::Button { button, value });
         }
-        o.led(Led::Button { note: Button::KeyRanges.note(), value: if self.learning.is_some() { 3 } else { 1 } });
+        o.led(Led::Button { button: Button::KeyRanges, value: if self.learning.is_some() { 3 } else { 1 } });
         self.button_lights(o);
     }
 
@@ -81,12 +81,12 @@ impl Brain {
             (Button::Latch, self.arp_lamps().1),
             (Button::Levels16, self.midi.keybed_aux()),
         ] {
-            o.led(Led::Button { note: button.note(), value: if on { 3 } else { 1 } });
+            o.led(Led::Button { button, value: if on { 3 } else { 1 } });
         }
         // The octave buttons as on the MPC: off when the keybed is home, brighter per octave moved.
         let far = |o: i8| o.unsigned_abs().min(3);
-        o.led(Led::Button { note: Button::OctDown.note(), value: if self.keybed_oct < 0 { far(self.keybed_oct) } else { 0 } });
-        o.led(Led::Button { note: Button::OctUp.note(), value: if self.keybed_oct > 0 { far(self.keybed_oct) } else { 0 } });
+        o.led(Led::Button { button: Button::OctDown, value: if self.keybed_oct < 0 { far(self.keybed_oct) } else { 0 } });
+        o.led(Led::Button { button: Button::OctUp, value: if self.keybed_oct > 0 { far(self.keybed_oct) } else { 0 } });
     }
 
     /// On stage, pads 1-16 are the song's steps: the step playing bright, the others dim in the
@@ -105,9 +105,9 @@ impl Brain {
             o.led(Led::Pad { index: i as u8, rgb });
         }
         for button in [Button::BankA, Button::BankB, Button::BankC, Button::BankD] {
-            o.led(Led::Button { note: button.note(), value: 0 });
+            o.led(Led::Button { button, value: 0 });
         }
-        o.led(Led::Button { note: Button::KeyRanges.note(), value: 0 });
+        o.led(Led::Button { button: Button::KeyRanges, value: 0 });
         self.button_lights(o);
     }
 }

@@ -1048,7 +1048,7 @@ fn run(args: &[String]) -> i32 {
     };
     ui::help::wire(&app);
     ui::wire_typed_cmds(&app);
-    app.set_model_note(common::device::Model::read().untested_note().unwrap_or_default().into());
+    app.set_model_note(common::device::Profile::untested_note_here().unwrap_or_default().into());
     #[cfg(not(target_os = "linux"))]
     {
         use slint::ComponentHandle;
@@ -1337,9 +1337,11 @@ fn run(args: &[String]) -> i32 {
     // Touch: our own evdev reader unless Slint's libinput input is built in.
     #[cfg(target_os = "linux")]
     if !cfg!(feature = "libinput") {
-        // MPC_UI_TOUCH, else the touch file (docs/OTHER-MODELS.md), else as the panel sits.
+        // MPC_UI_TOUCH, else the touch file (docs/OTHER-MODELS.md), else the model's profile
+        // (`common::device::Screen::touch`), else as the panel sits.
         let landscape = std::env::var("SLINT_KMS_ROTATION").is_ok_and(|r| r == "0");
-        let set = std::env::var("MPC_UI_TOUCH").ok().or_else(|| std::fs::read_to_string(ui::TOUCH_FILE).ok().map(|s| s.trim().to_string()));
+        let model_touch = Some(common::device::Profile::here().screen.touch).filter(|t| !t.is_empty()).map(str::to_string);
+        let set = std::env::var("MPC_UI_TOUCH").ok().or_else(|| std::fs::read_to_string(ui::TOUCH_FILE).ok().map(|s| s.trim().to_string())).or(model_touch);
         let orient = match set {
             Some(v) => ui::touch::Orient::parse(&v).unwrap_or_else(|| {
                 eprintln!("mpc-ui: touch orientation '{v}' not understood (swap, flipx, flipy, landscape); using the default");

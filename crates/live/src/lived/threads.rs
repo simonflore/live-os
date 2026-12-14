@@ -107,7 +107,7 @@ pub(super) fn reopen<T>(dev: &str, within: Duration, open: impl Fn(&str) -> Resu
 /// port repeats every button as a transport CC.
 pub(super) fn midi_thread(dev: String, mut port: MidiIn, ring: Arc<Ring<Event, 1024>>, rt_on: bool, mut unmapped: u32) {
     if rt_on {
-        rt::setup("lived-midi", Some(MIDI_CPU), MIDI_PRIO);
+        rt::setup("lived-midi", Some(profile().cpus.midi), MIDI_PRIO);
     }
     let mut parser = Parser::default();
     let mut buf = [0u8; 256];
@@ -132,7 +132,7 @@ pub(super) fn midi_thread(dev: String, mut port: MidiIn, ring: Arc<Ring<Event, 1
         };
         for &b in &buf[..n] {
             let Some(m) = parser.push(b) else { continue };
-            match decode(m) {
+            match decode(profile().surface, m) {
                 Some(e) => {
                     ring.push(e);
                 }
@@ -188,9 +188,11 @@ pub(super) fn private_of(public: &str) -> String {
 }
 
 pub(super) fn surface_out_thread(dev: String, mut public: MidiOut, mut private: MidiOut, leds: &'static LedRing) {
-    let mut state = Leds::new();
+    let surface = profile().surface;
+    let mut state = Leds::new(surface);
     let mut bytes = Vec::with_capacity(16);
-    let mut next_hb = Instant::now() + engine::surface::HEARTBEAT_EVERY;
+    let every = engine::surface::heartbeat_every(surface);
+    let mut next_hb = Instant::now() + every;
     loop {
         while let Some(led) = leds.pop() {
             bytes.clear();
@@ -204,14 +206,14 @@ pub(super) fn surface_out_thread(dev: String, mut public: MidiOut, mut private: 
             }
         }
         if Instant::now() >= next_hb {
-            if let Err(e) = public.send(engine::surface::HEARTBEAT) {
+            if let Err(e) = public.send(surface.heartbeat) {
                 // Without the heartbeat the surface stops; open both ports again.
                 eprintln!("lived: {dev}: heartbeat: {e}: opening it again");
                 public = reopen(&dev, Duration::MAX, MidiOut::open).expect("retries for ever");
                 private = reopen(&private_of(&dev), Duration::MAX, MidiOut::open).expect("retries for ever");
-                state = Leds::new();
+                state = Leds::new(surface);
             }
-            next_hb += engine::surface::HEARTBEAT_EVERY;
+            next_hb += every;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -376,7 +378,7 @@ pub(super) fn ports_thread(skip: Vec<u32>, t: PortThreads) {
 /// `src` until it is unplugged, stalls for two seconds, or fails, then looks again.
 pub(super) fn usb_audio_thread(skip: Vec<u32>, src: Arc<UsbIn>, status: Arc<Mutex<live::usbaudio::Status>>, rt_on: bool) {
     if rt_on {
-        rt::setup("lived-usbaudio", Some(MIDI_CPU), MIDI_PRIO - 5);
+        rt::setup("lived-usbaudio", Some(profile().cpus.midi), MIDI_PRIO - 5);
     }
     let mut failed: Option<String> = None;
     let mut buf = Vec::with_capacity(8192);
@@ -503,7 +505,7 @@ pub(super) fn usb_out_thread(out: Arc<UsbOut>) {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn port_in_thread(id: u8, name: String, mut port: MidiIn, ring: Arc<Ring<[u8; 3], 256>>, alive: Arc<[[AtomicBool; 2]; MAX_PORTS]>, table: Arc<Mutex<PortTable>>, rt_on: bool, sh: &'static Shared) {
     if rt_on {
-        rt::setup("lived-usbmidi", Some(MIDI_CPU), MIDI_PRIO);
+        rt::setup("lived-usbmidi", Some(profile().cpus.midi), MIDI_PRIO);
     }
     let mut parser = Parser::default();
     let mut clock = live::beat::ClockMeter::default();

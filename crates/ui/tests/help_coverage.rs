@@ -141,7 +141,7 @@ fn every_window_over_a_page_has_help() {
 
 #[test]
 fn every_mpc_button_has_a_card() {
-    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/src/controls.rs")).expect("controls.rs");
+    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../common/src/device/controls.rs")).expect("controls.rs");
     let start = src.find("pub enum Button {").expect("Button enum");
     let body = &src[start + "pub enum Button {".len()..start + src[start..].find('}').unwrap()];
     let buttons: Vec<&str> = body.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
@@ -162,7 +162,7 @@ fn every_mpc_button_has_a_card() {
     }
     for t in &page.topics {
         if !buttons.contains(&t.title.as_str()) && t.title != "Pads" && t.title != "Q-Links" {
-            bad.push(format!("{}: not a button of engine::controls::Button", t.title));
+            bad.push(format!("{}: not a button of common::device::Button", t.title));
         }
         for (ctx, _) in &t.when {
             if !ids().iter().any(|id| id.starts_with(ctx.as_str())) {

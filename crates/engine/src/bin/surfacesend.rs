@@ -95,16 +95,18 @@ fn run(script: &str, public: &str, private: &str, log: Option<&str>) -> Result<(
     };
     let mut pubp = MidiOut::open(public)?;
     let mut privp = MidiOut::open(private)?;
-    for w in engine::surface::STARTUP {
+    let surface = common::device::Profile::here().surface;
+    let every = engine::surface::heartbeat_every(surface);
+    for w in surface.startup {
         pubp.send(w).map_err(|e| format!("{public}: {e}"))?;
         std::thread::sleep(Duration::from_millis(3));
     }
     let t0 = Instant::now();
-    let mut next_hb = t0 + engine::surface::HEARTBEAT_EVERY;
+    let mut next_hb = t0 + every;
     let mut heartbeat = |pubp: &mut MidiOut| -> Result<(), String> {
         if Instant::now() >= next_hb {
-            pubp.send(engine::surface::HEARTBEAT).map_err(|e| format!("{public}: heartbeat: {e}"))?;
-            next_hb += engine::surface::HEARTBEAT_EVERY;
+            pubp.send(surface.heartbeat).map_err(|e| format!("{public}: heartbeat: {e}"))?;
+            next_hb += every;
         }
         Ok(())
     };

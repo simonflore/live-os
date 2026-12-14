@@ -138,20 +138,24 @@ pub struct Playback {
     silence: Vec<i32>,
     /// A stereo period spread over a device with more than two channels (`spread`).
     wide: Vec<i32>,
+    /// The first channel of the main mix on such a device (`set_main`).
+    main: usize,
     xruns: u64,
 }
 
 // The handle is used from one thread at a time.
 unsafe impl Send for Playback {}
 
-/// A stereo period (`block` frames, L R interleaved) onto the first two of `channels`, the rest
-/// silent. Ours (2026-12-13): a Gen 2 model whose codec takes only 4 or 8 channels (not seen; the
-/// Key 37's takes 2) still plays its main mix on outputs 1-2.
-pub fn spread(stereo: &[i32], channels: usize, out: &mut [i32]) {
+/// A stereo period (`block` frames, L R interleaved) onto channels `main` and `main + 1` of
+/// `channels`, the rest silent. Ours (2026-12-13): a Gen 2 model whose codec takes 4, 6 or 8
+/// channels (not seen; the Key 37's takes 2) plays its main mix where its profile says
+/// (`common::device::Audio::main_out`, outputs 1-2 unless a model says otherwise).
+pub fn spread(stereo: &[i32], channels: usize, main: usize, out: &mut [i32]) {
     out.fill(0);
+    let main = main.min(channels.saturating_sub(2));
     for (f, lr) in stereo.chunks_exact(2).enumerate() {
-        out[f * channels] = lr[0];
-        out[f * channels + 1] = lr[1];
+        out[f * channels + main] = lr[0];
+        out[f * channels + main + 1] = lr[1];
     }
 }
 
@@ -170,6 +174,12 @@ impl Playback {
     /// The channels the device plays.
     pub fn channels(&self) -> usize {
         self.channels
+    }
+
+    /// On a device with more than two channels, the stereo mix plays on `first` and the next
+    /// (0: outputs 1-2, the default).
+    pub fn set_main(&mut self, first: usize) {
+        self.main = first;
     }
 
     fn open_with(device: &str, exact: Option<usize>, block: usize, periods: usize) -> Result<Playback, String> {
@@ -224,7 +234,7 @@ impl Playback {
                 eprintln!("{device}: takes {channels} channels, not 2: the mix plays on the first two");
             }
             let wide = if channels > 2 && exact.is_none() { vec![0; block * channels] } else { Vec::new() };
-            let mut p = Playback { pcm, block, periods, channels, silence: vec![0; block * channels], wide, xruns: 0 };
+            let mut p = Playback { pcm, block, periods, channels, silence: vec![0; block * channels], wide, main: 0, xruns: 0 };
             p.prefill()?;
             Ok(p)
         }
@@ -272,7 +282,7 @@ impl Playback {
     pub fn write(&mut self, frames: &[i32]) -> Result<(), String> {
         if !self.wide.is_empty() && frames.len() == self.block * 2 {
             let mut wide = std::mem::take(&mut self.wide);
-            spread(frames, self.channels, &mut wide);
+            spread(frames, self.channels, self.main, &mut wide);
             let r = self.write(&wide);
             self.wide = wide;
             return r;
@@ -679,8 +689,17 @@ mod tests {
     #[test]
     fn stereo_spreads_onto_the_first_two_of_more_channels() {
         let mut out = vec![9; 8];
-        super::spread(&[1, 2, 3, 4], 4, &mut out);
+        super::spread(&[1, 2, 3, 4], 4, 0, &mut out);
         assert_eq!(out, vec![1, 2, 0, 0, 3, 4, 0, 0]);
+    }
+
+    #[test]
+    fn the_main_mix_goes_where_the_model_says() {
+        let mut out = vec![9; 12];
+        super::spread(&[1, 2, 3, 4], 6, 2, &mut out);
+        assert_eq!(out, vec![0, 0, 1, 2, 0, 0, 0, 0, 3, 4, 0, 0]);
+        super::spread(&[1, 2, 3, 4], 6, 9, &mut out);
+        assert_eq!(out, vec![0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 3, 4], "past the end: the last pair");
     }
 
     #[test]

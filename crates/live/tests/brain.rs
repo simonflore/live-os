@@ -2207,7 +2207,7 @@ fn note_repeat_is_always_the_rotary_button_and_lights_while_fast() {
     names[4] = "Rotary Speed".into();
     h.names.insert(organ, names);
     h.params.get_mut(&organ).unwrap()[4] = 0.0;
-    let lit = |o: &Rec| o.leds.iter().rev().find_map(|l| if let Led::Button { note, value } = l { (*note == Button::NoteRepeat.note()).then_some(*value) } else { None });
+    let lit = |o: &Rec| o.leds.iter().rev().find_map(|l| if let Led::Button { button, value } = l { (*button == Button::NoteRepeat).then_some(*value) } else { None });
     for page in ["perform", "sound"] {
         b.command(Cmd::Screen { name: page.into() }, &mut h, &mut o);
         b.surface(FromRender::Button { button: Button::NoteRepeat, down: true }, &mut h, &mut o);
@@ -2320,7 +2320,7 @@ fn the_buttons_do_what_their_labels_say() {
     assert_eq!(v.layers.len(), 1, "ERASE never removes a sound");
     assert!(!v.message.contains("ERASE"), "and never asks: {}", v.message);
     assert!(!o.render[n..].contains(&ToRender::Panic), "the engine already ran its Panic");
-    let erase_light = o.leds.iter().rev().find_map(|l| if let Led::Button { note, value } = l { (*note == B::Erase.note()).then_some(*value) } else { None });
+    let erase_light = o.leds.iter().rev().find_map(|l| if let Led::Button { button, value } = l { (*button == B::Erase).then_some(*value) } else { None });
     assert_eq!(erase_light, Some(3), "ERASE stays lit");
     b.command(Cmd::RemoveLayer, &mut h, &mut o);
     assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().layers.len(), 0);
@@ -2339,9 +2339,9 @@ fn the_buttons_do_what_their_labels_say() {
     b.tick(&mut h, t0 + Duration::from_secs(14));
     assert_eq!(h.tempos.last(), Some(&(s, 100.0)));
     // Every button that does something is lit.
-    let lit = |o: &Rec, n: u8| o.leds.iter().rev().find_map(|l| if let Led::Button { note, value } = l { (*note == n).then_some(*value) } else { None });
+    let lit = |o: &Rec, n: B| o.leds.iter().rev().find_map(|l| if let Led::Button { button, value } = l { (*button == n).then_some(*value) } else { None });
     for button in [B::Plus, B::Minus, B::PlayStart, B::Stop, B::Mixer, B::TrackEdit, B::TapTempo, B::QLink] {
-        assert!(lit(&o, button.note()).unwrap_or(0) > 0, "{button:?}");
+        assert!(lit(&o, button).unwrap_or(0) > 0, "{button:?}");
     }
 }
 
@@ -3160,7 +3160,7 @@ fn the_octave_buttons_move_the_keybed_and_light_while_moved() {
     let mut b = brain(&d);
     b.start(&mut h, &mut o);
     b.command(Cmd::AddLayer { plugin: "Pad".into() }, &mut h, &mut o);
-    let lit = |o: &Rec, n: u8| o.leds.iter().rev().find_map(|l| if let Led::Button { note, value } = l { (*note == n).then_some(*value) } else { None });
+    let lit = |o: &Rec, n: Button| o.leds.iter().rev().find_map(|l| if let Led::Button { button, value } = l { (*button == n).then_some(*value) } else { None });
     let press = |b: &mut Brain, h: &mut FakeHosts, o: &mut Rec, button: Button| {
         b.surface(FromRender::Button { button, down: true }, h, o);
         b.surface(FromRender::Button { button, down: false }, h, o);
@@ -3169,18 +3169,18 @@ fn the_octave_buttons_move_the_keybed_and_light_while_moved() {
     let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
     assert_eq!((v.keybed_octave, v.layers[0].transpose), (1, 0), "the keybed moved, not the sound");
     assert_eq!(o.render.iter().rev().find(|c| matches!(c, ToRender::KeybedOctave(_))), Some(&ToRender::KeybedOctave(1)));
-    assert_eq!((lit(&o, Button::OctUp.note()), lit(&o, Button::OctDown.note())), (Some(1), Some(0)));
+    assert_eq!((lit(&o, Button::OctUp), lit(&o, Button::OctDown)), (Some(1), Some(0)));
     press(&mut b, &mut h, &mut o, Button::OctDown);
     press(&mut b, &mut h, &mut o, Button::OctDown);
     assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().keybed_octave, -1);
-    assert_eq!((lit(&o, Button::OctUp.note()), lit(&o, Button::OctDown.note())), (Some(0), Some(1)));
+    assert_eq!((lit(&o, Button::OctUp), lit(&o, Button::OctDown)), (Some(0), Some(1)));
     press(&mut b, &mut h, &mut o, Button::OctDown);
-    assert_eq!(lit(&o, Button::OctDown.note()), Some(2), "two octaves down is brighter");
+    assert_eq!(lit(&o, Button::OctDown), Some(2), "two octaves down is brighter");
     for _ in 0..10 {
         press(&mut b, &mut h, &mut o, Button::OctUp);
     }
     assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().keybed_octave, 3, "C6 + 3 octaves stays under 127");
-    assert_eq!((lit(&o, Button::OctUp.note()), lit(&o, Button::OctDown.note())), (Some(3), Some(0)));
+    assert_eq!((lit(&o, Button::OctUp), lit(&o, Button::OctDown)), (Some(3), Some(0)));
     b.surface(FromRender::Button { button: Button::Shift, down: true }, &mut h, &mut o);
     press(&mut b, &mut h, &mut o, Button::OctUp);
     b.surface(FromRender::Button { button: Button::Shift, down: false }, &mut h, &mut o);
@@ -3820,8 +3820,8 @@ fn keybed_as(o: &Rec) -> Option<Option<(u8, u8)>> {
 }
 
 fn levels16_lit(o: &Rec) -> bool {
-    let n = engine::controls::Button::Levels16.note();
-    o.leds.iter().rev().find_map(|l| if let Led::Button { note, value } = l { (*note == n).then_some(*value == 3) } else { None }).unwrap_or(false)
+    let n = engine::controls::Button::Levels16;
+    o.leds.iter().rev().find_map(|l| if let Led::Button { button, value } = l { (*button == n).then_some(*value == 3) } else { None }).unwrap_or(false)
 }
 
 #[test]

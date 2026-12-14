@@ -1,51 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Gigmeister
-//! The surface, decoded by the control map Seen on 2026-12-07 (docs/HARDWARE.md, "Control map").
-//! Buttons are notes on channel 1, their LEDs CC with the same number. The keybed, mod and bend
-//! are on channel 16, the pads notes on channel 10. Q-Links (CC 16-19) and the data wheel
-//! (CC 100) are relative. The surface sends all of it on one port, which one changes between
-//! boots, so `decode` doesn't care which port the bytes came from.
+//! The surface, decoded by the model's control map (`common::device::SurfaceMap`; the Key 37
+//! G2's, Seen on 2026-12-07, is in `common/src/device/models/key37_g2.rs`). The surface sends
+//! all of it on one port, which one changes between boots, so `decode` doesn't care which port
+//! the bytes came from.
 
 use crate::midi::{Msg, Parsed};
+pub use common::device::Button;
+use common::device::SurfaceMap;
 
-/// The surface buttons, by the panel's labels.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum Button {
-    OctDown, OctUp, Automation, Copy, FullLevel, Levels16, Erase, NoteRepeat,
-    BankA, BankB, BankC, BankD, Sounds, Menu, Main, TrackEdit, GridEdit, Mixer, QLink, Undo,
-    Arp, Latch, WheelPush, Minus, Plus, Browser, TapTempo, TcOnOff, Shift, SampleEdit, Arrange,
-    TrackMute, NextSeq, KeyRanges, Rec, Overdub, Stop, Play, PlayStart,
-}
-
-const BUTTONS: [(Button, u8); 39] = [
-    (Button::OctDown, 7), (Button::OctUp, 10), (Button::Automation, 43), (Button::Copy, 122),
-    (Button::FullLevel, 39), (Button::Levels16, 40), (Button::Erase, 9), (Button::NoteRepeat, 11),
-    (Button::BankA, 35), (Button::BankB, 36), (Button::BankC, 37), (Button::BankD, 38),
-    (Button::Sounds, 121), (Button::Menu, 123), (Button::Main, 52), (Button::TrackEdit, 2),
-    (Button::GridEdit, 117), (Button::Mixer, 116), (Button::QLink, 0), (Button::Undo, 67),
-    (Button::Arp, 75), (Button::Latch, 12), (Button::WheelPush, 111), (Button::Minus, 55),
-    (Button::Plus, 54), (Button::Browser, 50), (Button::TapTempo, 42), (Button::TcOnOff, 6),
-    (Button::Shift, 49), (Button::SampleEdit, 118), (Button::Arrange, 119), (Button::TrackMute, 112),
-    (Button::NextSeq, 120), (Button::KeyRanges, 53), (Button::Rec, 73), (Button::Overdub, 80),
-    (Button::Stop, 81), (Button::Play, 82), (Button::PlayStart, 83),
-];
-
-/// Pad notes on channel 10, PAD 1 to PAD 16.
-const PAD_NOTES: [u8; 16] = [37, 36, 42, 82, 40, 38, 46, 44, 48, 47, 45, 43, 49, 55, 51, 53];
-const KNOB_CC: u8 = 16; // Q-Links: CC 16..=19
-const KNOB_TOUCH: u8 = 84; // touch: notes 84..=87
-const WHEEL_CC: u8 = 100;
-
-impl Button {
-    /// The button's note on channel 1, which is also its LED's CC number.
-    pub fn note(self) -> u8 {
-        BUTTONS.iter().find(|(b, _)| *b == self).map(|&(_, n)| n).expect("every button is mapped")
-    }
-
-    pub fn from_note(n: u8) -> Option<Button> {
-        BUTTONS.iter().find(|&&(_, note)| note == n).map(|&(b, _)| b)
-    }
-}
+/// The channel `Event::Keys` carries, whatever channel the model's keybed sends on: the keybed's
+/// own (Seen on the Key 37: 16). Code behind the decoder plays it as the MPC's keys.
+pub const KEYS_CHANNEL: u8 = 0x0F;
 
 /// One thing that happened on the surface.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -70,40 +36,43 @@ fn relative(v: u8) -> i8 {
     if v < 64 { v as i8 } else { (v as i16 - 128) as i8 }
 }
 
-/// What a message from either surface port means, or None for what this OS doesn't use (the
-/// transport CCs on Public, which repeat the notes on Private, and unknown messages).
-pub fn decode(m: Parsed) -> Option<Event> {
+/// What a message from either surface port means on a surface with map `map`, or None for what
+/// this OS doesn't use (the transport CCs on Public, which repeat the notes on Private, and
+/// unknown messages).
+pub fn decode(map: &SurfaceMap, m: Parsed) -> Option<Event> {
     let Msg([status, d1, d2]) = match m {
         Parsed::Volume(v) => return Some(Event::Volume(v)),
         Parsed::Channel(m) => m,
     };
     let channel = status & 0x0F;
     let kind = status & 0xF0;
-    match channel {
-        15 => matches!(kind, 0x80 | 0x90 | 0xA0 | 0xB0 | 0xD0 | 0xE0).then_some(Event::Keys([status, d1, d2])),
-        9 => {
-            let pad = PAD_NOTES.iter().position(|&n| n == d1)? as u8 + 1;
-            match kind {
-                0x90 => Some(Event::Pad { pad, velocity: d2 }),
-                0x80 => Some(Event::Pad { pad, velocity: 0 }),
-                0xA0 => Some(Event::PadPressure { pad, value: d2 }),
-                _ => None,
-            }
-        }
-        0 => match kind {
-            0x80 | 0x90 => {
-                let down = kind == 0x90 && d2 > 0;
-                if (KNOB_TOUCH..KNOB_TOUCH + 4).contains(&d1) {
-                    return Some(Event::KnobTouch { knob: d1 - KNOB_TOUCH + 1, down });
-                }
-                Button::from_note(d1).map(|button| Event::Button { button, down })
-            }
-            0xB0 if (KNOB_CC..KNOB_CC + 4).contains(&d1) => {
-                Some(Event::Knob { knob: d1 - KNOB_CC + 1, delta: relative(d2) })
-            }
-            0xB0 if d1 == WHEEL_CC => Some(Event::Wheel(relative(d2))),
+    if Some(channel) == map.keybed_channel {
+        let keys = matches!(kind, 0x80 | 0x90 | 0xA0 | 0xB0 | 0xD0 | 0xE0);
+        return keys.then_some(Event::Keys([kind | KEYS_CHANNEL, d1, d2]));
+    }
+    if channel == map.pads_channel {
+        let pad = map.pad(d1)?;
+        return match kind {
+            0x90 => Some(Event::Pad { pad, velocity: d2 }),
+            0x80 => Some(Event::Pad { pad, velocity: 0 }),
+            0xA0 => Some(Event::PadPressure { pad, value: d2 }),
             _ => None,
-        },
+        };
+    }
+    if channel != map.buttons_channel {
+        return None;
+    }
+    let knobs = map.qlink_cc..map.qlink_cc.saturating_add(map.qlinks);
+    match kind {
+        0x80 | 0x90 => {
+            let down = kind == 0x90 && d2 > 0;
+            if let Some(t) = map.qlink_touch.filter(|t| (*t..t.saturating_add(map.qlinks)).contains(&d1)) {
+                return Some(Event::KnobTouch { knob: d1 - t + 1, down });
+            }
+            map.button(d1).map(|button| Event::Button { button, down })
+        }
+        0xB0 if knobs.contains(&d1) => Some(Event::Knob { knob: d1 - map.qlink_cc + 1, delta: relative(d2) }),
+        0xB0 if d1 == map.wheel_cc => Some(Event::Wheel(relative(d2))),
         _ => None,
     }
 }
@@ -112,8 +81,10 @@ pub fn decode(m: Parsed) -> Option<Event> {
 mod tests {
     use super::*;
 
+    use common::device::models::{key37_g2, one_g2};
+
     fn d(b: [u8; 3]) -> Option<Event> {
-        decode(Parsed::Channel(Msg(b)))
+        decode(&key37_g2::SURFACE, Parsed::Channel(Msg(b)))
     }
 
     const MAP: [(Button, u8); 39] = [
@@ -132,7 +103,7 @@ mod tests {
     #[test]
     fn every_mapped_button_decodes() {
         for (b, n) in MAP {
-            assert_eq!(b.note(), n, "{b:?}");
+            assert_eq!(key37_g2::SURFACE.note(b), Some(n), "{b:?}");
             assert_eq!(d([0x90, n, 127]), Some(Event::Button { button: b, down: true }), "{b:?}");
             assert_eq!(d([0x90, n, 0]), Some(Event::Button { button: b, down: false }), "{b:?}");
             assert_eq!(d([0x80, n, 0]), Some(Event::Button { button: b, down: false }), "{b:?}");
@@ -181,11 +152,41 @@ mod tests {
     #[test]
     fn both_ports_decode_the_same() {
         // `decode` takes no port: bytes read from Private or Public decode alike.
-        assert_eq!(decode(Parsed::Channel(Msg([0x90, 54, 127]))), Some(Event::Button { button: Button::Plus, down: true }));
+        assert_eq!(d([0x90, 54, 127]), Some(Event::Button { button: Button::Plus, down: true }));
     }
 
     #[test]
     fn volume_passes_through() {
-        assert_eq!(decode(Parsed::Volume(90)), Some(Event::Volume(90)));
+        assert_eq!(decode(&key37_g2::SURFACE, Parsed::Volume(90)), Some(Event::Volume(90)));
+    }
+
+    #[test]
+    fn a_map_without_keys_ignores_channel_16() {
+        let s = one_g2::PROFILE.surface;
+        assert_eq!(decode(s, Parsed::Channel(Msg([0x9F, 60, 100]))), None);
+        assert_eq!(decode(s, Parsed::Channel(Msg([0x99, 37, 100]))), Some(Event::Pad { pad: 1, velocity: 100 }));
+    }
+
+    #[test]
+    fn keys_come_out_on_the_keys_channel_whatever_the_wire_says() {
+        static S: SurfaceMap = SurfaceMap { keybed_channel: Some(1), ..key37_g2::SURFACE };
+        assert_eq!(decode(&S, Parsed::Channel(Msg([0x91, 60, 100]))), Some(Event::Keys([0x9F, 60, 100])));
+        assert_eq!(decode(&S, Parsed::Channel(Msg([0x9F, 60, 100]))), None);
+    }
+
+    #[test]
+    fn another_map_moves_every_control() {
+        static B: [(Button, u8); 1] = [(Button::Shift, 20)];
+        static S: SurfaceMap = SurfaceMap {
+            buttons_channel: 2, buttons: &B, pads_channel: 3, pad_notes: &[60, 61], keybed_channel: None,
+            qlink_cc: 70, qlinks: 16, qlink_touch: None, wheel_cc: 10, ..key37_g2::SURFACE
+        };
+        let e = |b: [u8; 3]| decode(&S, Parsed::Channel(Msg(b)));
+        assert_eq!(e([0x92, 20, 1]), Some(Event::Button { button: Button::Shift, down: true }));
+        assert_eq!(e([0x90, 49, 1]), None, "the Key 37's SHIFT is not this one's");
+        assert_eq!(e([0x93, 61, 9]), Some(Event::Pad { pad: 2, velocity: 9 }));
+        assert_eq!(e([0xB2, 85, 2]), Some(Event::Knob { knob: 16, delta: 2 }));
+        assert_eq!(e([0xB2, 10, 127]), Some(Event::Wheel(-1)));
+        assert_eq!(e([0x92, 84, 127]), None, "no touch notes");
     }
 }

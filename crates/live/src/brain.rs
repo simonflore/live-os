@@ -952,13 +952,13 @@ impl Brain {
         }
     }
 
-    /// An MPC without keys (`common::device::Model::keyless`): the pads play notes until the
+    /// An MPC without keys (a profile without `keys`, `common::device::Profile`): the pads play notes until the
     /// player picks otherwise (SHIFT + 16 LEVELS). Call before `start`.
     pub fn set_pads_keyless(&mut self, keyless: bool) {
         self.pads_keyless = keyless;
     }
 
-    /// On an MPC without keys (`common::device::Model::keyless`), a MIDI keyboard plugged in
+    /// On an MPC without keys (a profile without `keys`, `common::device::Profile`), a MIDI keyboard plugged in
     /// plays the main sounds until the player gives it other roles.
     pub fn set_keyless(&mut self, keyless: bool) {
         self.midi.keyless = keyless;

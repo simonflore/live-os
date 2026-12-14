@@ -30,6 +30,10 @@ You need Rust (stable), and for the MPC build `cargo-zigbuild` and zig (`pip ins
 `docs/EXTENSIONS.md` describes how Live OS talks to setlist sources, importers, device tables and plugin
 panels through files and commands.
 
+Live OS is made on the MPC Key 37 G2. Other Gen 2 models (One G2, Live III, XL) start with an
+"untested" note: `docs/OTHER-MODELS.md` says what works, and `docs/DEVICES.md` how to fit Live OS
+to your model by filling in its device profile.
+
 ## Support
 
 Live OS is free. If it is useful to you, you can buy the maker a coffee: https://buymeacoffee.com/simonflore

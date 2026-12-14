@@ -45,16 +45,28 @@ const USAGE: &str = "usage: engined <plugin folder or .so>... [--block 64] [--se
 [--midi-log PATH] [--surface-out DEV] [--din-in DEV] [--next-din \"B0 40\"] [--panic-button 9] [--pattern-seconds S] [--live] [--status-led NOTE]";
 /// The window of the report's per-slot `levels`: 10 ms.
 const LEVEL_WINDOW: usize = 441;
-/// `--rt` with `--midi-in`: the MIDI input threads run at MIDI_PRIO on MIDI_CPU (a little core,
-/// as the MPC app's own MIDI threads do).
-const MIDI_CPU: usize = 3;
+/// `--rt` with `--midi-in`: the MIDI input threads run at MIDI_PRIO on the model's MIDI core (a
+/// little core, as the MPC app's own MIDI threads do).
 const MIDI_PRIO: i32 = 70;
-/// `--rt`: the render thread runs SCHED_FIFO at ENGINE_PRIO on ENGINE_CPU; host n runs at
-/// HOST_PRIO on HOST_CPUS[n] (unpinned past the list). CPUs 4-7 are the RK3588S's big cores.
-const ENGINE_CPU: usize = 7;
+/// `--rt`: the render thread runs SCHED_FIFO at ENGINE_PRIO on the engine's core; host n runs at
+/// HOST_PRIO on the n-th host core (unpinned past the list). `common::device::CpuPlan`.
 const ENGINE_PRIO: i32 = 80;
-const HOST_CPUS: [usize; 3] = [4, 5, 6];
 const HOST_PRIO: i32 = 75;
+
+/// This model's control map (`common::device::Profile`).
+fn surface() -> &'static common::device::SurfaceMap {
+    common::device::Profile::here().surface
+}
+
+/// This model's cores.
+fn cpus() -> &'static common::device::CpuPlan {
+    common::device::Profile::here().cpus
+}
+
+/// A button given by the note it sends on this model (`--next-button 54`).
+fn button_arg(flag: &str, note: u8) -> Result<Button, String> {
+    surface().button(note).ok_or_else(|| format!("{flag}: note {note} is no button on this model"))
+}
 /// Not Running within this long after the start of the run: give up.
 const START_DEADLINE: Duration = Duration::from_secs(25);
 /// `--live`: the per-period logs are rings of this many seconds (`ENGINED_LIVE_WINDOW_S` overrides
@@ -105,19 +117,19 @@ struct Args {
     midi_in: Vec<String>,
     /// Slot indices per step; `--keys N` is `--steps N`.
     steps: Vec<Vec<usize>>,
-    next_button: u8,
+    next_button: Button,
     script: Vec<ScriptLine>,
     midi_log: Option<PathBuf>,
     surface_out: Option<String>,
     din_in: Option<String>,
     /// Status and first data byte of the DIN message that is the footswitch press.
     next_din: Option<(u8, u8)>,
-    panic_button: u8,
+    panic_button: Button,
     pattern_seconds: Option<f64>,
     /// Run until SIGTERM or a combination, with bounded logs.
     live: bool,
     /// A button LED lit for the whole run (safe mode's status light).
-    status_led: Option<u8>,
+    status_led: Option<Button>,
 }
 
 fn parse(argv: &[String]) -> Result<Args, String> {
@@ -136,13 +148,13 @@ fn parse(argv: &[String]) -> Result<Args, String> {
         periods: 3,
         midi_in: Vec::new(),
         steps: vec![vec![0]],
-        next_button: 54,
+        next_button: Button::Plus,
         script: Vec::new(),
         midi_log: None,
         surface_out: None,
         din_in: None,
         next_din: None,
-        panic_button: Button::Erase.note(),
+        panic_button: Button::Erase,
         pattern_seconds: None,
         live: false,
         status_led: None,
@@ -183,7 +195,7 @@ fn parse(argv: &[String]) -> Result<Args, String> {
             "--midi-in" => a.midi_in.push(it.next().ok_or("--midi-in needs a device")?.clone()),
             "--keys" => a.steps = vec![vec![num("--keys", it.next())?]],
             "--steps" => a.steps = parse_steps(it.next().ok_or("--steps needs a value")?)?,
-            "--next-button" => a.next_button = num("--next-button", it.next())?,
+            "--next-button" => a.next_button = button_arg("--next-button", num("--next-button", it.next())?)?,
             "--script" => {
                 let p = it.next().ok_or("--script needs a path")?;
                 let text = std::fs::read_to_string(p).map_err(|e| format!("cannot read '{p}': {e}"))?;
@@ -193,10 +205,10 @@ fn parse(argv: &[String]) -> Result<Args, String> {
             "--surface-out" => a.surface_out = Some(it.next().ok_or("--surface-out needs a device")?.clone()),
             "--din-in" => a.din_in = Some(it.next().ok_or("--din-in needs a device")?.clone()),
             "--next-din" => a.next_din = Some(parse_next_din(it.next().ok_or("--next-din needs \"<status> <d1>\"")?)?),
-            "--panic-button" => a.panic_button = num("--panic-button", it.next())?,
+            "--panic-button" => a.panic_button = button_arg("--panic-button", num("--panic-button", it.next())?)?,
             "--pattern-seconds" => a.pattern_seconds = Some(num("--pattern-seconds", it.next())?),
             "--live" => a.live = true,
-            "--status-led" => a.status_led = Some(num("--status-led", it.next())?),
+            "--status-led" => a.status_led = Some(button_arg("--status-led", num("--status-led", it.next())?)?),
             s if s.starts_with("--") => return Err(format!("unknown flag {s}")),
             _ => a.plugins.push(PathBuf::from(arg)),
         }
@@ -206,9 +218,6 @@ fn parse(argv: &[String]) -> Result<Args, String> {
     }
     if a.live {
         a.seconds = std::env::var("ENGINED_LIVE_WINDOW_S").ok().and_then(|v| v.parse().ok()).unwrap_or(LIVE_WINDOW_S);
-    }
-    if a.status_led.is_some_and(|n| n > 127) {
-        return Err("--status-led must be 0..=127".into());
     }
     if a.plugins.is_empty() {
         return Err("no plugin given".into());
@@ -221,9 +230,6 @@ fn parse(argv: &[String]) -> Result<Args, String> {
     }
     if let Some(s) = a.steps.iter().flatten().find(|&&s| s >= a.plugins.len()) {
         return Err(format!("slot {s} in --steps/--keys, but only {} plugins", a.plugins.len()));
-    }
-    if a.next_button > 127 || a.panic_button > 127 {
-        return Err("--next-button and --panic-button must be 0..=127".into());
     }
     if a.periods < 2 {
         return Err("--periods must be at least 2".into());
@@ -325,7 +331,7 @@ fn parse_script(text: &str) -> Result<Vec<ScriptLine>, String> {
                     let op = match (*word, p) {
                         ("din", Parsed::Channel(m)) => Some(ScriptOp::Din(m.0)),
                         ("din", Parsed::Volume(_)) => None,
-                        (_, p) => decode(p).map(ScriptOp::Surface),
+                        (_, p) => decode(surface(), p).map(ScriptOp::Surface),
                     };
                     out.extend(op.map(|op| ScriptLine { at, op }));
                 }
@@ -430,7 +436,7 @@ fn midi_thread(
     din: bool,
 ) {
     if rt_on {
-        rt::setup("engined-midi", Some(MIDI_CPU), MIDI_PRIO);
+        rt::setup("engined-midi", Some(cpus().midi), MIDI_PRIO);
     }
     let mut parser = Parser::default();
     let mut buf = [0u8; 256];
@@ -458,7 +464,7 @@ fn midi_thread(
             let input = match (din, m) {
                 (true, Parsed::Channel(m)) => Some(Input::Din(m.0)),
                 (true, Parsed::Volume(_)) => None,
-                (false, m) => decode(m).map(Input::Event),
+                (false, m) => decode(surface(), m).map(Input::Event),
             };
             if let Some(Input::Event(Event::Keys(_))) = input {
                 counts.playing.fetch_add(1, Ordering::Relaxed);
@@ -483,9 +489,10 @@ fn private_of(public: &str) -> String {
 /// The only writer of both surface outputs: the start-up set has been sent; this sends the
 /// heartbeat every 4 s and the lights the render thread queues. Not real-time; it may block.
 fn surface_out_thread(dev: String, mut public: MidiOut, mut private: MidiOut, leds: Arc<LedRing>) {
-    let mut state = Leds::new();
+    let mut state = Leds::new(surface());
     let mut bytes = Vec::with_capacity(16);
-    let mut next_hb = Instant::now() + engine::surface::HEARTBEAT_EVERY;
+    let every = engine::surface::heartbeat_every(surface());
+    let mut next_hb = Instant::now() + every;
     loop {
         while let Some(led) = leds.pop() {
             bytes.clear();
@@ -499,17 +506,19 @@ fn surface_out_thread(dev: String, mut public: MidiOut, mut private: MidiOut, le
             }
         }
         if Instant::now() >= next_hb {
-            if let Err(e) = public.send(engine::surface::HEARTBEAT) {
+            if let Err(e) = public.send(surface().heartbeat) {
                 eprintln!("engined: {dev}: heartbeat: {e}");
                 return;
             }
-            next_hb += engine::surface::HEARTBEAT_EVERY;
+            next_hb += every;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
 }
 
 fn main() -> ExitCode {
+    // The device profile is read once, here, before any real-time thread asks for it.
+    let _ = common::device::Profile::here();
     // Before any thread or host starts: the hosts inherit it.
     common::plugin_env::apply();
     // The release profile unwinds; without this a thread's panic (the manager's ticker, a MIDI
@@ -583,11 +592,11 @@ fn run(args: Args) -> Result<u8, String> {
     };
     // The surface next: the app's start-up set now (it asks where MAIN VOLUME is), then the
     // surface-out thread keeps the heartbeat and the lights going for the whole run.
-    let leds: Arc<LedRing> = Arc::new(Ring::new(Led::Button { note: 0, value: 0 }));
+    let leds: Arc<LedRing> = Arc::new(Ring::new(Led::Pad { index: 0, rgb: [0; 3] }));
     if let Some(dev) = &args.surface_out {
         let mut public = MidiOut::open(dev)?;
         let private = MidiOut::open(&private_of(dev))?;
-        for w in engine::surface::STARTUP {
+        for w in surface().startup {
             public.send(w).map_err(|e| format!("{dev}: {e}"))?;
             std::thread::sleep(Duration::from_millis(3));
         }
@@ -606,7 +615,7 @@ fn run(args: Args) -> Result<u8, String> {
     let mut engine = Engine::new(args.block);
     let mut slots: Vec<SlotId> = Vec::new();
     for (i, p) in args.plugins.iter().enumerate() {
-        let rt = args.rt.then(|| RtSpec { cpu: HOST_CPUS.get(i).copied(), prio: HOST_PRIO });
+        let rt = args.rt.then(|| RtSpec { cpu: cpus().hosts.get(i).copied(), prio: HOST_PRIO });
         let spec = HostSpec { plugin: p.clone(), state: PluginState { program: 0, chunk: None, params: Vec::new() }, block: args.block, rt };
         let (id, side) = mgr.add(spec).map_err(|e| format!("cannot start a host for {}: {e}", p.display()))?;
         engine.attach(id, side);
@@ -654,9 +663,9 @@ fn run(args: Args) -> Result<u8, String> {
     let mut gate = NextGate::new();
     let mut controls = ControlCounts::default();
     // Panic is always findable: its light on. Seen 2026-12-07: value 1 shows nothing on ERASE.
-    leds.push(Led::Button { note: args.panic_button, value: 3 });
-    if let Some(note) = args.status_led {
-        leds.push(Led::Button { note, value: 3 });
+    leds.push(Led::Button { button: args.panic_button, value: 3 });
+    if let Some(button) = args.status_led {
+        leds.push(Led::Button { button, value: 3 });
     }
     // `--live`: which buttons of the combinations are held, and since when a combination is.
     let (mut shift, mut menu, mut stop_btn) = (false, false, false);
@@ -717,7 +726,7 @@ fn run(args: Args) -> Result<u8, String> {
 
     // Last, once everything the loop touches is allocated: mlockall then covers it all.
     let rt_status = args.rt.then(|| {
-        let st = rt::setup("engined", Some(ENGINE_CPU), ENGINE_PRIO);
+        let st = rt::setup("engined", Some(cpus().engine), ENGINE_PRIO);
         rt::flush_to_zero();
         st
     });
@@ -725,7 +734,10 @@ fn run(args: Args) -> Result<u8, String> {
     let mut playback = match &args.alsa_out {
         None => None,
         Some(dev) => match Playback::open(dev, block, args.periods) {
-            Ok(p) => Some(p),
+            Ok(mut p) => {
+                p.set_main(common::device::Profile::here().audio.main_out as usize);
+                Some(p)
+            }
             Err(e) => {
                 stop.store(true, Ordering::Relaxed);
                 if let Some(t) = fault_thread {
@@ -811,10 +823,10 @@ fn run(args: Args) -> Result<u8, String> {
                         Button::Stop => stop_btn = down,
                         _ => {}
                     }
-                    if down && button.note() == args.next_button {
+                    if down && button == args.next_button {
                         return true;
                     }
-                    if down && button.note() == args.panic_button {
+                    if down && button == args.panic_button {
                         router.panic(&mut |i, d| send(i, d));
                     }
                 }

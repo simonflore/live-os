@@ -66,7 +66,7 @@ pub(super) struct MidiState {
     pub keybed_held: Option<bool>,
     /// A KEYS keyboard was plugged in when last looked.
     pub had_main: bool,
-    /// An MPC without keys (`common::device::Model::keyless`): USB keyboards default to KEYS.
+    /// An MPC without keys (a profile without `keys`, `common::device::Profile`): USB keyboards default to KEYS.
     pub keyless: bool,
 }
 

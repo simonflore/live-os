@@ -117,10 +117,10 @@ fn brain_run(args: Args, base: PathBuf, parent: libc::pid_t) -> Result<u8, Strin
     }
 
     let mut brain = Brain::new(Paths { sounds: args.sounds.clone(), plugins: args.plugins.clone(), set: args.set.clone() }, set, pos);
-    let model = common::device::Model::read();
-    brain.set_keyless(model.keyless());
-    brain.set_pads_keyless(model.keyless());
-    if let Some(note) = model.untested_note() {
+    let keyless = common::device::Profile::here().keys.is_none();
+    brain.set_keyless(keyless);
+    brain.set_pads_keyless(keyless);
+    if let Some(note) = common::device::Profile::untested_note_here() {
         brain.say(&note);
     }
     if let Some(why) = set_error {

@@ -72,8 +72,10 @@ pub const HEAVY_PCT: u32 = 90;
 /// How often the watch looks, and how fast a sound's time forgets a busy moment (per look).
 const HEAVY_EVERY: Duration = Duration::from_secs(1);
 const HEAVY_FORGET: f32 = 0.93;
-/// The big cores the instruments share (`lived`'s HOST_CPUS).
-const BIG_CORES: usize = 3;
+/// The big cores the instruments share (the model's `CpuPlan::hosts`).
+fn big_cores() -> usize {
+    common::device::Profile::here().cpus.hosts.len()
+}
 
 /// The too-heavy watch: each sound's time per block, held at its highest while it decays, and
 /// the steps measured too heavy (song id, step id -> %). Ours (2026-12-13).
@@ -126,7 +128,7 @@ impl Brain {
                 on.push(*w as u32);
             }
         }
-        let p = pct(engine::balance::spread_worst(&on, BIG_CORES), period);
+        let p = pct(engine::balance::spread_worst(&on, big_cores()), period);
         if p >= HEAVY_PCT && p > self.heavy.pct(&key) {
             self.heavy.steps.insert(key, p);
             self.changed = true;

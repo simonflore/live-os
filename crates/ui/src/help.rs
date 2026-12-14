@@ -21,7 +21,7 @@
 //! the same numbers the screen is laid out with. A window that covers the footer starts with
 //! `covers: footer`, so the footer's topics from `common.md` stay out of its help.
 //!
-//! `buttons.md` has a topic per `engine::controls::Button` (its Rust name), with `label:` (what is
+//! `buttons.md` has a topic per `common::device::Button` (its Rust name; `engine::controls::Button` is the same), with `label:` (what is
 //! printed on the MPC), `shift:` (with SHIFT held) and `when <screen>:` lines that replace the
 //! general text on screens whose help id starts with `<screen>`.
 

@@ -259,6 +259,13 @@ impl Hosts for SimHosts {
     }
 }
 
+/// The panel drawn is the Key 37 G2's; its buttons are named by the notes they send there.
+const SIM: &common::device::SurfaceMap = &common::device::models::key37_g2::SURFACE;
+
+fn note(b: Button) -> u8 {
+    SIM.note(b).expect("the simulated panel has every button")
+}
+
 /// What the brain would light on the surface.
 #[derive(Default)]
 struct Lights {
@@ -276,8 +283,8 @@ impl Out for SimOut {
     fn led(&mut self, l: Led) {
         let mut g = self.lights.lock().unwrap();
         match l {
-            Led::Button { note, value } => {
-                g.buttons.insert(note, value);
+            Led::Button { button, value } => {
+                g.buttons.insert(note(button), value);
             }
             Led::Pad { index, rgb } => {
                 if let Some(p) = g.pads.get_mut(index as usize) {
@@ -290,7 +297,7 @@ impl Out for SimOut {
 
 fn buttons() -> Vec<(Button, String)> {
     (0..=127u8)
-        .filter_map(Button::from_note)
+        .filter_map(|n| SIM.button(n))
         .map(|b| {
             let raw = format!("{b:?}");
             let label = match b {
@@ -415,7 +422,7 @@ fn panel_thread(listener: TcpListener, tx: mpsc::Sender<Input>, lights: Arc<Mute
             "/" => respond(c, "text/html; charset=utf-8", &panel_html(&all)),
             "/state" => {
                 let g = lights.lock().unwrap();
-                let b: Vec<String> = all.iter().map(|(b, _)| format!("\"{}\":{}", b.note(), g.buttons.get(&b.note()).copied().unwrap_or(0))).collect();
+                let b: Vec<String> = all.iter().map(|(b, _)| format!("\"{}\":{}", note(*b), g.buttons.get(&note(*b)).copied().unwrap_or(0))).collect();
                 let p: Vec<String> = g.pads.iter().map(|c| format!("[{},{},{}]", c[0], c[1], c[2])).collect();
                 respond(c, "application/json", &format!("{{\"buttons\":{{{}}},\"pads\":[{}]}}", b.join(","), p.join(",")));
             }
@@ -424,7 +431,7 @@ fn panel_thread(listener: TcpListener, tx: mpsc::Sender<Input>, lights: Arc<Mute
                 let ev: Vec<Input> = match kind.as_str() {
                     "button" => all
                         .iter()
-                        .find(|(b, _)| b.note() as i32 == num("n"))
+                        .find(|(b, _)| note(*b) as i32 == num("n"))
                         .map(|&(button, _)| vec![Input::Surface(FromRender::Button { button, down: num("d") == 1 })])
                         .unwrap_or_default(),
                     "pad" => vec![Input::Surface(FromRender::Pad { pad: num("n") as u8, velocity: num("v").clamp(0, 127) as u8 })],
@@ -681,7 +688,7 @@ fn main() {
 fn panel_html(all: &[(Button, String)]) -> String {
     let buttons: String = all
         .iter()
-        .map(|(b, label)| format!("<button class=\"hw\" data-n=\"{}\">{}</button>", b.note(), label))
+        .map(|(b, label)| format!("<button class=\"hw\" data-n=\"{}\">{}</button>", note(*b), label))
         .collect();
     PANEL.replace("{{BUTTONS}}", &buttons)
 }

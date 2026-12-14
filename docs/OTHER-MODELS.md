@@ -1,6 +1,6 @@
 # Live OS on other Gen 2 MPCs
 
-Status: 2026-12-13. Minimal support built and tested on the Mac and in the cloud (unit and brain
+Status: 2026-12-14. Minimal support built and tested on the Mac and in the cloud (unit and brain
 tests). Nothing here was seen on a model other than the Key 37 G2: we have no other unit. Gen 1
 (32-bit) is out of scope.
 
@@ -16,6 +16,7 @@ control maps come from the people who own them.
 | Stock check | Seen (3.10.1 md5 in `tools/boot/stock-firmware`) | Ours: passes only if `/usr/bin/MPC` is the same file. Seen 10 Dec: the 3.10.1 image on our unit carries the model codes of every Gen 2 unit, so one shared image is likely; not verified. If it differs, Live OS does not start and says so |
 | Control surface | card id `M37`, Seen | found by name: the first USB-Audio card called "MPC …" (`common::device`). Not seen: the Live III and XL have a newer surface board, which may not be USB MIDI at all |
 | Surface missing | lived stops, superd starts it again | lived plays on without it (touch, USB and DIN keyboards) |
+| Device profile | `models/key37_g2.rs`, Seen | `models/one_g2.rs`, `live3.rs`, `xl.rs` in `crates/common/src/device/`: Reported facts, guesses marked, a `todo` list each (docs/DEVICES.md). An MPC no profile names gets `OTHER` |
 | Buttons, pads, Q-Links | Seen map (`docs/HARDWARE.md`) | the Key 37 map is used as a guess; a button may do the wrong thing |
 | Unknown controls | ignored | logged: up to 500 `lived: … unmapped control [..]` lines in the journal per run |
 | Keys | its keybed | none on One, Live and XL: a USB keyboard plugged in gets KEYS (plays the sounds) and CTRL by default, until the player sets its roles |
@@ -29,6 +30,8 @@ Pads that play the step's sounds as notes (an MPC OS keygroup-style mode), which
 keys wants, are a separate piece of work.
 
 ## Helping with a control map
+
+The map goes into your model's device profile; docs/DEVICES.md walks through it.
 
 If you own a One G2, Live III or XL:
 
@@ -47,4 +50,4 @@ If you own a One G2, Live III or XL:
   alone. Reported (10 Dec, firmware file names): the One G2 and Force G2 surfaces answer to other
   DFU bytes (00, 04), so their surface may stay silent until it is sent with theirs.
 - The panel size of each model; a panel larger than 1280x800 shows the screen in a corner.
-- A device profile per model (controls, LEDs, Q-Link count, outputs) once a map exists.
+- Each model's profile filled in from a unit (docs/DEVICES.md says how).
