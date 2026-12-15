@@ -15,7 +15,9 @@ use vst2::{resolve::library_path, Plugin, PluginState};
 const SAMPLE_RATE: u32 = 44100;
 const ANNOUNCED_BLOCK: i32 = 128;
 const USAGE: &str = "usage: plughost <plugin folder or .so> [--block 64] [--seconds 20] [--voices 4] \
-[--program 0] [--cpu 4|none] [--prio 70] [--free-run] [--wav out.wav] [--report out.json]";
+[--program 0] [--cpu 4|none] [--prio 70] [--free-run] [--input tone] [--channel 1] [--wav out.wav] [--report out.json]\n\
+--input tone feeds an effect a 220 Hz sine at -12 dBFS (processed in place, as an effect on the MPC).\n\
+--channel plays the pattern on that MIDI channel (1-16).";
 
 struct Args {
     plugin: PathBuf,
@@ -29,6 +31,10 @@ struct Args {
     wav: Option<PathBuf>,
     report: Option<PathBuf>,
     set_params: Vec<(i32, f32)>,
+    /// Audio in for an effect (`--input tone`): a 220 Hz sine at -12 dBFS.
+    tone: bool,
+    /// The MIDI channel the pattern plays on, 0-15 (`--channel 1-16`).
+    channel: u8,
 }
 
 fn parse(argv: &[String]) -> Result<Args, String> {
@@ -44,6 +50,8 @@ fn parse(argv: &[String]) -> Result<Args, String> {
         wav: None,
         report: None,
         set_params: Vec::new(),
+        tone: false,
+        channel: 0,
     };
     let mut plugin = None;
     let mut it = argv.iter();
@@ -63,6 +71,17 @@ fn parse(argv: &[String]) -> Result<Args, String> {
                 a.cpu = if v == "none" { None } else { Some(num("--cpu", Some(v))?) };
             }
             "--free-run" => a.free_run = true,
+            "--channel" => {
+                let c: u8 = num("--channel", it.next())?;
+                if !(1..=16).contains(&c) {
+                    return Err(format!("--channel: {c} is not 1-16"));
+                }
+                a.channel = c - 1;
+            }
+            "--input" => match it.next().map(|s| s.as_str()) {
+                Some("tone") => a.tone = true,
+                v => return Err(format!("--input: expected 'tone', got {v:?}")),
+            },
             "--wav" => a.wav = Some(it.next().ok_or("--wav needs a path")?.into()),
             "--report" => a.report = Some(it.next().ok_or("--report needs a path")?.into()),
             "--set-param" => {
@@ -83,6 +102,12 @@ fn parse(argv: &[String]) -> Result<Args, String> {
         return Err("--seconds must be positive".into());
     }
     Ok(a)
+}
+
+/// Sample `n` of the `--input tone` signal: 220 Hz at -12 dBFS.
+fn tone_at(n: u64) -> f32 {
+    let t = n as f64 / SAMPLE_RATE as f64;
+    (0.25 * (2.0 * std::f64::consts::PI * 220.0 * t).sin()) as f32
 }
 
 #[derive(Serialize)]
@@ -150,8 +175,22 @@ fn main() -> ExitCode {
             rt::sleep_until(t0 + i as u64 * block as u64 * 1_000_000_000 / SAMPLE_RATE as u64);
         }
         pattern.events_for((i * block) as u64, block as u32, &mut events);
+        for e in events.iter_mut().filter(|e| (0x80..0xF0).contains(&e.data[0])) {
+            e.data[0] = (e.data[0] & 0xF0) | args.channel;
+        }
+        if args.tone {
+            for f in 0..block {
+                let x = tone_at((i * block + f) as u64);
+                l[f] = x;
+                r[f] = x;
+            }
+        }
         let start = Instant::now();
-        plugin.process(&events, &mut l, &mut r);
+        if args.tone {
+            plugin.process_in_place(&events, &mut l, &mut r);
+        } else {
+            plugin.process(&events, &mut l, &mut r);
+        }
         timings.push(start.elapsed().as_nanos() as u64);
         if args.wav.is_some() {
             for f in 0..block {
@@ -200,4 +239,37 @@ fn main() -> ExitCode {
     }
     plugin.close();
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(s: &str) -> Vec<String> {
+        s.split(' ').map(String::from).collect()
+    }
+
+    #[test]
+    fn input_tone_is_parsed_and_anything_else_refused() {
+        assert!(parse(&argv("fx.so --input tone")).unwrap().tone);
+        assert!(!parse(&argv("fx.so")).unwrap().tone);
+        assert!(parse(&argv("fx.so --input noise")).is_err());
+        assert!(parse(&argv("fx.so --input")).is_err());
+    }
+
+    #[test]
+    fn a_channel_is_1_to_16() {
+        assert_eq!(parse(&argv("x.so")).unwrap().channel, 0);
+        assert_eq!(parse(&argv("x.so --channel 2")).unwrap().channel, 1);
+        assert!(parse(&argv("x.so --channel 0")).is_err());
+        assert!(parse(&argv("x.so --channel 17")).is_err());
+    }
+
+    #[test]
+    fn the_tone_is_a_quiet_220_hz_sine() {
+        let peak = (0..SAMPLE_RATE as u64).map(tone_at).fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!((peak - 0.25).abs() < 1e-3, "peak {peak}");
+        // Eleven periods of 220 Hz are exactly 2205 samples: the sine is back where it started.
+        assert!((tone_at(0) - tone_at(2205)).abs() < 1e-4);
+    }
 }

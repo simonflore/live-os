@@ -612,6 +612,10 @@ fn run(args: Args) -> Result<u8, String> {
 
     let block = args.block as usize;
     let mut mgr = HostManager::new(&base, &vsthost, args.block);
+    if let Some(caps) = engine::cgroup::Caps::here(engine::cgroup::default_max_mb()) {
+        eprintln!("engine: each plugin host capped at {} MB", caps.max_mb());
+        mgr.set_caps(caps);
+    }
     let mut engine = Engine::new(args.block);
     let mut slots: Vec<SlotId> = Vec::new();
     for (i, p) in args.plugins.iter().enumerate() {

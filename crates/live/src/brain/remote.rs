@@ -58,8 +58,9 @@ pub struct Remote {
     /// did. Inverses aim at sounds by their place on the step, so an undo is refused once the
     /// sounds there changed (an add or remove on the screen) and the place points elsewhere.
     undo: Vec<(Position, Vec<String>, Ask, String)>,
-    /// Notes `Ask::Play` holds, and when each is let go.
-    playing: Vec<(Instant, u8)>,
+    /// What `Ask::Play` holds (its notes and the sustain pedal), and the message that lets
+    /// each go, with when.
+    playing: Vec<(Instant, [u8; 3])>,
     /// `Brain::scratch_epoch` when the undo list was last good: edits made on or before the
     /// scratch step aim at sounds that are gone once it begins or ends, however it ends.
     epoch: u64,
@@ -105,18 +106,26 @@ impl Remote {
                 b.changed = true;
                 Ok(json!({ "undone": what, "left": self.undo.len() }))
             }
-            Ask::Play { notes, velocity, ms } => {
+            Ask::Play { notes, velocity, ms, sustain_ms } => {
                 // A note over 127 is no note: refused whole, so the answer never names a note
                 // that was not played.
                 if let Some(n) = notes.iter().find(|&&n| n > 127) {
                     return Err(format!("Notes are 0..127 (60 is C4), not {n}: nothing was played"));
                 }
-                let until = Instant::now() + Duration::from_millis(ms.min(MAX_PLAY_MS) as u64);
+                let now = Instant::now();
+                let until = now + Duration::from_millis(ms.min(MAX_PLAY_MS) as u64);
+                // The pedal goes down first, as a player's foot does, and the keybed's CC 64
+                // reaches the sounds that follow the sustain pedal.
+                let sustain_ms = sustain_ms.map(|s| s.min(MAX_PLAY_MS));
+                if let Some(s) = sustain_ms {
+                    o.render(ToRender::Keys([0xB0, 64, 127]));
+                    self.playing.push((now + Duration::from_millis(s as u64), [0xB0, 64, 0]));
+                }
                 for &n in notes.iter().filter(|&&n| n < 128) {
                     o.render(ToRender::Keys([0x90, n, velocity.clamp(1, 127)]));
-                    self.playing.push((until, n));
+                    self.playing.push((until, [0x80, n, 0]));
                 }
-                Ok(json!({ "playing": notes.iter().map(|&n| note_name(n)).collect::<Vec<_>>(), "ms": ms.min(MAX_PLAY_MS) }))
+                Ok(json!({ "playing": notes.iter().map(|&n| note_name(n)).collect::<Vec<_>>(), "ms": ms.min(MAX_PLAY_MS), "sustain_ms": sustain_ms }))
             }
             Ask::Scratch { .. } => Ok(b.remote(ask, h, o)?.0), // the undo list goes (`epoch`)
             ask => {
@@ -134,11 +143,11 @@ impl Remote {
         }
     }
 
-    /// Lets go of the notes `Ask::Play` held long enough.
+    /// Lets go of the notes and the pedal `Ask::Play` held long enough.
     pub fn tick(&mut self, o: &mut dyn Out, now: Instant) {
-        self.playing.retain(|&(until, n)| {
+        self.playing.retain(|&(until, m)| {
             if now >= until {
-                o.render(ToRender::Keys([0x80, n, 0]));
+                o.render(ToRender::Keys(m));
                 false
             } else {
                 true

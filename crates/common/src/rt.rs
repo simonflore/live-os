@@ -21,9 +21,32 @@ fn warn(who: &str, step: &str) {
     eprintln!("{who}: warning: {step} failed ({}); timings are not real-time", std::io::Error::last_os_error());
 }
 
+/// How `setup_with` locks the process's memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lock {
+    /// Every page mapped now and later, brought in at once (`MCL_CURRENT | MCL_FUTURE`). Each
+    /// thread's whole stack is brought in and locked too: 8 MB for a C or C++ thread.
+    All,
+    /// Every page as it is first touched, and the pages in use now (adds `MCL_ONFAULT`): a page
+    /// nobody touches takes no memory. Measured 2026-12-14 in a test process with four idle
+    /// threads: 34 MB resident with `All`, 1 MB with this. But what was mapped and not touched
+    /// yet (sample files, large zeroed buffers) faults in later, on whichever thread touches it
+    /// first, the audio thread included: opt-in only. The calling thread's stack is touched first
+    /// (`STACK_TOUCH`).
+    OnFault,
+}
+
+/// How much of the calling thread's stack `Lock::OnFault` brings in up front.
+const STACK_TOUCH: usize = 256 * 1024;
+
 /// SCHED_FIFO at `prio` for the calling thread, pinned to `cpu` (when given), memory locked
 /// for the whole process. `who` prefixes the warnings.
 pub fn setup(who: &str, cpu: Option<usize>, prio: i32) -> RtStatus {
+    setup_with(who, cpu, prio, Lock::All)
+}
+
+/// `setup`, locking memory the way `lock` says.
+pub fn setup_with(who: &str, cpu: Option<usize>, prio: i32, lock: Lock) -> RtStatus {
     let rc = unsafe {
         let mut p: libc::sched_param = std::mem::zeroed();
         p.sched_priority = prio;
@@ -46,7 +69,7 @@ pub fn setup(who: &str, cpu: Option<usize>, prio: i32) -> RtStatus {
             ok
         }
     };
-    let mlocked = lock_memory();
+    let mlocked = lock_memory(lock);
     if !mlocked {
         warn(who, "mlockall");
     }
@@ -132,12 +155,31 @@ pub fn repin(_pid: u32, _from: usize, _to: usize) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn lock_memory() -> bool {
+fn lock_memory(lock: Lock) -> bool {
+    if lock == Lock::OnFault {
+        if unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE | libc::MCL_ONFAULT) } == 0 {
+            touch_stack();
+            return true;
+        }
+        // A kernel without MCL_ONFAULT (before 4.4) refuses it: lock it all, as before.
+    }
     unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) == 0 }
 }
 
+/// Writes `STACK_TOUCH` bytes of the calling thread's stack, so those pages are in and locked.
+#[cfg(target_os = "linux")]
+#[inline(never)]
+fn touch_stack() {
+    let mut buf = [0u8; STACK_TOUCH];
+    for i in (0..STACK_TOUCH).step_by(4096) {
+        // Volatile: the writes must happen, though nothing reads them.
+        unsafe { std::ptr::write_volatile(buf.as_mut_ptr().add(i), 1) };
+    }
+    std::hint::black_box(&buf);
+}
+
 #[cfg(not(target_os = "linux"))]
-fn lock_memory() -> bool {
+fn lock_memory(_lock: Lock) -> bool {
     false
 }
 

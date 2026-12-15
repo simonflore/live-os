@@ -6392,15 +6392,16 @@ export component App inherits Window {
                     }
                 }
                 moved => {
-                    if (z.mode == 0 && self.pressed && (self.dragged || abs(self.pressed-y - self.mouse-y) >= 6px)) {
+                    // Mode 3: a bar that fills as its value falls (a drawbar): down turns it up.
+                    if ((z.mode == 0 || z.mode == 3) && self.pressed && (self.dragged || abs(self.pressed-y - self.mouse-y) >= 6px)) {
                         self.dragged = true;
                         self.last-tap = -10s;
-                        root.panel-set(z.param, Math.clamp(self.start + (self.pressed-y - self.mouse-y) / 300px, 0, 1));
+                        root.panel-set(z.param, Math.clamp(self.start + (z.mode == 3 ? -1 : 1) * (self.pressed-y - self.mouse-y) / 300px, 0, 1));
                     }
                 }
                 clicked => {
                     // A double tap on a knob without dragging: back to its zero, when it has one.
-                    if (z.mode == 0 && !self.dragged) {
+                    if ((z.mode == 0 || z.mode == 3) && !self.dragged) {
                         if (animation-tick() - self.last-tap < 400ms) {
                             self.last-tap = -10s;
                             root.send("{\"cmd\":\"reset_param\",\"param\":" + z.param + "}");

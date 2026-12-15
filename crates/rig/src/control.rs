@@ -332,6 +332,9 @@ pub enum Ask {
         velocity: u8,
         #[serde(default = "ms")]
         ms: u32,
+        /// The sustain pedal held down from before the notes for this long (ms), then let up.
+        #[serde(default)]
+        sustain_ms: Option<u32>,
     },
     /// Sound `layer`'s arp: removed (`remove`), or made from a pattern (`pattern`, by name) and/or
     /// `settings` (the fields of `arp::Arp` to change; with `replace`, the whole arp).
@@ -602,7 +605,7 @@ mod tests {
         let r: Request = serde_json::from_str(r#"{"id":5,"ask":"set_fx","delay_note":"1/8."}"#).unwrap();
         assert_eq!(r.ask, Ask::SetFx(FxEdit { delay_note: Some("1/8.".into()), ..Default::default() }));
         let r: Request = serde_json::from_str(r#"{"id":6,"ask":"play","notes":[60,64,67]}"#).unwrap();
-        assert_eq!(r.ask, Ask::Play { notes: vec![60, 64, 67], velocity: 100, ms: 800 });
+        assert_eq!(r.ask, Ask::Play { notes: vec![60, 64, 67], velocity: 100, ms: 800, sustain_ms: None });
         assert!(!Ask::Status.writes() && Ask::Undo.writes());
     }
 

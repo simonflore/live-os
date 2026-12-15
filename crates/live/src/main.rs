@@ -341,6 +341,10 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
     // same blocks either way; killing a starved host only costs a reload of seconds.
     let timeouts = engine::Timeouts { stall_ms: 1000, ..engine::Timeouts::default() };
     let mut mgr = HostManager::with_timeouts(&base, &vsthost, args.block, timeouts);
+    if let Some(caps) = engine::cgroup::Caps::here(engine::cgroup::default_max_mb()) {
+        eprintln!("lived: each plugin host capped at {} MB", caps.max_mb());
+        mgr.set_caps(caps);
+    }
     let mut engine = Engine::new(args.block);
     engine.set_volume_now(engine::volume::gain(volume_start));
     let mut slots = Vec::with_capacity(SLOTS);

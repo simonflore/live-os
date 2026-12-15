@@ -49,6 +49,8 @@ jobs:
           LIVEOS_REPORT_DSN: ${{ secrets.LIVEOS_REPORT_DSN }}
           # Where the units look for updates (docs/updates.md): this repository's latest release.
           LIVEOS_UPDATE_FEED: ${{ github.server_url }}/${{ github.repository }}/releases/latest/download/
+          # Live OS's own plugin packages for Get plugins (docs/lv2.md): the "plugins" release.
+          LIVEOS_PLUGIN_CATALOG: ${{ github.server_url }}/${{ github.repository }}/releases/download/plugins/catalog.json
           # Where each update check is counted (tools/ping-server, docs/updates.md): a repository
           # variable; empty means nothing is counted.
           LIVEOS_PING_URL: ${{ vars.LIVEOS_PING_URL }}

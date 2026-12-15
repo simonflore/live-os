@@ -340,7 +340,7 @@ impl Brain {
             o.render(ToRender::Zone { slot: s as u8, zone });
         }
         let m = self.apply_midi(o);
-        o.render(ToRender::Current(self.current_mask | m));
+        o.render(ToRender::Current(self.keyed(self.current_mask) | m));
         self.changed = true;
     }
 

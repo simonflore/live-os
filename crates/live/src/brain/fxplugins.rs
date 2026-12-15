@@ -83,7 +83,7 @@ impl Brain {
 
     /// Stops one FX plugin host and frees its slot.
     pub(super) fn stop_fx_host(&mut self, r: usize, h: &mut dyn Hosts, o: Option<&mut dyn Out>) {
-        h.release(r);
+        self.release_host(r, h);
         self.used[r] = false;
         self.names.remove(&r);
         self.shapes.remove(&r);

@@ -23,6 +23,85 @@ use vst2::{MidiEvent, Plugin, MAX_EVENTS};
 const USAGE: &str = "usage: vsthost --region <slot-N.shm> --spec <spec.json>\n\
     the wake FIFO is the region path with .shm replaced by .fifo";
 
+/// Stack for each thread the plugin starts, KB (`default_thread_stack`).
+const THREAD_STACK_KB: usize = 1024;
+
+/// Sets the stack size new threads get when their creator does not choose one. True when set.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn default_thread_stack(bytes: usize) -> bool {
+    extern "C" {
+        fn pthread_setattr_default_np(attr: *const libc::pthread_attr_t) -> libc::c_int;
+    }
+    unsafe {
+        let mut a: libc::pthread_attr_t = std::mem::zeroed();
+        if libc::pthread_attr_init(&mut a) != 0 {
+            return false;
+        }
+        let ok = libc::pthread_attr_setstacksize(&mut a, bytes) == 0 && pthread_setattr_default_np(&a) == 0;
+        libc::pthread_attr_destroy(&mut a);
+        ok
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn default_thread_stack(_bytes: usize) -> bool {
+    false
+}
+
+/// The plugin's heap, MB: what malloc holds from the system (`arena`) and how much of that is
+/// free inside it (`free`). Seen 14 Dec 2026: the stage piano and synth hosts grew by 54 to 138 MB
+/// over a set tour, their memory spread over 4 to 5 malloc arenas (one per thread that allocates), all
+/// locked. Logged after each sound load, to see how much of the growth is free space malloc
+/// keeps (which a trim could give back) and how much the plugin really holds.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn heap_mb() -> (u64, u64) {
+    // SAFETY: plain glibc query.
+    let m = unsafe { libc::mallinfo2() };
+    let arena = (m.arena + m.hblkhd) as u64 >> 20;
+    (arena, m.fordblks as u64 >> 20)
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn heap_mb() -> (u64, u64) {
+    (0, 0)
+}
+
+/// Caps how many malloc arenas the plugin's threads spread over (`VSTHOST_ARENAS`, unset: glibc's
+/// default of 8 per core). Fewer arenas reuse each other's free space, but threads then share
+/// arena locks: a plugin that allocates on its audio thread could wait on a loading thread. Off
+/// until measured on the unit.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn cap_arenas(n: i32) -> bool {
+    // SAFETY: set before the plugin is loaded, from the only thread.
+    unsafe { libc::mallopt(libc::M_ARENA_MAX, n) == 1 }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn cap_arenas(_n: i32) -> bool {
+    false
+}
+
+/// Gives free heap back after a sound load (`VSTHOST_TRIM=1`, off by default): with memory locked
+/// malloc cannot return it (the kernel refuses to drop locked pages), so the host unlocks, trims
+/// and locks again. Locking again brings back any page dropped meanwhile, on this thread, not the
+/// audio thread.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn trim_heap(locked: bool) {
+    // SAFETY: plain libc calls; the audio thread keeps running on pages that stay mapped.
+    unsafe {
+        if locked {
+            libc::munlockall();
+        }
+        libc::malloc_trim(0);
+        if locked {
+            libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE);
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn trim_heap(_locked: bool) {}
+
 /// Maximum concurrent control socket connections.
 const MAX_CTL_CONNS: usize = 16;
 /// Maximum bytes accepted for a single JSON-line control request (8 MiB).
@@ -96,6 +175,20 @@ fn main() {
     if let Some(ms) = std::env::var("VSTHOST_LOAD_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
         std::thread::sleep(std::time::Duration::from_millis(ms));
     }
+    // Threads the plugin starts get `THREAD_STACK_KB` of stack, not the 8 MB the stack limit
+    // gives by default: every page of a stack is locked and brought in (mlockall below), so each
+    // plugin thread cost 8 MB. Measured 2026-12-14 in a test process: four threads 34 MB, 6 MB with
+    // 1 MB stacks. Plugins are written for 1 MB (Windows' default; macOS gives 512 KB).
+    // VSTHOST_THREAD_STACK_KB sets another size, 0 keeps the default.
+    let stack_kb = std::env::var("VSTHOST_THREAD_STACK_KB").ok().and_then(|v| v.parse().ok()).unwrap_or(THREAD_STACK_KB);
+    if stack_kb > 0 && !default_thread_stack(stack_kb * 1024) {
+        eprintln!("vsthost: warning: thread stack size not set, plugin threads take the default");
+    }
+    if let Some(n) = std::env::var("VSTHOST_ARENAS").ok().and_then(|v| v.parse::<i32>().ok()).filter(|&n| n > 0) {
+        if !cap_arenas(n) {
+            eprintln!("vsthost: warning: malloc arenas not capped");
+        }
+    }
     let mut plugin = vst2::resolve::library_path(&spec.plugin)
         .and_then(|lib| Plugin::load(&lib))
         .unwrap_or_else(|e| fail(format!("load {}: {e}", spec.plugin.display())));
@@ -115,11 +208,18 @@ fn main() {
     let inbox: Arc<Mutex<VecDeque<Job>>> = Arc::new(Mutex::new(VecDeque::new()));
     if current() {
         let ctl = plugin.ctl();
-        let jobs = spawn_worker(ctl, region.clone(), generation, audio.clone(), on_audio.then(|| inbox.clone()));
+        // Locked below (the RT setup) unless asked to lock only touched pages, where a trim is left
+        // alone: relocking would differ.
+        let locked = spec.rt.is_some();
+        let jobs = spawn_worker(ctl, region.clone(), generation, audio.clone(), on_audio.then(|| inbox.clone()), locked);
         spawn_ctl(hostlink::ctl::path_for(&region_path), jobs);
     }
     if let Some(rt) = spec.rt {
-        let st = common::rt::setup("vsthost", rt.cpu, rt.prio);
+        // Memory is locked and brought in whole, as before (what the plugin mapped while loading,
+        // sample data included). VSTHOST_MLOCK=onfault locks pages only as they are touched:
+        // smaller, but the audio thread then faults on what the load mapped and did not touch.
+        let lock = if std::env::var_os("VSTHOST_MLOCK").is_some_and(|v| v == "onfault") { common::rt::Lock::OnFault } else { common::rt::Lock::All };
+        let st = common::rt::setup_with("vsthost", rt.cpu, rt.prio, lock);
         common::rt::flush_to_zero();
         eprintln!("vsthost: rt fifo={} affinity={} mlocked={} (cpu {:?}, prio {})", st.fifo, st.affinity, st.mlocked, rt.cpu, rt.prio);
     }
@@ -244,8 +344,11 @@ fn spawn_worker(
     generation: u32,
     audio: Arc<Audio>,
     on_audio: Option<Arc<Mutex<VecDeque<Job>>>>,
+    locked: bool,
 ) -> std::sync::mpsc::Sender<Job> {
     let (tx, rx) = std::sync::mpsc::channel::<Job>();
+    let onfault = std::env::var_os("VSTHOST_MLOCK").is_some_and(|v| v == "onfault");
+    let trim = std::env::var_os("VSTHOST_TRIM").is_some_and(|v| v == "1") && !(locked && onfault);
     std::thread::spawn(move || {
         let mut next_epoch = 0u64;
         let is_current = || region.shared().generation.load(Ordering::Acquire) == generation;
@@ -280,6 +383,15 @@ fn spawn_worker(
                         region.shared().ctl_busy.store(0, Ordering::Release);
                     }
                     if load {
+                        // Still faded out: a malloc lock held here costs no heard block.
+                        let (before, free) = heap_mb();
+                        if trim {
+                            trim_heap(locked);
+                            let (after, left) = heap_mb();
+                            eprintln!("vsthost: heap after a load {before} MB ({free} free), trimmed to {after} MB ({left} free)");
+                        } else {
+                            eprintln!("vsthost: heap after a load {before} MB ({free} free)");
+                        }
                         audio.mute_epoch.store(0, Ordering::Release);
                     }
                     resp

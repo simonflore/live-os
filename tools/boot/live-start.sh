@@ -52,12 +52,24 @@ if [ -n "$net" ]; then
     echo "safety net: stock app back in $net min"
 fi
 systemctl stop acvs
+# The stock app's plugin picture cache: raw images it writes to tmpfs (RAM) as it starts and keeps
+# open in nothing once stopped. Seen 14 Dec 2026: 208 files, 504 MB of the 4 GB, all written in
+# 14 s while the stock app booted. Gone, Live OS has that memory; the stock app makes them again
+# when it starts (Ours: a guess from their names and timing, not checked yet).
+strips="${MPC_FILMSTRIPS:-/var/volatile/tmp/filmstrips}"
+if [ -d "$strips" ]; then
+    kb=$(du -sk "$strips" 2>/dev/null | cut -f1)
+    rm -f "$strips"/temp_*.img
+    echo "stock app picture cache cleared: ${kb:-0} kB"
+fi
 # OOMPolicy=continue: when the kernel stops a plugin host for memory, systemd must not stop all
 # of Live OS with it (seen 9 Dec: one host killed, the whole unit stopped, the screen went dark).
+# Delegate=memory: the engine gives each plugin host its own memory cap (cgroup v2, engine::cgroup).
+# Only memory: the cpu controller could get in the way of the real-time priorities.
 # TimeoutStopSec: longer than superd's grace (30 s), which is longer than lived's save on a stop.
 # When the unit cannot be started, the MPC app comes back: without it the screen stays dark until a
 # restart.
-if ! systemd-run --quiet --unit=mpc-live --collect -p KillMode=mixed -p TimeoutStopSec=35 -p OOMPolicy=continue \
+if ! systemd-run --quiet --unit=mpc-live --collect -p KillMode=mixed -p TimeoutStopSec=35 -p OOMPolicy=continue -p Delegate=memory \
     "$RUN/bin/superd" "$LIVE/live.conf"; then
     echo "live-start.sh: mpc-live did not start; starting the MPC app again" >&2
     systemctl stop mpc-live-net.timer 2>/dev/null || true

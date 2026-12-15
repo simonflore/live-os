@@ -55,7 +55,7 @@ impl Profile {
     }
 }
 
-/// Where Linux names the board. Seen 2026-12-09 on ours: "Akai Professional MPC Key 37 G2".
+/// Where Linux names the board. Seen 2026-12-14 on ours: "Akai Professional MPC Key 37 (Gen 2)".
 pub const MODEL_FILE: &str = "/proc/device-tree/model";
 
 /// The card name in a device (`hw:SURFACE,0,1`) that stands for the MPC's own control surface,
@@ -197,6 +197,7 @@ mod tests {
     fn models_find_their_profile() {
         let p = |t: &str| Model::from_tree(t).profile().id;
         assert_eq!(p("Akai Professional MPC Key 37 G2\0"), "key37-g2");
+        assert_eq!(p("Akai Professional MPC Key 37 (Gen 2)\0"), "key37-g2", "as our unit names itself");
         assert_eq!(p(""), "key37-g2", "off the MPC");
         assert_eq!(p("Akai Professional MPC Live III\0"), "live3");
         assert_eq!(p("Akai Professional MPC One G2"), "one-g2");

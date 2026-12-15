@@ -6,6 +6,7 @@
 
 pub mod alsa;
 pub mod balance;
+pub mod cgroup;
 pub mod conceal;
 pub mod delay;
 pub mod controls;

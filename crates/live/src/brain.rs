@@ -296,8 +296,24 @@ pub trait Hosts {
     fn rss_mb(&self, _slot: usize) -> Option<u64> {
         None
     }
+    /// Taking over hosts a previous brain left playing (a brain restart): every host asked for
+    /// now is one that runs already, so none waits in the load queue (a slot not asked for before
+    /// the takeover ends is let go).
+    fn adopting(&self) -> bool {
+        false
+    }
+    /// The slot's host's anonymous memory, MB (smaps_rollup `Anonymous`): its heap and what it
+    /// wrote, which no other process shares. Another instance of the same plugin needs about
+    /// this much again; its code and read-only file pages are shared with the first. None when
+    /// unknown: `rss_mb` is used instead.
+    fn anon_mb(&self, _slot: usize) -> Option<u64> {
+        None
+    }
     /// Restarts the slot's host with the state it was last told to remember.
     fn restart(&mut self, _slot: usize) {}
+    /// Where the slot's host stands when the kernel must stop one for memory (its
+    /// `oom_score_adj`): the higher, the sooner. Set again every few seconds and on each move.
+    fn kill_order(&mut self, _slot: usize, _score: i32) {}
     /// The engine stats as they are now (None: not known here).
     fn engine_stats(&self) -> Option<RawStats> {
         None
@@ -347,6 +363,8 @@ pub const GAPLESS_MARGIN_MB: u64 = 600;
 pub const REVIVE_EVERY: Duration = Duration::from_secs(30);
 /// ...what it takes being what a running instance of its plugin holds, or else this.
 pub const NEW_SOUND_MB: u64 = 150;
+/// Hosts loading at once at most (`Brain::pump`); more wait their turn. Ours (2026-12-14).
+pub const MAX_LOADS: usize = 2;
 
 /// Where the brain's words go: the render thread, the DIN port, the surface lights.
 pub trait Out {
@@ -370,6 +388,9 @@ struct Loaded {
     slots: HashMap<String, Vec<usize>>,
     /// Edited since its file was written.
     edited: bool,
+    /// Steps whose sounds are not placed yet (`load_song` with `first_only`): their slots are all
+    /// `NO_SLOT` until `complete_song` places them, once the song is the one playing.
+    waiting: Vec<String>,
 }
 
 /// How long a dropout keeps the engine light amber.
@@ -577,6 +598,29 @@ pub struct Brain {
     muted: u64,
     /// Each running host's lean size, MB: measured after it starts, before it is browsed.
     rss_base: HashMap<usize, u64>,
+    /// What each device held (unshared, MB) when first measured after its host started: a device
+    /// that grows well past it is started afresh when next handed a sound out of play (`give_device`).
+    device_base: HashMap<usize, u64>,
+    /// Inside `ready_ahead`: devices handed a sound are out of play.
+    readying: bool,
+    /// The plugin each slot was last started with (`assign`): what a slot still loading will
+    /// take, for `loading_mb`. A released slot keeps its entry until it is started again; only
+    /// slots in use and loading are read.
+    slot_plugin: HashMap<usize, String>,
+    /// `free_memory` let a warm song go since this was last cleared.
+    went_short: bool,
+    /// The song before is being loaded (`hold_around`): `free_memory` keeps the next song, and
+    /// a sound that does not fit sets `refused` instead of a message.
+    protect_next: bool,
+    refused: bool,
+    /// Hosts waiting to start (`Brain::pump`), in the order asked.
+    queue: Vec<memory::Queued>,
+    /// The song whose sounds are being placed (`load_song`, `complete_song`): what a host queued
+    /// now is for.
+    loading_song: Option<String>,
+    /// The most a first instance of each plugin was seen to hold (RSS), MB: what one takes when
+    /// none runs to measure (`need_mb`).
+    learned_mb: HashMap<String, u64>,
     tidy_checked: Option<Instant>,
     /// The devices running, by plugin ("Stage Piano"): those `Global::devices` starts with the
     /// show, then any a step needed more of. Device d runs on slot `device_slot[d]`, all night.
@@ -858,6 +902,15 @@ impl Brain {
             gapless_shared: Default::default(),
             muted: 0,
             rss_base: HashMap::new(),
+            device_base: HashMap::new(),
+            readying: false,
+            slot_plugin: HashMap::new(),
+            went_short: false,
+            protect_next: false,
+            refused: false,
+            queue: Vec::new(),
+            loading_song: None,
+            learned_mb: HashMap::new(),
             tidy_checked: None,
             devices: Vec::new(),
             device_slot: Vec::new(),
@@ -1219,6 +1272,16 @@ impl Brain {
         if !here_held {
             self.hold_around(p, &keep, h, o);
         }
+        if here_held {
+            // Held ahead with its first step only, and this is another step (a jump to it):
+            // its sounds are placed now, so it plays.
+            let g = self.set.song(p.song).map(|x| x.song_id.clone());
+            if let (Some(g), Some(src)) = (g, self.source()) {
+                if self.loaded.get(&g).is_some_and(|l| l.waiting.contains(&src)) {
+                    self.complete_song(&g, h);
+                }
+            }
+        }
         if cut {
             self.cut_held(o); // Gapless off: the notes held end before the new sound plays
         }
@@ -1231,6 +1294,18 @@ impl Brain {
         }
         self.quiet_idle(o, Instant::now()); // what was just loaded ahead is not heard
         self.ready_ahead(h, Instant::now());
+        self.rank_hosts(h);
+    }
+
+    /// Of the current step's slots in `mask`, those the keys play: a sound muted on this scene
+    /// (or left out of a solo) gets no notes, so its plugin renders nothing. Seen 2026-12-15:
+    /// muting a sound saved no CPU, its plugin played every note into a gain of 0. Its notes
+    /// still held end where they started (`engine::keys::Router`); it stays loaded and heard
+    /// as part of the step (`current_mask`), so unmuting is instant.
+    fn keyed(&self, mask: u64) -> u64 {
+        let (ii, soloing) = (self.on_ii(), self.soloing());
+        let Some((ls, slots)) = self.cur_layers() else { return mask };
+        ls.iter().zip(slots).filter(|(l, &s)| s < 64 && !l.is_midi_out() && (l.muted(ii) || (soloing && !self.solo.contains(&s)))).fold(mask, |m, (_, &s)| m & !(1 << s))
     }
 
     /// The current step's slots and their own chains.
@@ -1298,7 +1373,9 @@ impl Brain {
         }
     }
 
-    fn load_song(&mut self, song: &Song, h: &mut dyn Hosts) {
+    /// Holds song `song` ready. `first_only`: only its first step's sounds now (the song next
+    /// to the one playing needs no more at the change), the rest once it plays (`complete_song`).
+    fn load_song(&mut self, song: &Song, h: &mut dyn Hosts, first_only: bool) {
         self.gapless_shared.remove(&song.song_id); // found again as it loads
         let kept = self.unsaved.remove(&song.song_id);
         let edited = kept.is_some();
@@ -1318,34 +1395,87 @@ impl Brain {
         let mut sounds = sounds;
         let seeded = self.seed_extra(song, &mut sounds);
         let edited = edited || seeded;
+        let first = if first_only { sounds.source_step(&Self::sequence(song), 0).map(str::to_string) } else { None };
         let mut slots = HashMap::new();
+        let mut waiting = Vec::new();
+        self.loading_song = Some(song.song_id.clone());
         for (step, st) in sounds.steps.iter_mut() {
-            // Each device layer gets a device of its kind the step does not use yet.
-            for i in 0..st.layers.len() {
-                let plugin = st.layers[i].plugin.clone();
-                if self.devtab.kind(&plugin).is_some() {
-                    let taken: Vec<Layer> = st.layers[..i].to_vec();
-                    let state = st.layers[i].state.clone();
-                    st.layers[i].device = match self.free_device(&plugin, &state, &taken, &song.song_id, h) {
-                        Ok(d) => {
-                            self.claimed.extend(d.map(usize::from));
-                            d
-                        }
-                        Err(e) => {
-                            self.message = e;
-                            None
-                        }
-                    };
+            if first_only && first.as_deref() != Some(step.as_str()) {
+                // Placed once the song plays (`complete_song`): no host, no device yet.
+                for l in st.layers.iter_mut() {
+                    l.device = None;
                 }
+                slots.insert(step.clone(), vec![NO_SLOT; st.layers.len()]);
+                waiting.push(step.clone());
+                continue;
             }
-            let mut v: Vec<usize> = Vec::with_capacity(st.layers.len());
-            for l in &st.layers {
-                let s = self.instantiate(l, &v, h).unwrap_or(NO_SLOT);
-                v.push(s);
-            }
+            let v = self.place_step(&song.song_id, &mut st.layers, h);
             slots.insert(step.clone(), v);
         }
-        self.loaded.insert(song.song_id.clone(), Loaded { sounds, slots, edited });
+        self.loading_song = None;
+        self.loaded.insert(song.song_id.clone(), Loaded { sounds, slots, edited, waiting });
+        self.claimed.clear();
+    }
+
+    /// Places the layers of one step of song `g`: each device layer takes a device of its kind
+    /// the step does not use yet, each other layer a slot (shared or started). The step's slots.
+    fn place_step(&mut self, g: &str, layers: &mut [Layer], h: &mut dyn Hosts) -> Vec<usize> {
+        for i in 0..layers.len() {
+            let plugin = layers[i].plugin.clone();
+            if self.devtab.kind(&plugin).is_some() {
+                let taken: Vec<Layer> = layers[..i].to_vec();
+                let state = layers[i].state.clone();
+                layers[i].device = match self.free_device(&plugin, &state, &taken, g, h) {
+                    Ok(d) => {
+                        self.claimed.extend(d.map(usize::from));
+                        d
+                    }
+                    Err(e) => {
+                        self.refused = true;
+                        if !self.protect_next {
+                            self.message = e;
+                        }
+                        None
+                    }
+                };
+            }
+        }
+        let mut v: Vec<usize> = Vec::with_capacity(layers.len());
+        for l in layers.iter() {
+            let s = self.instantiate(l, &v, h).unwrap_or(NO_SLOT);
+            v.push(s);
+        }
+        v
+    }
+
+    /// Places the steps of song `g` that `load_song` left waiting (it was loaded ahead with its
+    /// first step only): the step playing first, then the others in the song's order.
+    fn complete_song(&mut self, g: &str, h: &mut dyn Hosts) {
+        let Some(l) = self.loaded.get_mut(g) else { return };
+        if l.waiting.is_empty() {
+            return;
+        }
+        let mut waiting = std::mem::take(&mut l.waiting);
+        if let Some(song) = self.set.songs().find(|s| s.song_id == g).cloned() {
+            let seq = Self::sequence(&song);
+            let here = if self.song().is_some_and(|s| s.song_id == g) { self.pos.step } else { 0 };
+            let order = |st: &String| seq.iter().position(|x| x == st).map_or(usize::MAX, |i| (i + seq.len() - here.min(seq.len())) % seq.len().max(1));
+            waiting.sort_by_key(order);
+        }
+        self.loading_song = Some(g.to_string());
+        for step in waiting {
+            let Some(mut layers) = self.loaded.get(g).and_then(|l| l.sounds.steps.get(&step)).map(|st| st.layers.clone()) else { continue };
+            let v = self.place_step(g, &mut layers, h);
+            if let Some(l) = self.loaded.get_mut(g) {
+                if let Some(st) = l.sounds.steps.get_mut(&step) {
+                    for (own, new) in st.layers.iter_mut().zip(&layers) {
+                        own.device = new.device;
+                    }
+                }
+                l.slots.insert(step, v);
+            }
+        }
+        self.loading_song = None;
         self.claimed.clear();
     }
 
@@ -1390,14 +1520,17 @@ impl Brain {
             return None;
         };
         if !self.free_memory(self.need_mb(&l.plugin, h) + FLOOR_MB, h) {
-            self.message = format!("Not enough memory for {}: {} MB free", l.name, h.mem_free_mb().unwrap_or(0));
+            self.refused = true;
+            if !self.protect_next {
+                self.message = format!("Not enough memory for {}: {} MB free", l.name, h.mem_free_mb().unwrap_or(0));
+            }
             return None;
         }
         self.used[s] = true;
-        self.assign(h, s, &l.plugin, &l.state);
         self.rss_base.remove(&s);
         self.names.remove(&s);
         self.shapes.insert(s, (l.plugin.clone(), l.state.clone()));
+        self.enqueue(s, &l.plugin, &l.state, h);
         Some(s)
     }
 
@@ -1416,6 +1549,12 @@ impl Brain {
             return None;
         }
         let s = self.layer_slot()?;
+        if self.queued(s) {
+            // Its host has not started yet: an edit now would not reach it.
+            self.message = format!("{}: waiting to load, a moment", self.cur_layers()?.0.get(self.selected)?.name);
+            self.changed = true;
+            return None;
+        }
         if self.is_device(s) {
             self.device_dirty.insert(s);
             return Some(s);
@@ -1487,7 +1626,7 @@ impl Brain {
             }
         }
         let out_mask = self.apply_midi(o);
-        o.render(ToRender::Current(mask | out_mask));
+        o.render(ToRender::Current(self.keyed(mask) | out_mask));
         o.render(ToRender::UsbStrips(self.usb_strips()));
         self.give_racks(h);
         self.give_bus_plugins(h, o);
@@ -1692,6 +1831,7 @@ impl Brain {
 
     /// Every ~10 ms: writes edits that have rested long enough.
     pub fn tick(&mut self, h: &mut dyn Hosts, now: Instant) {
+        self.pump(h);
         self.ready_ahead(h, now);
         if self.power.tick(now) == crate::power::Step::Closed {
             self.changed = true;
@@ -1719,18 +1859,17 @@ impl Brain {
         }
         self.apply_morphs(h);
         if due && h.mem_free_mb().is_some_and(|mb| mb < LOW_MB) {
-            let before = self.loaded.len();
+            self.went_short = false;
             self.free_memory(LOW_MB, h);
-            if self.loaded.len() < before {
-                self.short_at = Some(now);
-                self.short_count = if self.short_pos == Some(self.pos.song) { self.short_count.saturating_add(1) } else { 1 };
-                self.short_pos = Some(self.pos.song);
-                self.message = "Memory low: songs around this one let go".into();
+            if std::mem::take(&mut self.went_short) {
+                self.note_short(now);
+                self.message = memory::LOW_MESSAGE.into();
                 self.changed = true;
             }
         }
         if self.tidy_checked.is_none_or(|t| now.duration_since(t) >= TIDY_EVERY) {
             self.tidy_checked = Some(now);
+            self.learn_costs(h);
             self.tidy(h, now);
         }
         if self.dirty_since.is_some_and(|t| now.duration_since(t) >= AUTOSAVE_AFTER + self.save_wait) {
@@ -1851,7 +1990,7 @@ impl Brain {
             }
         }
         if let Some(s) = self.loading_msg {
-            if h.status(s) != SlotStatus::Loading {
+            if h.status(s) != SlotStatus::Loading && !self.queued(s) {
                 // In (or gone): the message has said what it had to. Another message since stays.
                 if self.message.ends_with(" loading") {
                     self.message.clear();

@@ -203,6 +203,9 @@ impl Brain {
         o.render(ToRender::Zone { slot: s as u8, zone });
         o.render(ToRender::Arp { slot: s as u8, arp: layer.arp.as_ref().map(|a| a.settings()) });
         self.route(s, &layer, o);
+        if (was.mute, was.mute_ii) != (layer.mute, layer.mute_ii) {
+            o.render(ToRender::Current(self.keyed(self.current_mask) | self.midi.mask));
+        }
         self.pad_lights(o);
         self.edited();
     }

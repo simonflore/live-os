@@ -25,6 +25,8 @@ struct FakeHosts {
     mem: Option<u64>,
     /// Resident memory per slot, MB, as the tests set it.
     rss: HashMap<usize, u64>,
+    /// Anonymous (unshared) memory per slot, MB, as the tests set it.
+    anon: HashMap<usize, u64>,
     restarts: Vec<usize>,
     /// Slots told to take another sound in place (a device recalling a step's preset).
     set_states: Vec<usize>,
@@ -50,6 +52,12 @@ struct FakeHosts {
     stepped: HashMap<i32, f32>,
     /// What `engine_stats` reports, as a test sets it.
     stats: Option<live::brain::RawStats>,
+    /// Hosts started (`assign`), counted.
+    assigned: usize,
+    /// Taking over a playing engine's hosts (`Hosts::adopting`).
+    adopting: bool,
+    /// Kill order told per slot (`Hosts::kill_order`), the latest.
+    scores: HashMap<usize, i32>,
     /// Presets loaded (`Req::SetProgram`), by slot, in order.
     loads: Vec<(usize, i32)>,
     /// Slots last started as light hosts (effects, beside the engine) vs instruments.
@@ -72,6 +80,7 @@ impl Hosts for FakeHosts {
         self.assign(slot, plugin, state);
     }
     fn assign(&mut self, slot: usize, plugin: &Path, state: &PluginState) {
+        self.assigned += 1;
         if self.slow_start {
             self.loading.insert(slot);
         }
@@ -101,6 +110,15 @@ impl Hosts for FakeHosts {
     }
     fn rss_mb(&self, slot: usize) -> Option<u64> {
         self.rss.get(&slot).copied()
+    }
+    fn anon_mb(&self, slot: usize) -> Option<u64> {
+        self.anon.get(&slot).copied()
+    }
+    fn adopting(&self) -> bool {
+        self.adopting
+    }
+    fn kill_order(&mut self, slot: usize, score: i32) {
+        self.scores.insert(slot, score);
     }
     fn restart(&mut self, slot: usize) {
         self.restarts.push(slot);
@@ -556,6 +574,8 @@ fn the_songs_around_come_back_once_memory_is_back() {
     h.mem = Some(700); // 200 MB free
     b.tick(&mut h, t0);
     assert_eq!(h.slots.len(), 0, "memory short: the next song goes");
+    let says = |b: &mut Brain, h: &FakeHosts| b.take_view(h, &[], 0.0, 0.0, true).unwrap().message;
+    assert!(says(&mut b, &h).starts_with("Memory low"));
     h.mem = Some(2000);
     b.tick(&mut h, t0 + Duration::from_secs(5));
     b.rewarm(&mut h, &mut o, t0 + Duration::from_secs(5));
@@ -564,6 +584,53 @@ fn the_songs_around_come_back_once_memory_is_back() {
     b.rewarm(&mut h, &mut o, t0 + Duration::from_secs(61));
     assert_eq!(h.slots.len(), 1, "memory back: the next song is loaded again");
     assert_eq!(last_gain(&o, *h.slots.keys().next().unwrap()), Some(0.0), "and not heard until its step plays");
+    b.rewarm(&mut h, &mut o, t0 + Duration::from_secs(92));
+    assert!(!says(&mut b, &h).starts_with("Memory low"), "seen 14 Dec: it stayed with 567 MB free and the songs back");
+}
+
+/// Two songs around that do not both fit: loading one lets the other go. That counts as memory
+/// running short, so the next try waits, instead of the two taking turns every 30 s.
+#[test]
+fn songs_around_that_do_not_both_fit_do_not_take_turns() {
+    let d = tmp("rewarm-turns");
+    {
+        let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+        let mut b = brain(&d);
+        b.start(&mut h, &mut o);
+        for song in 0..3 {
+            b.command(Cmd::Goto { song, step: 0 }, &mut h, &mut o);
+            b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+            b.command(Cmd::SetProgram { index: song as i32 + 1 }, &mut h, &mut o);
+        }
+        rest(&mut b, &mut h, &mut o);
+        b.save_all(&mut h);
+    }
+    let mut h = FakeHosts { mem: Some(5000), ..Default::default() };
+    let mut o = Rec::default();
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    assert_eq!(h.slots.len(), 3, "the three songs are loaded");
+    for s in h.slots.keys().copied().collect::<Vec<_>>() {
+        h.rss.insert(s, 900);
+    }
+    let t0 = Instant::now();
+    let s = |x: u64| t0 + Duration::from_secs(x);
+    b.tick(&mut h, s(0));
+    h.mem = Some(1800); // 300 MB free
+    b.tick(&mut h, s(5));
+    assert_eq!(h.slots.len(), 2, "short: the song before goes");
+    h.mem = Some(1900); // 900 MB free: room to try, not for a 900 MB piano beside the next song's
+    // Which songs' pianos run, by their programs (a slot number can be taken again).
+    let progs = |h: &FakeHosts| { let mut v: Vec<i32> = h.slots.keys().map(|s| h.programs[s]).collect(); v.sort(); v };
+    let n = h.assigned;
+    b.rewarm(&mut h, &mut o, s(66));
+    assert_eq!(progs(&h), vec![2, 3], "the song before does not fit beside the next: the next song stays");
+    let after = progs(&h);
+    b.rewarm(&mut h, &mut o, s(97));
+    b.rewarm(&mut h, &mut o, s(128));
+    assert!(h.assigned <= n + 1, "one try, then it waits: {} hosts started", h.assigned - n);
+    assert_eq!(progs(&h), after, "no turn-taking every 30 s: the next try waits");
 }
 
 /// Ours (review 2026-12-13): a song around that does not fit for long loads, runs memory short
@@ -1368,6 +1435,70 @@ fn the_next_songs_device_sound_is_loaded_ahead() {
     assert_eq!(h.set_states.len(), n, "nothing loaded at the change");
 }
 
+/// Seen 14 Dec 2026: a piano device grew from 243 to 533 MB unshared over a tour of the set
+/// (its plugin kept something of every sound it had) until the kernel killed it mid-song. A
+/// device out of play that has grown well past its start takes its next sound as a fresh host.
+#[test]
+fn a_device_that_grew_takes_its_next_sound_afresh() {
+    for grown in [false, true] {
+        let d = tmp(if grown { "swollen" } else { "notswollen" });
+        let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+        let mut b = brain_with_devices(&d);
+        b.start(&mut h, &mut o);
+        for song in 0..3 {
+            b.command(Cmd::Goto { song, step: 0 }, &mut h, &mut o);
+            b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+            b.command(Cmd::SetProgram { index: song as i32 + 1 }, &mut h, &mut o);
+            rest(&mut b, &mut h, &mut o);
+        }
+        b.save_all(&mut h);
+        let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+        let mut b = brain_with_devices(&d);
+        b.start(&mut h, &mut o);
+        let first = playing(&o)[0];
+        h.anon.insert(first, 250);
+        b.tick(&mut h, Instant::now() + std::time::Duration::from_secs(10)); // measured at its start
+        if grown {
+            h.anon.insert(first, 520);
+        }
+        let n = h.restarts.len();
+        b.command(Cmd::Next, &mut h, &mut o);
+        b.command(Cmd::Next, &mut h, &mut o); // song 2: song 3's piano is readied on the first one
+        assert_ne!(playing(&o)[0], first);
+        assert_eq!(h.programs[&first], 3, "song 3's sound on it, ahead");
+        assert_eq!(h.restarts.len() - n, usize::from(grown), "a fresh host only when it grew");
+    }
+}
+
+/// Seen 14 Dec 2026: every host had the same kill score, so with memory gone the kernel stopped
+/// the biggest, the piano being played, three times in one evening. Songs out of play go first,
+/// then the next song; the song playing goes last.
+#[test]
+fn the_kernel_stops_songs_out_of_play_before_the_one_playing() {
+    let d = tmp("killorder");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    for song in 0..3 {
+        b.command(Cmd::Goto { song, step: 0 }, &mut h, &mut o);
+        b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+        b.command(Cmd::SetProgram { index: song as i32 + 1 }, &mut h, &mut o);
+        rest(&mut b, &mut h, &mut o);
+    }
+    b.save_all(&mut h);
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::Next, &mut h, &mut o);
+    b.command(Cmd::Next, &mut h, &mut o); // song 2
+    let here = playing(&o)[0];
+    assert_eq!(h.scores.get(&here), Some(&300), "the piano playing goes last");
+    let ahead = h.slots.keys().copied().find(|&s| kind(&h, s) == "piano" && s != here && h.programs.get(&s) == Some(&3)).expect("song 3's piano, ready");
+    assert_eq!(h.scores.get(&ahead), Some(&600), "the next song's before it");
+    b.command(Cmd::Next, &mut h, &mut o); // song 3
+    assert_eq!(h.scores.get(&ahead), Some(&300), "playing now");
+}
+
 /// A song set to Gapless off shares the device with its neighbours (no second instance), and
 /// a change to or from it ends the notes held first: a clean short silence, no sound changing
 /// under the fingers.
@@ -1456,6 +1587,93 @@ fn second_devices_still_loading_count_against_the_room_for_another() {
     assert!(playing(&o).contains(&first[0]), "the new layer shares the first piano");
     let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
     assert_eq!(v.not_gapless, vec![1], "song 2's change is not gapless: the tile says so");
+}
+
+/// A second copy shares the first one's code and read-only sample pages: it costs what the
+/// first holds unshared (anonymous memory), not its whole RSS. Seen 13 Dec 2026: three second
+/// copies took about 500 MB of free memory where their RSS added up to about 935, so gapless
+/// copies were refused that fitted.
+#[test]
+fn a_second_copy_is_priced_by_the_memory_it_does_not_share() {
+    let d = tmp("gaplessanon");
+    let (mut h, mut o) = (FakeHosts { mem: Some(2900), lazy_mem: true, ..Default::default() }, Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+    let first = playing(&o);
+    h.rss.insert(first[0], 900);
+    h.anon.insert(first[0], 300);
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+    assert_eq!(h.slots.len(), 4, "1400 MB free: 300 + the margin fits, 900 + the margin would not");
+    assert_ne!(playing(&o), first, "song 2 has its own piano");
+}
+
+/// A second copy still loading maps the first one's shared pages at once, so its RSS looks
+/// nearly full; what it still has to take is its unshared memory.
+#[test]
+fn a_loading_copy_counts_with_the_unshared_memory_it_still_has_to_take() {
+    let d = tmp("gaplessanonload");
+    let (mut h, mut o) = (FakeHosts { mem: Some(2500), lazy_mem: true, ..Default::default() }, Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+    let first = playing(&o)[0];
+    h.rss.insert(first, 900);
+    h.anon.insert(first, 300);
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    h.slow_start = true;
+    b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+    assert_eq!(h.slots.len(), 4, "1000 MB free: a second piano");
+    let second = *h.loading.iter().next().unwrap();
+    h.rss.insert(second, 600); // the first one's samples, mapped
+    h.anon.insert(second, 50);
+    b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+    assert_eq!(h.slots.len(), 4, "not a third: the loading one still takes 250 of the 1000");
+}
+
+/// Any plugin, not only a device: sounds started together all count on the same free memory
+/// until their hosts have loaded. Each one still loading counts with what it will take.
+#[test]
+fn sounds_still_loading_count_against_free_memory() {
+    let d = tmp("loadingplain");
+    let mut h = FakeHosts { mem: Some(1800), lazy_mem: true, ..Default::default() };
+    let mut o = Rec::default();
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Synth".into() }, &mut h, &mut o);
+    let first = *h.slots.keys().next().unwrap();
+    h.rss.insert(first, 500);
+    assert_eq!(h.mem_free_mb(), Some(1300));
+    h.slow_start = true;
+    b.command(Cmd::AddLayer { plugin: "Synth".into() }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Synth".into() }, &mut h, &mut o);
+    assert_eq!(h.slots.len(), 3, "1300 MB free takes two more Synths of 500");
+    b.command(Cmd::AddLayer { plugin: "Synth".into() }, &mut h, &mut o);
+    assert_eq!(h.slots.len(), 3, "not a third: the two loading will take 1000 of the 1300");
+}
+
+/// A plugin seen at 700 MB is priced at 700 the next time it starts with none running, not at
+/// the 150 MB guessed for a plugin never seen.
+#[test]
+fn a_plugin_is_priced_by_what_it_held_last_time() {
+    let d = tmp("learned");
+    let mut h = FakeHosts { mem: Some(1300), ..Default::default() };
+    let mut o = Rec::default();
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Sampler".into() }, &mut h, &mut o);
+    let s = *h.slots.keys().next().unwrap();
+    h.rss.insert(s, 700);
+    b.tick(&mut h, Instant::now());
+    b.command(Cmd::RemoveLayer, &mut h, &mut o);
+    assert!(h.slots.is_empty());
+    h.mem = Some(800);
+    b.command(Cmd::AddLayer { plugin: "Sampler".into() }, &mut h, &mut o);
+    assert!(h.slots.is_empty(), "800 MB free: 700 + the floor does not fit");
+    h.mem = Some(900);
+    b.command(Cmd::AddLayer { plugin: "Sampler".into() }, &mut h, &mut o);
+    assert_eq!(h.slots.len(), 1, "900 MB free: it fits");
 }
 
 /// A slot stopped for crash-looping (the OOM killer, 13 Dec) is started again once there is the
@@ -2688,6 +2906,10 @@ fn scene_ii_flips_which_sounds_play_and_every_step_starts_on_scene_i() {
     b.command(Cmd::LayerMute { layer: 1 }, &mut h, &mut o);
     let organ = slots[1];
     assert_eq!(last_gain(&o, organ), Some(0.0));
+    // Seen 2026-12-15: a muted sound still got every note and cost a full plugin's CPU into a
+    // gain of 0. Muted, it gets no notes; it stays loaded for the scene back.
+    assert_eq!(o.last_current().unwrap() & (1 << organ), 0, "a muted sound gets no notes");
+    assert_ne!(o.last_current().unwrap() & (1 << slots[0]), 0);
     let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
     assert!(v.layers[1].mute && !v.layers[0].mute);
     b.surface(FromRender::Button { button: engine::controls::Button::TcOnOff, down: true }, &mut h, &mut o);
@@ -2695,6 +2917,7 @@ fn scene_ii_flips_which_sounds_play_and_every_step_starts_on_scene_i() {
     assert_eq!(v.scene, 1);
     assert!(!v.layers[1].mute, "scene I keeps its own mutes");
     assert_eq!(last_gain(&o, organ), Some(1.0));
+    assert_ne!(o.last_current().unwrap() & (1 << organ), 0, "back on scene I, it plays again");
 
     // A step change starts on scene I; coming back too.
     b.command(Cmd::Scene, &mut h, &mut o);
@@ -5867,4 +6090,198 @@ fn a_save_writes_only_the_sounds_that_were_edited_not_one_still_loading() {
     assert_eq!(organ_params(&h), saved, "the organ not edited keeps its saved sound");
     let piano = h.slots.values().find(|(p, _)| p.to_string_lossy().contains("Piano")).unwrap();
     assert!((piano.1.params[0].1 - 0.55).abs() < 1e-4, "the piano's edit is saved: {:?}", piano.1.params);
+}
+
+// ---- The load queue and the step-based window (Phase 2 of the engine memory review, 2026-12-14).
+
+fn brain_of(dir: &Path, set: Set) -> Brain {
+    let plugins = dir.join("plugins");
+    std::fs::create_dir_all(&plugins).unwrap();
+    Brain::new(Paths { sounds: dir.join("sounds"), plugins, set: dir.join("setlist.json") }, set, Position::start())
+}
+
+/// Songs a (one step), b (two steps), c (one step).
+fn set_abc() -> Set {
+    Set {
+        entries: vec![
+            Entry::Song(song("a", &[("a1", "Intro", 1)])),
+            Entry::Song(song("b", &[("b1", "Verse", 2), ("b2", "Chorus", 3)])),
+            Entry::Song(song("c", &[("c1", "Intro", 4)])),
+        ],
+        ..set()
+    }
+}
+
+/// The programs the running hosts play, sorted: which sounds are loaded, whatever their slots.
+fn progs(h: &FakeHosts) -> Vec<i32> {
+    let mut v: Vec<i32> = h.slots.keys().map(|s| h.programs[s]).collect();
+    v.sort();
+    v
+}
+
+/// Saves sounds: for each (song, step), Synth layers with these programs.
+fn save_layers(d: &Path, set: Set, layers: &[(usize, usize, &[i32])]) {
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_of(d, set);
+    b.start(&mut h, &mut o);
+    for &(song, step, programs) in layers {
+        b.command(Cmd::Goto { song, step }, &mut h, &mut o);
+        if step > 0 {
+            // Its own sounds, not the step before's.
+            b.command(Cmd::OwnSounds, &mut h, &mut o);
+            while b.take_view(&h, &[], 0.0, 0.0, true).is_some_and(|v| !v.layers.is_empty()) {
+                b.command(Cmd::RemoveLayer, &mut h, &mut o);
+            }
+        }
+        for &p in programs {
+            b.command(Cmd::AddLayer { plugin: "Synth".into() }, &mut h, &mut o);
+            b.command(Cmd::SetProgram { index: p }, &mut h, &mut o);
+        }
+    }
+    rest(&mut b, &mut h, &mut o);
+    b.save_all(&mut h);
+}
+
+/// Hosts load two at a time; the others wait their turn instead of all starting together.
+#[test]
+fn hosts_load_two_at_a_time() {
+    let d = tmp("queue-two");
+    save_layers(&d, set(), &[(1, 0, &[11, 12, 13, 14])]);
+    let mut h = FakeHosts { slow_start: true, ..Default::default() };
+    let mut o = Rec::default();
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    assert_eq!(h.slots.len(), 2, "two of the next song's four sounds load; two wait");
+    h.loading.clear(); // those two are in
+    b.tick(&mut h, Instant::now());
+    assert_eq!(progs(&h), vec![11, 12, 13, 14], "then the other two");
+}
+
+/// A jump to a song not held loads that song first, before the songs around it.
+#[test]
+fn the_song_jumped_to_loads_before_the_songs_around_it() {
+    let d = tmp("queue-first");
+    save_layers(&d, set(), &[(0, 0, &[1, 2]), (2, 0, &[31, 32])]);
+    let mut h = FakeHosts { slow_start: true, ..Default::default() };
+    let mut o = Rec::default();
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    h.loading.clear();
+    b.tick(&mut h, Instant::now());
+    let before = h.assigned;
+    b.command(Cmd::Goto { song: 2, step: 0 }, &mut h, &mut o);
+    assert!(progs(&h).contains(&31) && progs(&h).contains(&32), "song 3's own sounds load first: {:?}", progs(&h));
+    assert_eq!(h.assigned - before, 2);
+}
+
+/// Jumping on before what was queued has started: what the new place does not need never starts.
+#[test]
+fn a_jump_cancels_loads_no_longer_wanted() {
+    let d = tmp("queue-cancel");
+    save_layers(&d, set(), &[(1, 0, &[21, 22, 23, 24])]);
+    let mut h = FakeHosts { slow_start: true, ..Default::default() };
+    let mut o = Rec::default();
+    let mut b = brain_of(&d, Set { entries: { let mut e = set().entries; e.push(Entry::Song(song("s4", &[("z", "Intro", 40)]))); e }, ..set() });
+    b.start(&mut h, &mut o);
+    assert_eq!(h.slots.len(), 2, "two of song 2's four sounds load, two wait");
+    b.command(Cmd::Goto { song: 3, step: 0 }, &mut h, &mut o); // song 2 leaves the window
+    h.loading.clear();
+    b.tick(&mut h, Instant::now());
+    b.tick(&mut h, Instant::now());
+    assert!(!progs(&h).iter().any(|p| (21..=24).contains(p)), "nothing of song 2 runs: {:?}", progs(&h));
+    assert_eq!(h.assigned, 2, "the two waiting never started");
+}
+
+/// The next song is held with its first step's sounds only; the rest load once it plays.
+#[test]
+fn the_next_song_holds_its_first_step_until_it_plays() {
+    let d = tmp("window-step");
+    save_layers(&d, set_abc(), &[(1, 0, &[21]), (1, 1, &[22])]);
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_of(&d, set_abc());
+    b.start(&mut h, &mut o);
+    assert_eq!(progs(&h), vec![21], "song b's first step only");
+    b.command(Cmd::Next, &mut h, &mut o);
+    assert_eq!(progs(&h), vec![21, 22], "b plays: its chorus loads");
+    let m = o.last_current().unwrap();
+    assert_eq!(m.count_ones(), 1);
+    b.command(Cmd::Next, &mut h, &mut o);
+    assert_ne!(o.last_current().unwrap(), m, "the chorus plays its own sound");
+}
+
+/// A new brain taking over a playing engine asks for every host at once: one left waiting in
+/// the queue when the takeover ends would be let go, cutting a sound that was playing.
+#[test]
+fn a_brain_taking_over_asks_for_every_host_at_once() {
+    let d = tmp("queue-adopt");
+    save_layers(&d, set(), &[(1, 0, &[11, 12, 13, 14])]);
+    let mut h = FakeHosts { slow_start: true, adopting: true, ..Default::default() };
+    let mut o = Rec::default();
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    assert_eq!(progs(&h), vec![11, 12, 13, 14]);
+}
+
+/// A jump straight to a later step of the next song, held with its first step only: that step
+/// is placed before it plays, not left silent.
+#[test]
+fn a_jump_to_a_later_step_of_the_next_song_plays_it() {
+    let d = tmp("window-jump");
+    save_layers(&d, set_abc(), &[(1, 0, &[21]), (1, 1, &[22])]);
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_of(&d, set_abc());
+    b.start(&mut h, &mut o);
+    assert_eq!(progs(&h), vec![21]);
+    b.command(Cmd::Goto { song: 1, step: 1 }, &mut h, &mut o);
+    let m = o.last_current().unwrap();
+    assert_eq!(m.count_ones(), 1, "the chorus plays");
+    let s = m.trailing_zeros() as usize;
+    assert_eq!(h.programs[&s], 22, "with its own sound");
+}
+
+/// An edit to a sound whose host waits in the load queue would be lost: it is refused with a
+/// word until the host is in.
+#[test]
+fn an_edit_waits_for_a_queued_sound() {
+    let d = tmp("queue-edit");
+    let mut h = FakeHosts { slow_start: true, ..Default::default() };
+    let mut o = Rec::default();
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    for _ in 0..3 {
+        b.command(Cmd::AddLayer { plugin: "Synth".into() }, &mut h, &mut o);
+    }
+    assert_eq!(h.slots.len(), 2, "the third waits");
+    b.command(Cmd::SetProgram { index: 7 }, &mut h, &mut o);
+    rest(&mut b, &mut h, &mut o); // the pick lands
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.message.contains("waiting to load"), "{}", v.message);
+    h.loading.clear();
+    b.tick(&mut h, Instant::now());
+    assert_eq!(h.slots.len(), 3);
+}
+
+/// A song that shared a device for want of memory is marked CUT while it is held; once it is let
+/// go the mark goes with it, instead of piling up over the set (seen 14 Dec 2026 on a tour).
+#[test]
+fn a_cut_mark_goes_when_its_song_is_let_go() {
+    let d = tmp("cutmark");
+    let four = || Set { entries: { let mut e = set().entries; e.push(Entry::Song(song("s4", &[("z", "Intro", 40)]))); e }, ..set() };
+    let (mut h, mut o) = (FakeHosts { mem: Some(1700), ..Default::default() }, Rec::default());
+    write_devices(&d);
+    let plug = d.join("plugins").join(WHOLE);
+    std::fs::create_dir_all(&plug).unwrap();
+    std::fs::write(plug.join("stage.so"), b"").unwrap();
+    std::fs::create_dir_all(d.join("sounds")).unwrap();
+    rig::sounds::Global { racks: Vec::new(), ..Default::default() }.save(&d.join("sounds")).unwrap();
+    let mut b = brain_of(&d, four());
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.not_gapless.contains(&1), "song 2 shares the piano: {:?}", v.not_gapless);
+    b.command(Cmd::Goto { song: 3, step: 0 }, &mut h, &mut o); // songs 1 and 2 are let go
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(!v.not_gapless.contains(&1), "no mark left on a song let go: {:?}", v.not_gapless);
 }

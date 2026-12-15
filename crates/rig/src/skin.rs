@@ -62,6 +62,9 @@ pub struct Item {
 pub enum Touch {
     /// Drag up and down to turn it.
     Drag,
+    /// Drag down to turn it up: a slider drawn inverted (`Invert/` handle), such as an organ
+    /// drawbar, which comes out further the more it is pulled down.
+    DragDown,
     /// A tap flips it between off and on.
     Toggle,
     /// A tap picks option `id` of `n`.
@@ -401,7 +404,12 @@ impl Reader<'_> {
                 };
                 let look = Look::Bar { bg: d("backgroundColour", 0xff2a2a2a), fg: d("valueColour", 0xffd31145), outline: d("outlineColour", 0xff6a6a6c), invert: hd.invert };
                 self.tab.items.push(item(look));
-                self.drag(x, y, w, h, hd.param, when);
+                // Ours: an inverted bar fills as the value falls, so the drag follows the fill.
+                if let (Some(p), true) = (hd.param, hd.invert) {
+                    self.tab.zones.push(Zone { x, y, w, h, param: p, touch: Touch::DragDown, when });
+                } else {
+                    self.drag(x, y, w, h, hd.param, when);
+                }
             }
             "Label" => {
                 let ts = data.get("textStyle").cloned().unwrap_or(Value::Null);
@@ -539,7 +547,7 @@ mod tests {
         // Touch: the knob drags (its own and its component's Q-Link action), the slider drags,
         // the button picks its option.
         assert!(t.zones.iter().any(|z| z.param == 7 && z.touch == Touch::Drag && z.x == 100.0 && z.w == 100.0));
-        assert!(t.zones.iter().any(|z| z.param == 9 && z.touch == Touch::Drag));
+        assert!(t.zones.iter().any(|z| z.param == 9 && z.touch == Touch::DragDown), "an inverted bar is dragged the way it fills");
         assert!(t.zones.iter().any(|z| z.param == 11 && z.touch == Touch::Choose { id: 2, n: 3 }));
 
         // Q-Links by column: knob 1 is Q-Link 13, knob 2 Q-Link 9; the next bank starts at 14.

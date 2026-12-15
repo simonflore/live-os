@@ -4,6 +4,9 @@
 
 use super::*;
 
+/// How much more than at its start a device holds before it is started afresh (`swollen`), MB.
+const DEVICE_GROWTH_MB: u64 = 150;
+
 impl Brain {
     /// Starts the devices the show begins with (`Global::devices`) whose plugin is installed.
     /// Each starts with the sound it plays first on the step the show starts at (the k-th
@@ -45,6 +48,9 @@ impl Brain {
     pub(super) fn assign(&mut self, h: &mut dyn Hosts, s: usize, plugin: &str, state: &PluginState) {
         self.tempo_told.remove(&s);
         self.rotary_param.remove(&s);
+        self.queue.retain(|q| q.slot != s); // started now, not from the queue
+        self.slot_plugin.insert(s, plugin.to_string());
+        self.device_base.remove(&s); // a new host: measured again
         let (path, env) = self.host_of(plugin);
         h.assign_as(s, &path, state, &env, self.is_light(plugin));
     }
@@ -139,8 +145,27 @@ impl Brain {
     /// Device `s` takes `state` now, or once its host is in. Seen 2026-12-09: at power-on the
     /// devices' hosts were still loading when the first step's sounds were sent, so a device plugin
     /// Synth kept the empty sound it started with (slot A:11) and nothing sent it again.
+    /// Device `s` holds `DEVICE_GROWTH_MB` more than when it was first measured, and half as
+    /// much again.
+    fn swollen(&self, s: usize, h: &dyn Hosts) -> bool {
+        let (Some(&base), SlotStatus::Ok) = (self.device_base.get(&s), h.status(s)) else { return false };
+        h.anon_mb(s).or_else(|| h.rss_mb(s)).is_some_and(|mb| mb >= base + DEVICE_GROWTH_MB && mb >= base + base / 2)
+    }
+
     pub(super) fn give_device(&mut self, s: usize, state: &PluginState, h: &mut dyn Hosts) {
         h.remember(s, state); // first: a host restarted mid-call comes back with this sound
+        if self.readying && self.swollen(s, h) && self.playing_mask() & 1 << s == 0 && !self.sounding(s, Instant::now()) {
+            // Only when readied ahead (`ready_ahead`): a device handed its sound by a move is
+            // about to play, and the move's playing mask is not set yet. Out of play and grown well past what it held at the start: some plugins keep
+            // memory from every sound they had (seen 14 Dec 2026: a piano device went from 243 to
+            // 533 MB unshared over a set tour, and the kernel killed it). A fresh host with the
+            // new sound costs a load it was having anyway, and gives all that back.
+            let base = self.device_base.remove(&s).unwrap_or(0);
+            eprintln!("lived: device slot {s} grew from {base} to {} MB, started afresh with its next sound", h.anon_mb(s).or_else(|| h.rss_mb(s)).unwrap_or(0));
+            h.restart(s);
+            self.device_pending.remove(&s);
+            return;
+        }
         let given = h.status(s) == SlotStatus::Ok && matches!(h.call(s, Req::SetState { state: state.clone() }), Some(Resp::Ok));
         if given {
             self.device_pending.remove(&s);

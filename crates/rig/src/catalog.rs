@@ -19,6 +19,12 @@ use std::time::Duration;
 
 /// The catalog, then the old address that serves the same file.
 pub const CATALOG_URLS: [&str; 2] = ["https://open-mpc.github.io/catalog.json", "https://sd88me.github.io/mpc-vst-plugins/catalog.json"];
+/// Live OS's own catalog, in the same format: plugins we package ourselves (LV2 plugins wrapped as
+/// plugin folders, tools/lv2), each checked on a Gen2 MPC first. Its zips and this file are assets
+/// of the "plugins" release of the public Live OS repository, whose address the release build sets
+/// (LIVEOS_PLUGIN_CATALOG, docs/lv2.md). LIVEOS_CATALOG_URL at run time overrides it; with neither,
+/// Get plugins shows the Open MPC list alone.
+pub const LIVEOS_CATALOG_URL: Option<&str> = option_env!("LIVEOS_PLUGIN_CATALOG");
 /// Our build's architecture as the catalog names it (the MPC Key 37 is a Gen2: aarch64).
 pub const ARCH: &str = "aarch64";
 /// Largest catalog and package accepted, and largest unpacked plugin (the manager's limit).
@@ -65,8 +71,10 @@ pub struct Entry {
 pub const RECOMMENDED: &[&str] = &[
     "frodhes",
     "sonix",
+    "setbfree-organ",
     "obxdmpc",
     "dexed-dx7",
+    "setbfree-leslie",
     "dragonfly-hall",
     "dragonfly-plate",
     "poli-delay",
@@ -346,16 +354,41 @@ fn stream_to_file_and_hash(mut reader: impl Read, path: &Path, max: u64) -> Resu
     Ok(hex(&hasher.finalize()))
 }
 
-/// Fetches the catalog (the second address when the first fails).
+/// Fetches the Open MPC catalog (the second address when the first fails) and Live OS's own
+/// (`merge`). Without Live OS's own the Open MPC list still comes; without Open MPC's it fails.
 pub fn fetch(arch: &str) -> Result<Vec<Entry>, String> {
+    let catalog = |url: &str| get(url, MAX_CATALOG).and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| format!("not a catalog ({e})")));
     let mut last = String::new();
+    let mut open = None;
     for url in CATALOG_URLS {
-        match get(url, MAX_CATALOG).and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| format!("not a catalog ({e})"))) {
-            Ok(v) => return Ok(parse(&v, arch)),
+        match catalog(url) {
+            Ok(v) => {
+                open = Some(parse(&v, arch));
+                break;
+            }
             Err(e) => last = e,
         }
     }
-    Err(last)
+    let open = open.ok_or(last)?;
+    let url = std::env::var("LIVEOS_CATALOG_URL").ok().or(LIVEOS_CATALOG_URL.map(str::to_string)).filter(|u| !u.is_empty());
+    let ours = match url.map(|u| catalog(&u)) {
+        Some(Ok(v)) => parse(&v, arch),
+        Some(Err(e)) => {
+            eprintln!("catalog: Live OS plugins not listed ({e})");
+            Vec::new()
+        }
+        None => Vec::new(),
+    };
+    Ok(merge(open, ours))
+}
+
+/// The Open MPC list with Live OS's own packages: ours replace an Open MPC entry with the same id
+/// and count as tested on a Gen2 (each is, before it is listed). Most downloaded first, then by name.
+pub fn merge(open: Vec<Entry>, ours: Vec<Entry>) -> Vec<Entry> {
+    let mut out: Vec<Entry> = open.into_iter().filter(|e| !ours.iter().any(|o| o.id == e.id)).collect();
+    out.extend(ours.into_iter().map(|e| Entry { tested: true, ..e }));
+    out.sort_by(|a, b| b.downloads.cmp(&a.downloads).then_with(|| a.name.cmp(&b.name)));
+    out
 }
 
 /// Downloads and installs one plugin into `plugins` (`VST2 Plugins`). Returns its folder.
@@ -563,6 +596,19 @@ mod tests {
         assert_eq!(search(&e, "alp").len(), 1);
         assert_eq!(search(&e, "effect gam").len(), 1);
         assert_eq!(search(&e, "").len(), 2);
+    }
+
+    #[test]
+    fn live_os_packages_join_the_open_mpc_list_and_win_on_the_same_id() {
+        let e = |id: &str, version: &str, downloads: u64| Entry { id: id.into(), name: id.into(), version: version.into(), downloads, ..Default::default() };
+        let open = vec![e("dexed", "2.0", 90), e("setbfree-organ", "0.4", 5)];
+        let ours = vec![e("setbfree-organ", "0.8.13-1", 0), e("setbfree-leslie", "0.8.13-1", 0)];
+        let all = merge(open, ours);
+        let ids: Vec<(&str, &str)> = all.iter().map(|e| (e.id.as_str(), e.version.as_str())).collect();
+        assert_eq!(ids, vec![("dexed", "2.0"), ("setbfree-leslie", "0.8.13-1"), ("setbfree-organ", "0.8.13-1")]);
+        assert!(all.iter().filter(|e| e.id != "dexed").all(|e| e.tested), "our packages are tested on a Gen2 before they are listed");
+        // Our packages are in For stage: the organ and its Leslie close the organ gap.
+        assert!(RECOMMENDED.contains(&"setbfree-organ") && RECOMMENDED.contains(&"setbfree-leslie"));
     }
 
     #[test]

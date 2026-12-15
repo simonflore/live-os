@@ -129,7 +129,7 @@ fn brain_run(args: Args, base: PathBuf, parent: libc::pid_t) -> Result<u8, Strin
     if let Some(r) = restored {
         brain.say(&r.say);
     }
-    let mut hosts = RealHosts { link: link.clone(), sh, base: base.clone(), adopting: again, adopt: AdoptState::default() };
+    let mut hosts = RealHosts { link: link.clone(), sh, base: base.clone(), adopting: again, adopt: AdoptState::default(), anon_cache: Default::default() };
     let mut out = RealOut { link: link.clone(), sh };
     let (from_render, meters, stop) = (&sh.from_render, &sh.meters, &sh.brain_stop);
 

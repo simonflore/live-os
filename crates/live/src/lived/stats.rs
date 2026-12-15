@@ -117,6 +117,10 @@ const BALANCE_EVERY: Duration = Duration::from_secs(3);
 const FORGET: f32 = 0.965;
 /// A host that moved stays on its core this long: a move costs its sounds a few late blocks.
 const HOLD_AFTER_MOVE: Duration = Duration::from_secs(30);
+/// An effect host that left the engine's core comes back only after the core has had room this
+/// long. Seen 2026-12-14 on Domino: they left and came back every few seconds as the engine's
+/// core went from full to calm and back, and each move was a likely click.
+const LIGHT_RETURN_AFTER: Duration = Duration::from_secs(60);
 
 /// Spreads the plugin hosts over the host cores by their time per block (`engine::balance`).
 /// Ours: a host's weight is its 99th percentile, held while it decays, so one quiet second
@@ -128,11 +132,13 @@ pub(super) struct Balancer {
     moved: Vec<Option<Instant>>,
     /// The light hosts' core's busy and total ticks at the last balance (`/proc/stat`).
     light_ticks: Option<(u64, u64)>,
+    /// Since when the engine's core has had room for an effect host to come back.
+    room_since: Option<Instant>,
 }
 
 impl Balancer {
     pub(super) fn new(slots: usize) -> Balancer {
-        Balancer { weight_us: vec![0.0; slots], next: Instant::now() + BALANCE_EVERY, moved: vec![None; slots], light_ticks: None }
+        Balancer { weight_us: vec![0.0; slots], next: Instant::now() + BALANCE_EVERY, moved: vec![None; slots], light_ticks: None, room_since: None }
     }
 
     /// After each `publish`: takes in the hosts' times, and now and then moves hosts. `cores`:
@@ -151,15 +157,20 @@ impl Balancer {
         let mut ids = Vec::new();
         let mut hosts = Vec::new();
         let mut held = Vec::new();
+        // Moved lately, or playing (only a silent host moves without being heard).
+        let mut held_playing = Vec::new();
+        let period_us = st.period_us.load(Ordering::Relaxed);
         for (i, &id) in slots.iter().enumerate().take(SLOTS) {
             if let (Some(cpu), Some(HostState::Running)) = (m.cpu(id), m.state(id)) {
                 ids.push((i, id));
                 hosts.push(engine::balance::Host { cpu, weight_us: self.weight_us[i] as u32 });
-                held.push(self.moved.get(i).copied().flatten().is_some_and(|t| now < t + HOLD_AFTER_MOVE));
+                let recent = self.moved.get(i).copied().flatten().is_some_and(|t| now < t + HOLD_AFTER_MOVE);
+                let playing = st.p99_us[i].load(Ordering::Relaxed) as u64 * 100 >= engine::balance::QUIET_PCT as u64 * period_us as u64;
+                held.push(recent);
+                held_playing.push(recent || playing);
             }
         }
-        let period_us = st.period_us.load(Ordering::Relaxed);
-        if let Some(next) = engine::balance::plan_holding(&hosts, cores, period_us / 10, &held) {
+        if let Some(next) = engine::balance::plan_when_tight(&hosts, cores, period_us, &held_playing) {
             for ((&(i, id), h), cpu) in ids.iter().zip(&hosts).zip(next) {
                 if h.cpu != cpu && m.move_to(id, cpu) {
                     if let Some(t) = self.moved.get_mut(i) {
@@ -179,7 +190,19 @@ impl Balancer {
             }
         };
         self.light_ticks = ticks;
-        if let Some((k, cpu)) = engine::balance::light_move(&hosts, &held, busy_pct, period_us, light.0, light.1) {
+        let tight = busy_pct >= engine::balance::LIGHT_TIGHT_PCT;
+        if busy_pct < engine::balance::LIGHT_ROOM_PCT {
+            self.room_since.get_or_insert(now);
+        } else {
+            self.room_since = None;
+        }
+        // Too busy: one leaves even while it plays (the whole engine late is worse than one
+        // effect's click). Coming back waits for lasting room and an effect that is silent.
+        if !tight && self.room_since.is_none_or(|t| now < t + LIGHT_RETURN_AFTER) {
+            return;
+        }
+        let held = if tight { &held } else { &held_playing };
+        if let Some((k, cpu)) = engine::balance::light_move(&hosts, held, busy_pct, period_us, light.0, light.1) {
             let (i, id) = ids[k];
             if m.move_to(id, cpu) {
                 eprintln!("lived: light host on slot {i} to core {cpu} (core {} {busy_pct}% busy)", light.0);

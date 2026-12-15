@@ -113,6 +113,7 @@ pub fn zones(tab: &Tab, params: &[PanelParam]) -> Vec<Spot> {
         .map(|z| {
             let (mode, target) = match z.touch {
                 Touch::Drag => (0, 0.0),
+                Touch::DragDown => (3, 0.0),
                 Touch::Toggle => (1, 0.0),
                 Touch::Choose { id, n } => (2, id as f32 / (n.max(2) - 1) as f32),
             };

@@ -89,7 +89,14 @@ pub(super) struct RealHosts {
     pub(super) adopting: bool,
     /// While adopting: which slots already hold the remembered state vs failed their `SetState`.
     pub(super) adopt: AdoptState,
+    /// Each slot's last `anon_mb` reading: (pid, when, MB). Reading smaps_rollup walks the
+    /// host's whole page table under its memory lock, and one move can ask the same slot many
+    /// times: a reading younger than `ANON_FRESH` for the same pid is used again.
+    pub(super) anon_cache: RefCell<HashMap<usize, (u32, Instant, u64)>>,
 }
+
+/// How long an `anon_mb` reading is used again.
+const ANON_FRESH: Duration = Duration::from_secs(1);
 
 impl RealHosts {
     fn assign_env(&mut self, slot: usize, plugin: &Path, state: &PluginState, env: Option<Vec<(String, String)>>, light: bool) {
@@ -145,6 +152,26 @@ impl Hosts for RealHosts {
         let pid = self.sh.pid.get(slot).map(|p| p.load(Ordering::Relaxed)).filter(|&p| p != 0)?;
         let st = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
         let kb: u64 = st.lines().find_map(|l| l.strip_prefix("VmRSS:")?.trim().strip_suffix("kB")?.trim().parse().ok())?;
+        Some(kb / 1024)
+    }
+    fn adopting(&self) -> bool {
+        self.adopting
+    }
+    fn kill_order(&mut self, slot: usize, score: i32) {
+        let Some(pid) = self.sh.pid.get(slot).map(|p| p.load(Ordering::Relaxed)).filter(|&p| p != 0) else { return };
+        let _ = std::fs::write(format!("/proc/{pid}/oom_score_adj"), score.to_string());
+    }
+    fn anon_mb(&self, slot: usize) -> Option<u64> {
+        let pid = self.sh.pid.get(slot).map(|p| p.load(Ordering::Relaxed)).filter(|&p| p != 0)?;
+        let now = Instant::now();
+        if let Some(&(p, at, mb)) = self.anon_cache.borrow().get(&slot) {
+            if p == pid && now.saturating_duration_since(at) < ANON_FRESH {
+                return Some(mb);
+            }
+        }
+        let st = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
+        let kb: u64 = st.lines().find_map(|l| l.strip_prefix("Anonymous:")?.trim().strip_suffix("kB")?.trim().parse().ok())?;
+        self.anon_cache.borrow_mut().insert(slot, (pid, now, kb / 1024));
         Some(kb / 1024)
     }
     fn restart(&mut self, slot: usize) {

@@ -93,6 +93,8 @@ enum Verdict {
 
 struct Managed {
     id: SlotId,
+    /// Times the host was stopped at its memory cap, as last seen (`cgroup::Caps::oom_kills`).
+    cap_kills: u64,
     region: Arc<Region>,
     spec: HostSpec,
     env: Vec<(String, String)>,
@@ -158,6 +160,8 @@ pub struct HostManager {
     crashes: Option<mpsc::Sender<HostCrash>>,
     /// What that thread does with a crash, until it starts (`write_host_crash` if none was set).
     crash_writer: Option<CrashWriter>,
+    /// A memory cap per host (`cgroup`), when the system allows one.
+    caps: Option<crate::cgroup::Caps>,
 }
 
 impl HostManager {
@@ -181,7 +185,13 @@ impl HostManager {
             slots: Vec::new(),
             crashes: None,
             crash_writer: None,
+            caps: None,
         }
+    }
+
+    /// Each host started from now on gets its own memory cap (`cgroup`).
+    pub fn set_caps(&mut self, caps: crate::cgroup::Caps) {
+        self.caps = Some(caps);
     }
 
     /// What the crash report thread does with a host that was killed by a signal, instead of
@@ -246,8 +256,9 @@ impl HostManager {
             recent: VecDeque::new(),
             restarts: 0,
             died: None,
+            cap_kills: 0,
         };
-        spawn(&self.base, &self.vsthost, &mut m)?;
+        spawn(&self.base, &self.vsthost, &mut m, self.caps.as_ref())?;
         self.slots.push(m);
         Ok((id, side))
     }
@@ -281,6 +292,7 @@ impl HostManager {
             recent: VecDeque::new(),
             restarts: 0,
             died: None,
+            cap_kills: 0,
         });
         Ok((id, side))
     }
@@ -393,7 +405,12 @@ impl HostManager {
                 Err(e) => Some(e.to_string()),
             },
         };
-        if let Some(why) = exited {
+        if let Some(mut why) = exited {
+            // Read once it is gone: a kill just before would otherwise go to the next death.
+            if let Some(kills) = self.caps.as_ref().map(|c| c.oom_kills(i)).filter(|&k| k > m.cap_kills) {
+                m.cap_kills = kills;
+                why = format!("{why}, out of memory");
+            }
             m.died = Some(why);
             if let Some(c) = crashed {
                 self.report_crash(c);
@@ -479,7 +496,7 @@ impl HostManager {
         s.misses_in_row.store(0, Ordering::Release);
         s.ctl_busy.store(0, Ordering::Release);
         s.state.store(HostState::Starting.to_raw(), Ordering::Release);
-        let result = spawn(&self.base, &self.vsthost, m);
+        let result = spawn(&self.base, &self.vsthost, m, self.caps.as_ref());
         if let Err(e) = result {
             // Counts as a crash at the next tick, so a binary that cannot start ends Stopped.
             self.note(i, &format!("spawn failed: {e}"));
@@ -673,7 +690,7 @@ fn slot_path(base: &Path, id: SlotId, ext: &str) -> PathBuf {
 
 /// Writes the spec to `slot-<n>.json` and starts the host on the slot, output appended to
 /// `slot-<n>.log` (rotated first if it is over `LOG_CAP`).
-fn spawn(base: &Path, vsthost: &Path, m: &mut Managed) -> io::Result<()> {
+fn spawn(base: &Path, vsthost: &Path, m: &mut Managed, caps: Option<&crate::cgroup::Caps>) -> io::Result<()> {
     let (shm, json, log) = (slot_path(base, m.id, "shm"), slot_path(base, m.id, "json"), slot_path(base, m.id, "log"));
     let mut spec = m.spec.clone();
     if let (Some(rt), Some(c)) = (spec.rt.as_mut(), m.cpu) {
@@ -692,7 +709,23 @@ fn spawn(base: &Path, vsthost: &Path, m: &mut Managed) -> io::Result<()> {
     m.first_take = None;
     m.busy_since = None;
     m.spawned_at = Instant::now();
-    let child = Command::new(vsthost)
+    let mut cmd = Command::new(vsthost);
+    // Its own memory cap, joined before it runs: all it maps while loading counts.
+    // Kills counted before (an earlier engine, an earlier host) are not this one's.
+    m.cap_kills = caps.map_or(0, |c| c.oom_kills(m.id.0 as usize));
+    let procs = caps.and_then(|c| c.slot(m.id.0 as usize).map_err(|e| eprintln!("engine: slot {} starts without a memory cap: {e}", m.id.0)).ok());
+    if let Some(procs) = procs {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `join` only writes to an open descriptor (async-signal-safe). A refusal leaves
+        // the host outside its cap, still started.
+        unsafe {
+            cmd.pre_exec(move || {
+                let _ = crate::cgroup::join(&procs);
+                Ok(())
+            });
+        }
+    }
+    let child = cmd
         .arg("--region")
         .arg(&shm)
         .arg("--spec")

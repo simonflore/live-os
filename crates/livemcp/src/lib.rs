@@ -232,7 +232,7 @@ fn tools() -> Vec<Tool> {
         t(
             "play_notes",
             "Plays notes on the current step's sounds, as the keybed would, then lets go, and answers when they have rung out with how loud each sound and the output peaked (meters: peak_db per sound, out_peak_db, limiter_db; dBFS, null for silence). For hearing and levelling an edit.",
-            schema(props(vec![("notes", json!({ "type": "array", "items": { "type": "integer" }, "description": "MIDI notes (60 = C4)." })), ("velocity", int("1..127, default 100.")), ("ms", int("How long, default 800, at most 10000."))]), &["notes"]),
+            schema(props(vec![("notes", json!({ "type": "array", "items": { "type": "integer" }, "description": "MIDI notes (60 = C4)." })), ("velocity", int("1..127, default 100.")), ("ms", int("How long, default 800, at most 10000.")), ("sustain_ms", int("Hold the sustain pedal down from before the notes for this long (ms, at most 10000), as the player's foot would; leave out for no pedal."))]), &["notes"]),
             true,
         ),
         t(
@@ -632,7 +632,7 @@ pub fn question(name: &str, args: &Value, read_only: bool) -> Result<Value, Stri
         "set_own_fx" => pass("insert", &["layer", "on"]),
         "set_fx_unit" => json!({ "ask": "set_fx_unit", "target": target_of(a)?, "unit": a.get("unit").cloned().unwrap_or(Value::Null), "kind": a.get("type").cloned().unwrap_or(Value::Null) }),
         "set_fx" => pass("set_fx", &["reverb_on", "delay_on", "reverb_db", "reverb_decay", "delay_db", "delay_note", "delay_feedback"]),
-        "play_notes" => pass("play", &["notes", "velocity", "ms"]),
+        "play_notes" => pass("play", &["notes", "velocity", "ms", "sustain_ms"]),
         "meters" => pass("meters", &["reset"]),
         "scratch" => pass("scratch", &["on"]),
         "list_library" => pass("library", &["kind", "filter"]),
@@ -774,7 +774,7 @@ impl<L: Link> Server<L> {
                 Ok(r) => r,
                 Err(e) => return text(e, true),
             };
-            let ms = args.get("ms").and_then(Value::as_u64).unwrap_or(800).min(10_000);
+            let ms = args.get("ms").and_then(Value::as_u64).unwrap_or(800).max(args.get("sustain_ms").and_then(Value::as_u64).unwrap_or(0)).min(10_000);
             (self.pause)(std::time::Duration::from_millis(ms + PLAY_TAIL_MS));
             if let Ok(m) = self.ask(json!({ "ask": "meters", "reset": false })) {
                 if !r.is_object() {
@@ -890,6 +890,18 @@ mod tests {
         assert!(ro["tools"].as_array().unwrap().iter().any(|t| t["name"] == "meters"), "reading the meters is allowed read-only");
         assert!(retry_safe(&json!({ "ask": "meters" })), "reading them again changes nothing");
         assert!(!retry_safe(&json!({ "ask": "meters", "reset": true })), "a reset asked twice loses the first's peaks");
+    }
+
+    #[test]
+    fn play_notes_with_the_pedal_waits_for_the_pedal_and_passes_it_on() {
+        let mut s = Server::new(Echo(vec![]), false);
+        let waited = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let w = waited.clone();
+        s.pause = Box::new(move |d| w.set(w.get() + d.as_millis() as u64));
+        let r = call(&mut s, "play_notes", json!({ "notes": [60], "ms": 500, "sustain_ms": 3000 }));
+        assert_eq!(r["isError"], false, "{r}");
+        assert_eq!(s.link.0[1]["sustain_ms"], 3000);
+        assert!(waited.get() >= 3000 + PLAY_TAIL_MS, "the pedal's ring: {}", waited.get());
     }
 
     #[test]

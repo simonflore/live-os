@@ -352,3 +352,24 @@ fn no_idle_keeps_calling_the_plugin() {
         }
     }
 }
+
+/// Seen 14 Dec 2026: plugin hosts grew over a set tour. After each sound load the host says how
+/// big its heap is and how much of it is free; asked to (VSTHOST_TRIM=1), it gives the free part
+/// back, and the sound still plays.
+#[test]
+fn a_host_reports_and_trims_its_heap_after_a_sound_load() {
+    let rt = RtSpec { cpu: None, prio: 10 };
+    let mut r = spawn_env(vst2::testing::testplug_path(), PluginState::default(), 0, None, Some(rt), &[("VSTHOST_TRIM", "1"), ("VSTHOST_ARENAS", "2")]);
+    wait_running(&r);
+    let sock = ctl_path(&r);
+    let state = PluginState { program: 0, chunk: Some([0.5f32.to_le_bytes(), 0.0f32.to_le_bytes()].concat()), params: vec![] };
+    let got = hostlink::ctl::call(&sock, &hostlink::ctl::Req::SetState { state }, Duration::from_secs(3));
+    assert!(matches!(got, Ok(hostlink::ctl::Resp::Ok)), "{got:?}");
+    let p = peaks(&mut r, 50);
+    assert!(p.iter().any(|m| *m > 0.01), "no audio after the trim");
+    let log = std::fs::read_to_string(r.dir.join("stderr.log")).unwrap();
+    if cfg!(all(target_os = "linux", target_env = "gnu")) {
+        assert!(log.contains("vsthost: heap after a load") && log.contains("trimmed to"), "{log}");
+    }
+    assert!(!log.contains("arenas not capped") || !cfg!(all(target_os = "linux", target_env = "gnu")), "{log}");
+}

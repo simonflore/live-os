@@ -53,6 +53,26 @@ pub fn plan_holding(hosts: &[Host], cores: &[usize], min_gain_us: u32, held: &[b
     best.filter(|(w, _)| w + min_gain_us <= before).map(|(_, next)| next)
 }
 
+/// The busiest big core this full (% of a block) before any host moves among them. Seen
+/// 2026-12-14 on Domino played hard: cores 4/5/6 at 63/75/51%, none late, and the balancer still
+/// moved the big hosts between them now and then; each move of a playing host is a likely click.
+/// Under this, nothing is late, so nothing moves.
+pub const BIG_TIGHT_PCT: u32 = 85;
+
+/// A host this quiet (its 99th percentile, % of a block) is silent: the host skips a silent
+/// plugin, so it takes almost nothing. Only such a host is moved to make room, so a move is
+/// never heard; a host that plays waits until it is quiet.
+pub const QUIET_PCT: u32 = 5;
+
+/// As `plan_holding`, only when the busiest of `cores` is at least `BIG_TIGHT_PCT` of `period_us`.
+pub fn plan_when_tight(hosts: &[Host], cores: &[usize], period_us: u32, held: &[bool]) -> Option<Vec<usize>> {
+    let now: Vec<usize> = hosts.iter().map(|h| h.cpu).collect();
+    if (worst(hosts, &now, cores) as u64) * 100 < BIG_TIGHT_PCT as u64 * period_us as u64 {
+        return None;
+    }
+    plan_holding(hosts, cores, period_us / 10, held)
+}
+
 /// The busiest of `cores` cores when hosts of these times per block are spread at best
 /// (heaviest first, each on the core with the least so far).
 pub fn spread_worst(weights_us: &[u32], cores: usize) -> u32 {
@@ -143,6 +163,17 @@ mod tests {
         let next = plan_holding(&hosts, &[4, 5], 100, &[true, false, false]).unwrap();
         assert_eq!(next, vec![4, 5, 5]);
         assert_eq!(plan_holding(&hosts, &[4, 5], 100, &[true, true, false]), None);
+    }
+
+    /// Seen 2026-12-14, Domino played hard: big cores at 63/75/51%, nothing late, hosts still
+    /// moved now and then. Below `BIG_TIGHT_PCT` nothing moves; above it, a better spread does.
+    #[test]
+    fn big_hosts_move_only_when_a_core_is_nearly_full() {
+        let period = 1450;
+        let calm = [h(4, 900), h(4, 190), h(5, 1090), h(6, 740)]; // 75% at most
+        assert_eq!(plan_when_tight(&calm, &[4, 5, 6], period, &[false; 4]), None);
+        let full = [h(4, 1000), h(4, 300), h(5, 900), h(6, 200)]; // core 4 at 90%
+        assert!(plan_when_tight(&full, &[4, 5, 6], period, &[false; 4]).is_some());
     }
 
     #[test]

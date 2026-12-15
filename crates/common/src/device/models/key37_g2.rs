@@ -13,7 +13,8 @@ pub const PROFILE_CONST: Profile = Profile {
     id: "key37-g2",
     name: "MPC Key 37 G2",
     // Seen 2026-12-09: "Akai Professional MPC Key 37 G2".
-    matches: &["MPC Key 37 G2"],
+    // Seen 2026-12-14 on ours (the banner): "Akai Professional MPC Key 37 (Gen 2)".
+    matches: &["MPC Key 37 G2", "MPC Key 37 (Gen 2)"],
     status: Status::Seen("2026-12-13"),
     keys: Some(37),
     // Seen 2026-11-24: 4 GB, no swap.

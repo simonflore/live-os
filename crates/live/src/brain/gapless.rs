@@ -68,22 +68,15 @@ impl Brain {
     }
 
     /// There is the memory for another instance of `plugin` without letting a song go: what it
-    /// takes, plus what the devices still loading will take yet, plus `GAPLESS_MARGIN_MB`. All
-    /// measured (free memory, what running instances hold), so a unit with more memory simply
-    /// gets more second copies.
+    /// takes (`need_mb`), plus `GAPLESS_MARGIN_MB`, out of what is available once the hosts still
+    /// loading are in (`avail_mb`). All measured, so a unit with more memory simply gets more
+    /// second copies.
     pub(super) fn room_for(&self, plugin: &str, h: &dyn Hosts) -> bool {
-        let pending: u64 = self
-            .devices
-            .iter()
-            .zip(&self.device_slot)
-            .filter(|(p, &s)| !p.is_empty() && h.status(s) == SlotStatus::Loading)
-            .map(|(p, &s)| self.need_mb(p, h).saturating_sub(h.rss_mb(s).unwrap_or(0)))
-            .sum();
-        h.mem_free_mb().is_none_or(|mb| mb >= self.need_mb(plugin, h) + pending + GAPLESS_MARGIN_MB)
+        self.avail_mb(h).is_none_or(|mb| mb >= self.need_mb(plugin, h) + GAPLESS_MARGIN_MB)
     }
 
     /// Slot `s` was heard in the last `STILL_SOUNDING`.
-    fn sounding(&self, s: usize, now: Instant) -> bool {
+    pub(super) fn sounding(&self, s: usize, now: Instant) -> bool {
         self.sounded.get(s).copied().flatten().is_some_and(|t| now.saturating_duration_since(t) < STILL_SOUNDING)
     }
 
@@ -124,9 +117,11 @@ impl Brain {
             return;
         }
         let states: Vec<(usize, PluginState)> = due.iter().map(|&(i, s)| (s, st.layers[i].state.clone())).collect();
+        self.readying = true; // a device that grew may be started afresh (`give_device`)
         for (s, state) in states {
             self.hand_device(s, owner.clone(), &state, h);
         }
+        self.readying = false;
     }
 
     /// The current song's Gapless setting flips: its devices are placed again (their own

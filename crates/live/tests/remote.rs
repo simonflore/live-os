@@ -361,7 +361,7 @@ fn the_reverb_and_delay_take_absolute_values() {
 fn played_notes_are_let_go_after_their_time() {
     let (_d, mut b, mut h, mut o) = started("remote-play");
     let mut r = Remote::new();
-    ask(&mut r, &mut b, &mut h, &mut o, Ask::Play { notes: vec![60, 64], velocity: 90, ms: 100 });
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::Play { notes: vec![60, 64], velocity: 90, ms: 100, sustain_ms: None });
     assert!(o.render.contains(&ToRender::Keys([0x90, 60, 90])));
     r.tick(&mut o, Instant::now());
     assert!(!o.render.contains(&ToRender::Keys([0x80, 60, 0])), "still held");
@@ -371,10 +371,25 @@ fn played_notes_are_let_go_after_their_time() {
 }
 
 #[test]
+fn the_sustain_pedal_goes_down_before_the_notes_and_up_after_its_own_time() {
+    let (_d, mut b, mut h, mut o) = started("remote-play-sustain");
+    let mut r = Remote::new();
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::Play { notes: vec![60], velocity: 90, ms: 100, sustain_ms: Some(300) });
+    let at = |o: &Rec, m: [u8; 3]| o.render.iter().position(|x| *x == ToRender::Keys(m));
+    let down = at(&o, [0xB0, 64, 127]).expect("pedal down");
+    assert!(down < at(&o, [0x90, 60, 90]).unwrap(), "the pedal is down before the note");
+    r.tick(&mut o, Instant::now() + Duration::from_millis(150));
+    assert!(o.render.contains(&ToRender::Keys([0x80, 60, 0])), "the key is let go after ms");
+    assert!(at(&o, [0xB0, 64, 0]).is_none(), "the pedal still holds it");
+    r.tick(&mut o, Instant::now() + Duration::from_millis(350));
+    assert!(at(&o, [0xB0, 64, 0]).is_some(), "the pedal comes up after sustain_ms");
+}
+
+#[test]
 fn play_refuses_a_note_that_does_not_exist_and_plays_none() {
     let (_d, mut b, mut h, mut o) = started("remote-play-bad");
     let mut r = Remote::new();
-    let e = r.answer(&mut b, Ask::Play { notes: vec![60, 200], velocity: 90, ms: 100 }, &mut h, &mut o).unwrap_err();
+    let e = r.answer(&mut b, Ask::Play { notes: vec![60, 200], velocity: 90, ms: 100, sustain_ms: None }, &mut h, &mut o).unwrap_err();
     assert!(e.contains("0..127"), "{e}");
     assert!(!o.render.contains(&ToRender::Keys([0x90, 60, 90])), "nothing was played");
     r.tick(&mut o, Instant::now() + Duration::from_millis(150));
