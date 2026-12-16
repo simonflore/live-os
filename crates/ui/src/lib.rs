@@ -83,7 +83,7 @@ pub const TOUCH_FILE: &str = "/storage/mpc-live-os/live/touch";
 /// The current step's colour, `Palette.amber` in ui/app.slint (tests count it).
 pub const AMBER_RGB: [u8; 3] = [0xff, 0x6a, 0x13];
 /// The chord chart area on the Perform screen, as placed in ui/app.slint.
-pub const CHORD_X: u32 = 24;
+pub const CHORD_X: u32 = 16;
 
 /// Whether a chord chart's section is the step playing now: the same name, or the step is a
 /// numbered repeat of it ("Chorus" for "Chorus 2").
@@ -91,16 +91,15 @@ pub fn section_is_current(section: &str, step: &str) -> bool {
     let (a, b) = (section.trim().to_lowercase(), step.trim().to_lowercase());
     !a.is_empty() && (a == b || b.strip_prefix(&a).is_some_and(|r| r.trim().chars().all(|c| c.is_ascii_digit()) && !r.trim().is_empty()))
 }
-pub const CHORD_Y: u32 = 72 + 246 - 60;
-pub const CHORD_W: f32 = 900.0;
-pub const CHORD_H: f32 = 400.0;
+pub const CHORD_Y: u32 = 72 + 128 + 66;
+pub const CHORD_W: f32 = 728.0;
+pub const CHORD_H: f32 = 462.0;
 /// The chart's height when the Perform Q-Links take the bottom of the area.
-pub const CHORD_H_WITH_KNOBS: f32 = 284.0;
-/// How far the chart (and the rest under the steps band) sits higher than in the old 120 px band
-/// (`lift` in ui/app.slint): the slim band, and for a song with one step or none no band on the
-/// left and no strip. The chart grows by as much.
-pub const CHORD_LIFT: f32 = 60.0;
-pub const CHORD_LIFT_ONE_STEP: f32 = 192.0;
+pub const CHORD_H_WITH_KNOBS: f32 = 354.0;
+/// How far the chart (and the rest under the steps band) lifts: 0 on a multi-step song, and the
+/// full 128 px hero + step rail on a one-step song.
+pub const CHORD_LIFT: f32 = 0.0;
+pub const CHORD_LIFT_ONE_STEP: f32 = 128.0;
 
 /// Something is pinned to a Perform Q-Link on this step: the page shows them under the chords.
 pub fn has_perform_knobs(stage: &Stage) -> bool {
@@ -333,7 +332,7 @@ pub fn apply(app: &App, stage: &Stage) {
     // Play (simple mode): the chords over the whole left column, under the steps strip when the
     // song has more than one step; the next song, and whether a break comes first.
     let play_h = if v.steps.len() > 1 { PLAY_CHORD_H_STEPS } else { PLAY_CHORD_H };
-    let lay = chords::layout(&v.chords, CHORD_W, play_h);
+    let lay = chords::layout(&v.chords, PLAY_CHORD_W, play_h);
     app.set_play_chords(keep(app.get_play_chords(), chord_items(&lay, &v.cur_name)));
     app.set_play_chords_cut(lay.cut);
     let (title, detail) = next_song_line(&v.coming);
@@ -374,8 +373,9 @@ pub fn apply(app: &App, stage: &Stage) {
     apply_sound(app, stage.sound.as_ref());
 }
 
-/// Play's chord sheet: the left column's height under the top margin, with and without the
+/// Play's chord sheet: the left column's width and height under the top margin, with and without the
 /// steps strip (ui/play.slint).
+pub const PLAY_CHORD_W: f32 = 900.0;
 pub const PLAY_CHORD_H: f32 = 638.0;
 pub const PLAY_CHORD_H_STEPS: f32 = 566.0;
 
@@ -1013,6 +1013,7 @@ pub fn apply_sound(app: &App, v: Option<&rig::proto::View>) {
     app.set_usb_meter(sound::meter(v.usb_peak));
     app.set_out_meter(sound::meter(v.out_peak));
     app.set_limiter_on(v.limiter);
+    app.set_boost_db(v.boost_db.round() as i32);
     app.global::<Palette>().set_light(v.light);
     app.global::<Type>().set_size(i32::from(v.text_size.min(2)));
     app.set_help_key(!v.hide_help);
@@ -1610,6 +1611,7 @@ fn store_item(c: &store::Card, thumbs: &std::collections::HashMap<String, slint:
             store::State::Failed => 3,
             store::State::Update => 4,
             store::State::Removing => 5,
+            store::State::Queued => 6,
         },
         tested: c.tested,
         cpu: s(c.cpu),
@@ -1640,6 +1642,8 @@ pub fn apply_store(app: &App, st: &store::Store, thumbs: &std::collections::Hash
     app.set_store_stage_missing(st.stage_missing().len() as i32);
     app.set_store_updates(st.updates() as i32);
     app.set_store_installed(st.installed.len() as i32);
+    app.set_store_sort(s(st.sort.label()));
+    app.set_store_query(s(&st.query));
     let status = if st.loading {
         "Fetching the catalog…".to_string()
     } else if !st.status.is_empty() {
@@ -1649,7 +1653,12 @@ pub fn apply_store(app: &App, st: &store::Store, thumbs: &std::collections::Hash
         let bytes: u64 = missing.iter().filter_map(|id| st.entry(id)).map(|e| e.size).sum();
         if missing.is_empty() { "Free stage plugins: all installed".to_string() } else { format!("Free stage plugins: {} to get, {}", missing.len(), store::mb_text(bytes)) }
     } else {
-        format!("{} plugins for this MPC", st.shown().len())
+        let n = st.shown().len();
+        let what = if st.query.trim().is_empty() { format!("{n} plugins for this MPC") } else { format!("{n} found") };
+        match st.free {
+            Some(f) => format!("{what} · {}", store::free_text(f)),
+            None => what,
+        }
     };
     app.set_store_status(s(&status));
     match st.details() {
@@ -2049,6 +2058,47 @@ pub fn drag_sends(
     frame();
     app.hide()?;
     let out = sent.borrow().clone();
+    Ok(out)
+}
+
+/// What the screen repaints for each view from the engine: shows `page`, draws a first frame, then
+/// for each view applies it and draws the way the unit does (into a buffer kept between frames, so
+/// only what changed is painted). Gives, per view, the painted area in pixels (0: no frame at all).
+/// Seen 2026-12-16: the Mixer kept a core busy with the set silent; a few pixels changed per view, the
+/// rest was the display path (vendor/i-slint-backend-linuxkms/renderer/sw/shadow.rs).
+pub fn repaints(stage: &mut Stage, page: Page, views: &[rig::proto::View]) -> Result<Vec<u64>, PlatformError> {
+    use_offscreen_platform();
+    let app = App::new()?;
+    forget_last_view();
+    help::wire(&app);
+    wire_typed_cmds(&app);
+    app.set_sheet_anim(0);
+    let window = WINDOW.with(|cell| cell.borrow().clone()).ok_or(PlatformError::NoPlatform)?;
+    window.set_size(PhysicalSize::new(LANDSCAPE_W, LANDSCAPE_H));
+    apply(&app, stage);
+    set_page(&app, page);
+    app.show()?;
+    let mut buf = vec![Rgb8Pixel::new(0, 0, 0); (LANDSCAPE_W * LANDSCAPE_H) as usize];
+    let mut frame = || {
+        slint::platform::update_timers_and_animations();
+        let mut area = 0u64;
+        window.draw_if_needed(|renderer| {
+            renderer.set_repaint_buffer_type(RepaintBufferType::ReusedBuffer);
+            let region = renderer.render(&mut buf, LANDSCAPE_W as usize);
+            area = region.iter().map(|(_, s)| s.width as u64 * s.height as u64).sum();
+        });
+        area
+    };
+    frame();
+    frame();
+    let mut out = Vec::new();
+    for v in views {
+        // As the unit does with each view (main.rs engine_view): into the stage, the stage applied.
+        stage.sound = Some(v.clone());
+        apply(&app, stage);
+        out.push(frame());
+    }
+    app.hide()?;
     Ok(out)
 }
 

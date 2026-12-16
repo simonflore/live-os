@@ -120,6 +120,7 @@ fn every_window_over_a_page_has_help() {
     let exempt = [
         ("help-open", "help itself"),
         ("store-detail-open", "a card inside Get plugins, which has its own help"),
+        ("store-search-open", "the search keyboard inside Get plugins, which has its own help"),
         ("play-open", "a sound row opened on Play, explained by the Play help"),
     ];
     let app = read("ui/app.slint");
@@ -429,7 +430,7 @@ fn outlines_follow_the_layout_as_drawn() {
     let (_, topics) = shown(&st, ui::Page::Perform, |_| {});
     assert_eq!(area(&topics, "Now"), None, "no steps band, no Now");
     assert_eq!(area(&topics, "The song's steps"), None);
-    assert_eq!(area(&topics, "Songs and chords").map(|a| a.1), Some(90.0));
+    assert_eq!(area(&topics, "Songs and chords").map(|a| a.1), Some(72.0));
     // The setlist with LIBRARY and SAVE: the keys line up from SYNC (1172) leftwards.
     let mut st = ui::Stage::new(ui::demo::demo_set(), ui::Source::Cached, Position { song: 0, step: 0 });
     st.sound = Some(ui::sound::demo_view());

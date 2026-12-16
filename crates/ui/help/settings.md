@@ -18,6 +18,10 @@ Where the set comes from and how fresh it is. [SYNC] fetches it again; [LIBRARY]
 area: 24 442 296 76
 Nothing leaves above -1 dBFS. On, it shows how hard it works.
 
+## Output boost
+area: 332 442 296 76
+Makes the main out louder with the volume knob at max: Off, +6 dB, +12 dB and back. It comes after the sounds and FX and before the EQ and limiter, so with the limiter on nothing leaves above -1 dBFS; the loudest sounds get squeezed instead. Many plugins play 6-9 dB under full scale.
+
 ## More settings
 area: 690 192 566 500
 Each row says what its page holds now. [Pedals]: learn footswitches and the expression pedal. [Audio]: line in, audio in default, master EQ. [MIDI devices] opens the Rig page. [Features]: scenes, sequencer, chords, tempo follow, MIDI clock. [System]: Wi-Fi, updates, feedback, setups, the shortcut guide and the help key. A row lit amber needs a look.

@@ -112,3 +112,12 @@ fn the_package_and_its_installer_carry_the_check() {
         assert!(s.contains("stock-check.sh") && s.contains("stock-firmware"), "{f} must carry stock-check.sh and stock-firmware");
     }
 }
+
+#[test]
+fn live_start_frees_the_plugin_managers_port() {
+    // Open MPC's Plugin Manager daemon holds port 8790, which Live OS's web page needs.
+    let start = std::fs::read_to_string(Path::new(REPO).join("tools/boot/live-start.sh")).unwrap();
+    let acvs = start.find("systemctl stop acvs").unwrap();
+    let pm = start.find("systemctl stop openmpc-pm-daemon").expect("live-start.sh must stop the Plugin Manager daemon");
+    assert!(pm > acvs, "after the MPC app, which would start it again");
+}

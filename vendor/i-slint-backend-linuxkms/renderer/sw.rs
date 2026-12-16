@@ -17,7 +17,11 @@ pub struct SoftwareRendererAdapter {
     display: Arc<dyn crate::display::swdisplay::SoftwareBufferDisplay>,
     presenter: Arc<dyn crate::display::Presenter>,
     size: PhysicalWindowSize,
+    /// Ours (mpc-live-os): where frames are drawn when the display's buffers are write-combined.
+    shadow: std::cell::RefCell<shadow::Shadow>,
 }
+
+mod shadow;
 
 const SOFTWARE_RENDER_SUPPORTED_DRM_FOURCC_FORMATS: &[drm::buffer::DrmFourcc] = &[
     // Preferred formats
@@ -165,6 +169,7 @@ impl SoftwareRendererAdapter {
             display: display.clone(),
             presenter: display.as_presenter(),
             size,
+            shadow: Default::default(),
         });
 
         eprintln!("Using Software renderer");
@@ -182,13 +187,12 @@ impl crate::fullscreenwindowadapter::FullscreenRenderer for SoftwareRendererAdap
         &self,
         rotation: RenderingRotation,
     ) -> Result<DrawOutcome, PlatformError> {
+        let repaint = |age: u8| match age {
+            1 => RepaintBufferType::ReusedBuffer,
+            2 => RepaintBufferType::SwappedBuffers,
+            _ => RepaintBufferType::NewBuffer,
+        };
         self.display.map_back_buffer(&mut |pixels, age, format| {
-            self.renderer.set_repaint_buffer_type(match age {
-                1 => RepaintBufferType::ReusedBuffer,
-                2 => RepaintBufferType::SwappedBuffers,
-                _ => RepaintBufferType::NewBuffer,
-            });
-
             self.renderer.set_rendering_rotation(match rotation {
                 RenderingRotation::NoRotation => {
                     i_slint_renderer_software::RenderingRotation::NoRotation
@@ -219,7 +223,19 @@ impl crate::fullscreenwindowadapter::FullscreenRenderer for SoftwareRendererAdap
                     .into());
                 }
             };
-            render(&self.renderer, pixels, self.size);
+            // Ours (mpc-live-os, 2026-12-16): the trait asks for this (`is_write_combined_memory`)
+            // and upstream's software path did not do it. Seen: with the dumb buffers' age at 3, every
+            // frame was a full repaint into write-combined memory, ~100 ms on the MPC Key 37.
+            if self.display.is_write_combined_memory() {
+                self.shadow.borrow_mut().frame(pixels, |shadow, age| {
+                    self.renderer.set_repaint_buffer_type(repaint(age));
+                    render(&self.renderer, shadow, self.size);
+                    Ok::<(), PlatformError>(())
+                })?;
+            } else {
+                self.renderer.set_repaint_buffer_type(repaint(age));
+                render(&self.renderer, pixels, self.size);
+            }
 
             Ok(())
         })?;

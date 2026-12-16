@@ -88,8 +88,24 @@ impl Brain {
         }
     }
 
+    /// A song change between gapless songs where a device the step leaves, still playing, held
+    /// or ringing (a song before that, A to B to C quickly), is the one the new step takes with another sound (shared for want of memory,
+    /// `gapless_shared`): its notes end now, before the new sound is given. Seen 16 Dec 2026
+    /// (owner: "the sound hangs on but changes"): the held notes took the new song's sound.
+    pub(super) fn cut_shared_held(&mut self, o: &mut dyn Out) {
+        let (Some(song), Some(src)) = (self.song().map(|s| s.song_id.clone()), self.source()) else { return };
+        let Some(slots) = self.loaded.get(&song).and_then(|l| l.slots.get(&src)) else { return };
+        let owner = (song, src);
+        let (left, now) = (self.playing_mask() | self.keys_held, Instant::now());
+        for &s in slots.iter().filter(|&&s| s < SLOTS && (left & 1 << s != 0 || self.sounding(s, now)) && self.is_device(s)) {
+            if self.device_owner.get(&s) != Some(&owner) {
+                o.render(ToRender::Silence { slot: s as u8 });
+            }
+        }
+    }
+
     /// The next song's first step's device sounds, loaded on their instances now when those are
-    /// neither playing nor sounding, so the change loads nothing. Called after each move and
+    /// neither playing, held (keys or pedal) nor sounding, so the change loads nothing. Called after each move and
     /// on the tick (an instance still ringing gets its sound once it is quiet).
     pub(super) fn ready_ahead(&mut self, h: &mut dyn Hosts, now: Instant) {
         // Only what is loaded is read: this runs on every pass of the brain's loop.
@@ -110,7 +126,7 @@ impl Brain {
         let due: Vec<(usize, usize)> = slots
             .iter()
             .enumerate()
-            .filter(|&(_, &s)| self.is_device(s) && playing & 1 << s == 0 && !ours.contains(&s) && !self.sounding(s, now) && self.device_owner.get(&s) != Some(&owner))
+            .filter(|&(_, &s)| self.is_device(s) && (playing | self.keys_held) & 1 << s == 0 && !ours.contains(&s) && !self.sounding(s, now) && self.device_owner.get(&s) != Some(&owner))
             .map(|(i, &s)| (i, s))
             .collect();
         if due.is_empty() {

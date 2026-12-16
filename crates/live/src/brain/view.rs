@@ -201,6 +201,7 @@ impl Brain {
             delay_feedback: step_fx.units.delay_feedback,
             line_db: self.line_db,
             limiter: self.limiter,
+            boost_db: self.boost_db,
             light: self.light,
             text_size: self.text_size,
             hide_help: self.hide_help,

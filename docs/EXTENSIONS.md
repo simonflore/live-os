@@ -107,8 +107,9 @@ What matters for a source:
 ### Devices
 
 `devices.json` says which plugins run as single-layer devices (always loaded; Live OS does the layering) and
-which plugin is the FX rack. Without it every plugin is an ordinary instrument and the built-in reverb and delay
-are the FX.
+which plugin is the FX rack. Without it every plugin is an ordinary instrument. A table that names no rack gets
+Live FX, the rack Live OS ships (`plugins/live-fx`, `docs/live-fx.md`), where it is installed; with no rack plugin at
+all the built-in reverb and delay are the shared FX.
 
 ```json
 {

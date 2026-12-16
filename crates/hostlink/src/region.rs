@@ -12,8 +12,9 @@ use vst2::MAX_EVENTS;
 
 /// "MPLH".
 pub const MAGIC: u32 = 0x4D50_4C48;
-/// 2: audio in (`in_frames`, `in_left`, `in_right`), for FX hosts. 3: `ctl_busy`.
-pub const LAYOUT_VERSION: u32 = 3;
+/// 2: audio in (`in_frames`, `in_left`, `in_right`), for FX hosts. 3: `ctl_busy`. 4: `woke_events`,
+/// `woke_input`.
+pub const LAYOUT_VERSION: u32 = 4;
 /// Frames per block the layout has room for.
 pub const MAX_BLOCK: usize = 128;
 /// Entries in the host's process-time ring.
@@ -101,6 +102,11 @@ pub struct SlotShared {
     /// 1 while the host runs a control request (`ctl`) between blocks: a program or state load
     /// can take longer than the stall rule allows, and is not a hang.
     pub ctl_busy: AtomicU32,
+    /// Blocks the host ran its plugin with MIDI in them, and blocks it ran with audio in above
+    /// silence and no MIDI: why a host that should idle does not (`vst2::idle`). Counted since
+    /// the host started.
+    pub woke_events: AtomicU64,
+    pub woke_input: AtomicU64,
 }
 
 const _: () = assert!(std::mem::size_of::<SlotShared>() < 64 * 1024);

@@ -37,6 +37,21 @@ impl Delay {
         }
     }
 
+    /// Empties its echoes and takes its time at once (no glide from the one before). No
+    /// allocation.
+    pub fn clear(&mut self) {
+        for b in &mut self.buf {
+            b.fill(0.0);
+        }
+        self.lp = [0.0; 2];
+        self.time = self.target;
+    }
+
+    /// Takes its time at once, no glide.
+    pub fn snap(&mut self) {
+        self.time = self.target;
+    }
+
     /// Adds the echoes of `in_*` to `out_*`, scaled by `level`.
     pub fn process(&mut self, in_l: &[f32], in_r: &[f32], level: f32, out_l: &mut [f32], out_r: &mut [f32]) {
         let n = in_l.len().min(in_r.len()).min(out_l.len()).min(out_r.len());
@@ -63,6 +78,22 @@ impl Delay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleared_it_has_no_echo_left_and_its_time_at_once() {
+        let mut d = Delay::new(1000.0);
+        let mut x = vec![0.0; 50];
+        x[0] = 1.0;
+        let (mut l, mut r) = (vec![0.0; 50], vec![0.0; 50]);
+        d.process(&x, &x, 1.0, &mut l, &mut r);
+        d.set(100.0, 0.5);
+        d.clear();
+        assert_eq!(d.time, d.target);
+        let z = vec![0.0; 2000];
+        let (mut l, mut r) = (vec![0.0; 2000], vec![0.0; 2000]);
+        d.process(&z, &z, 1.0, &mut l, &mut r);
+        assert!(l.iter().chain(&r).all(|&v| v == 0.0));
+    }
 
     #[test]
     fn an_impulse_comes_back_after_the_time_and_fades() {

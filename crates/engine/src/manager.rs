@@ -495,6 +495,8 @@ impl HostManager {
         s.generation.fetch_add(1, Ordering::AcqRel);
         s.misses_in_row.store(0, Ordering::Release);
         s.ctl_busy.store(0, Ordering::Release);
+        s.woke_events.store(0, Ordering::Relaxed); // counted per host
+        s.woke_input.store(0, Ordering::Relaxed);
         s.state.store(HostState::Starting.to_raw(), Ordering::Release);
         let result = spawn(&self.base, &self.vsthost, m, self.caps.as_ref());
         if let Err(e) = result {

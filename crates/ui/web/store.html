@@ -102,11 +102,12 @@ function card(p) {
   const id = esc(p.id);
   let main = "";
   switch (p.state) {
-    case "get": main = `<button class="go" ${busy ? "disabled" : ""} data-act="install" data-id="${id}">Install</button>`; break;
-    case "failed": main = `<button class="rm" ${busy ? "disabled" : ""} data-act="install" data-id="${id}">Try again</button>`; break;
-    case "update": main = `<button class="go" ${busy ? "disabled" : ""} data-act="install" data-id="${id}">Update</button>`; break;
+    case "get": main = `<button class="go" data-act="install" data-id="${id}">Install</button>`; break;
+    case "failed": main = `<button class="rm" data-act="install" data-id="${id}">Try again</button>`; break;
+    case "update": main = `<button class="go" data-act="install" data-id="${id}">Update</button>`; break;
     case "installing": main = "<button disabled>Installing…</button>"; break;
     case "removing": main = "<button disabled>Removing…</button>"; break;
+    case "queued": main = "<button disabled>Queued</button>"; break;
     default: main = "<button disabled>Installed</button>";
   }
   let rm = "";

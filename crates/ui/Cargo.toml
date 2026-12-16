@@ -46,8 +46,11 @@ vst2 = { path = "../vst2", optional = true }
 # No default features: no winit, no femtovg/skia, no libseat. Software renderer only.
 slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-18", "renderer-software"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
+# free_bytes (statvfs) in main.rs: the unit and the Mac simulator both need it.
 libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
 slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-18", "renderer-software", "backend-linuxkms"] }
 # The crate Slint already pulls in, named here only to turn on `dlopen`: libinput, libudev and
 # libxkbcommon are then opened at run time instead of being DT_NEEDED, so no sysroot is needed to link.

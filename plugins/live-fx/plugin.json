@@ -1,0 +1,15 @@
+{
+  "name": "Live FX",
+  "manufacturer": "Live OS",
+  "version": "0.1.0",
+  "format": "vst2",
+  "kind": "effect",
+  "uid": "LvFx",
+  "numInputs": 2,
+  "numOutputs": 2,
+  "category": "Effects",
+  "file64": "VST/live-fx-arm64.so",
+  "description": "The FX rack that ships with Live OS: eight effect units in series, each one of 52 types (reverbs, delays, chorus, phaser, tremolo, wah, amps, compressor, EQ, filters, rotary speaker).",
+  "author": "Live OS",
+  "license": "GPL-3.0-or-later"
+}

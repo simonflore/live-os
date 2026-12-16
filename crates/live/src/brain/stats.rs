@@ -39,6 +39,8 @@ pub struct RawSlot {
     /// Major page faults so far, and resident memory.
     pub faults: Option<u64>,
     pub rss_mb: Option<u64>,
+    /// Blocks its host ran with MIDI in, and with only audio in, so far (`SlotShared`).
+    pub woke: Option<(u64, u64)>,
 }
 
 /// One look, kept for the minute.
@@ -46,6 +48,7 @@ struct Look {
     at: Instant,
     late: [u64; SLOTS],
     faults: Vec<Option<u64>>,
+    woke: Vec<Option<(u64, u64)>>,
     peak_us: Vec<u32>,
     core_us: Vec<u32>,
 }
@@ -153,6 +156,7 @@ impl Brain {
             }
             return;
         };
+        let inputs = self.inputs.get();
         let labels: Vec<Option<String>> = (0..SLOTS).map(|s| (h.status(s) != SlotStatus::Empty).then(|| self.slot_label(s))).collect();
         let (mask, late, load_pct, dropouts) = (self.current_mask, self.late, self.load_pct, self.dropouts);
         let Some(sheet) = self.stats_sheet.as_mut() else { return };
@@ -161,6 +165,7 @@ impl Brain {
             at: now,
             late,
             faults: raw.slots.iter().map(|s| s.faults).collect(),
+            woke: raw.slots.iter().map(|s| s.woke).collect(),
             peak_us: raw.slots.iter().map(|s| s.peak_us).collect(),
             core_us: raw.core_us.clone(),
         });
@@ -192,6 +197,15 @@ impl Brain {
                     worst_minute_pct: pct(worst, period),
                     rss_mb: r.rss_mb,
                     faults_minute,
+                    input: inputs[s],
+                    woke_midi_minute: match (r.woke, first.woke.get(s).copied().flatten()) {
+                        (Some((now_m, _)), Some((then, _))) => now_m.saturating_sub(then),
+                        _ => 0,
+                    },
+                    woke_input_minute: match (r.woke, first.woke.get(s).copied().flatten()) {
+                        (Some((_, now_i)), Some((_, then))) => now_i.saturating_sub(then),
+                        _ => 0,
+                    },
                 })
             })
             .collect();

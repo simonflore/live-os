@@ -448,7 +448,7 @@ A step that has a row gets it changed. Any controller or setlist app can then ca
         t("pick_device_sound", "A device sound plays piano or sample `item` (an id from list_device_sounds); one not installed is fetched first (it may take a while; status shows it).", schema(props(vec![("layer", int("The sound's place.")), ("item", json!({ "type": "string", "description": "The id list_device_sounds gives." }))]), &["layer", "item"]), true),
         t(
             "set_settings",
-            "Global settings (status shows them): master EQ (eq_low_db, eq_mid_db, eq_high_db), limiter, line_db (the line in, -40..12), clock_out (MIDI clock to MIDI OUT), scenes (scene I and II per step in use), chord_detect (the chord held and the key heard, from the notes played: status shows heard_key and chord), \
+            "Global settings (status shows them): master EQ (eq_low_db, eq_mid_db, eq_high_db), limiter, boost_db (output boost before the EQ and limiter: 0, 6 or 12 dB), line_db (the line in, -40..12), clock_out (MIDI clock to MIDI OUT), scenes (scene I and II per step in use), chord_detect (the chord held and the key heard, from the notes played: status shows heard_key and chord), \
 tempo_source (where a step that follows the tempo listens: line, line_left, line_right or midi_clock).",
             schema(
                 props(vec![
@@ -456,6 +456,7 @@ tempo_source (where a step that follows the tempo listens: line, line_left, line
                     ("eq_mid_db", num("dB.")),
                     ("eq_high_db", num("dB.")),
                     ("limiter", json!({ "type": "boolean" })),
+                    ("boost_db", num("Output boost before the master EQ and limiter, dB: 0, 6 or 12.")),
                     ("line_db", num("dB, -40..12.")),
                     ("clock_out", json!({ "type": "boolean" })),
                     ("scenes", json!({ "type": "boolean" })),
@@ -666,7 +667,7 @@ pub fn question(name: &str, args: &Value, read_only: bool) -> Result<Value, Stri
         "remove_patch" => pass("remove_patch", &["row"]),
         "list_device_sounds" => pass("device_sounds", &["layer", "category"]),
         "pick_device_sound" => pass("pick_device_sound", &["layer", "item"]),
-        "set_settings" => pass("set_settings", &["eq_low_db", "eq_mid_db", "eq_high_db", "limiter", "line_db", "clock_out", "scenes", "chord_detect", "tempo_source"]),
+        "set_settings" => pass("set_settings", &["eq_low_db", "eq_mid_db", "eq_high_db", "limiter", "boost_db", "line_db", "clock_out", "scenes", "chord_detect", "tempo_source"]),
         "add_song" => pass("add_song", &["title"]),
         "list_part_files" => json!({ "ask": "part_files" }),
         "set_parts" => pass("set_parts", &["import", "clear", "part", "target", "launch"]),

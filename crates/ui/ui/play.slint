@@ -13,63 +13,116 @@ import { Icon } from "icons.slint";
 import { Button, KeyCap, Keys, KeyGeo, NotGapless } from "widgets.slint";
 import { LayerItem, KnobItem, StepCell, ChordItem } from "types.slint";
 
-// A Q-Link of the open sound: its badge, a ring of lamps, the value and the name. The left half
-// turns it down, the right half up. Short (many sounds on the step), the ring becomes a row of
-// lamps beside the value, so the open sound never has to give up its knobs.
+// A Q-Link of the open sound (Concept A v2): solid QBadge, crisp geometric arc gauge (or solid
+// horizontal bar when compact), big readout, and bold parameter label. Left half turns down, right up.
 component PlayKnob inherits Rectangle {
     in property <KnobItem> item;
     in property <int> number;
     in property <color> tint;
     callback turn(int);
-    property <bool> compact: self.height < 150px;
-    property <length> r: min(self.width, self.height - 60px) / 2 - 8px;
-    property <length> cx: self.width / 2;
-    property <length> cy: 26px + self.r + 4px;
+    property <bool> compact: self.height < 148px;
+    property <length> dial: min(self.width - 28px, self.height - 62px);
+    property <float> val: clamp(root.item.value, 0, 1);
+    property <angle> end-a: 135deg + root.val * 270deg;
     border-radius: Shape.key;
+    clip: true;
     background: Palette.key;
     border-width: 1px;
     border-color: root.item.touched ? root.tint : Palette.rule;
-    QBadge { x: 8px; y: 8px; number: root.number; on: root.item.name != ""; tone: Palette.edit; }
-    for i in root.compact ? 0 : 27: Rectangle {
-        property <angle> a: 135deg + i * 10.3846deg;
-        property <bool> lit: root.item.name != "" && root.item.value * 26 + 0.5 >= i;
-        x: root.cx + root.r * cos(self.a) - self.width / 2;
-        y: root.cy + root.r * sin(self.a) - self.height / 2;
-        width: self.lit ? 8px : 6px;
-        height: self.width;
-        border-radius: self.width / 2;
-        background: self.lit ? root.tint : Palette.lamp-off;
+    if root.item.touched: Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: 3px;
+        background: root.tint;
     }
-    property <length> lamp-w: (root.width - 24px) / 27;
-    for i in root.compact ? 27 : 0: Rectangle {
-        property <bool> lit: root.item.name != "" && root.item.value * 26 + 0.5 >= i;
-        x: 12px + i * root.lamp-w;
-        y: (root.height - 30px) / 2 + 10px;
-        width: root.lamp-w - 2px;
-        height: self.lit ? 8px : 6px;
-        border-radius: 1px;
-        background: self.lit ? root.tint : Palette.lamp-off;
+    QBadge { x: 8px; y: 8px; number: root.number; on: root.item.name != ""; tone: root.tint; }
+    // Geometric 270-degree arc gauge when tall.
+    if !root.compact: Rectangle {
+        x: (parent.width - root.dial) / 2;
+        y: 22px;
+        width: root.dial;
+        height: root.dial;
+        Path {
+            width: parent.width;
+            height: parent.height;
+            viewbox-x: 0;
+            viewbox-y: 0;
+            viewbox-width: 128;
+            viewbox-height: 128;
+            stroke: Palette.rule;
+            stroke-width: 7px;
+            fill: transparent;
+            MoveTo { x: 27.23; y: 100.77; }
+            ArcTo { x: 100.77; y: 100.77; radius-x: 52; radius-y: 52; large-arc: true; sweep: true; }
+        }
+        if root.item.name != "" && root.val > 0.008: Path {
+            width: parent.width;
+            height: parent.height;
+            viewbox-x: 0;
+            viewbox-y: 0;
+            viewbox-width: 128;
+            viewbox-height: 128;
+            stroke: root.tint;
+            stroke-width: 7px;
+            fill: transparent;
+            MoveTo { x: 27.23; y: 100.77; }
+            ArcTo {
+                x: 64 + 52 * cos(root.end-a);
+                y: 64 + 52 * sin(root.end-a);
+                radius-x: 52;
+                radius-y: 52;
+                large-arc: root.val > 0.6667;
+                sweep: true;
+            }
+        }
+        if root.item.name != "": Rectangle {
+            property <float> tx: (64 + 52 * cos(root.end-a)) / 128;
+            property <float> ty: (64 + 52 * sin(root.end-a)) / 128;
+            width: 10px;
+            height: 10px;
+            border-radius: 5px;
+            x: parent.width * self.tx - self.width / 2;
+            y: parent.height * self.ty - self.height / 2;
+            background: Palette.ink;
+            border-width: 2px;
+            border-color: root.tint;
+        }
+    }
+    // Crisp solid horizontal value bar when compact.
+    if root.compact: Rectangle {
+        x: 0px;
+        y: parent.height - 5px;
+        width: parent.width;
+        height: 5px;
+        background: Palette.rule;
+        Rectangle {
+            x: 0;
+            width: root.item.name == "" ? 0 : parent.width * root.val;
+            height: parent.height;
+            background: root.tint;
+        }
     }
     Mono {
         x: root.compact ? 48px : 12px;
-        y: root.compact ? 4px : root.cy - 18px;
-        width: parent.width - (root.compact ? 60px : 24px);
-        height: root.compact ? 30px : 36px;
+        y: root.compact ? 6px : 22px + root.dial / 2 - 18px;
+        width: parent.width - (root.compact ? 58px : 24px);
+        height: root.compact ? 28px : 36px;
         horizontal-alignment: root.compact ? right : center;
         vertical-alignment: center;
         text: root.item.name == "" ? "–" : root.item.display;
-        font-size: Type.sz(20px);
+        font-size: Type.sz(21px);
         overflow: elide;
     }
     Text {
         x: 8px;
-        y: parent.height - 30px;
+        y: parent.height - (root.compact ? 32px : 30px);
         width: parent.width - 16px;
         horizontal-alignment: center;
         text: root.item.name;
         font-size: Type.body;
-        font-weight: 600;
-        color: Palette.text2;
+        font-weight: 700;
+        color: Palette.ink2;
         overflow: elide;
     }
     for d[j] in [-1, 1]: TouchArea {
@@ -150,30 +203,20 @@ export component PlayPage inherits Rectangle {
     background: Palette.bg;
 
     property <bool> has-steps: root.steps.length > 1;
-    property <length> top: root.has-steps ? 86px : 14px;
+    property <length> top: root.has-steps ? 76px : 14px;
     property <length> left-w: 900px;
     property <length> bottom: root.notes ? root.height - 12px : root.height - 84px;
     property <length> extras-h: root.extras.length > 0 && !root.notes ? 70px : 0px;
     property <length> gap: 10px;
     property <int> n: root.layers.length;
     property <bool> opened: (root.open || root.fx-open) && root.n > 0 && !root.notes;
-    // Rows never go under a stage-safe height (2026-12-10: at eight sounds they were 41 px, and
-    // from seven the open sound had no height left and its knobs lay over the steps). A folded row
-    // holds a 60 px ON key; an open sound keeps room for readable knobs. What doesn't fit is
-    // counted on the FX row's "+N" key, which opens the Mixer with every sound.
     property <length> fold-h: 66px;
     property <length> open-min: 190px;
     property <length> avail: root.bottom - root.top - root.extras-h;
-    // How many rows fit, the FX row included: open, one open row and folded ones; at rest, rows
-    // of at least a folded row's height.
     property <int> fit: root.opened ? 1 + floor((root.avail - root.open-min) / (root.fold-h + root.gap)) : floor((root.avail + root.gap) / (root.fold-h + root.gap));
-    // The sounds shown, and how many are left for the Mixer.
     property <int> shown: root.n + 1 <= root.fit ? root.n : max(1, root.fit - 1);
     property <int> hidden: root.n - root.shown;
-    // The sounds' rows, then the FX row (when there are sounds).
     property <int> rows: root.n > 0 ? root.shown + 1 : 0;
-    // The sound in row slot r: in order, except that the last slot shows the picked sound when
-    // it would be hidden.
     pure function idx(r: int) -> int {
         return root.hidden == 0 || r < root.shown - 1 ? r : (root.selected >= root.shown - 1 && root.selected < root.n ? root.selected : r);
     }
@@ -196,53 +239,62 @@ export component PlayPage inherits Rectangle {
         }
     }
 
-    // ------------------------------------------------ steps, only from the second step
-    if root.has-steps: Key {
-        x: 24px;
-        y: 14px;
-        width: 64px;
-        height: 60px;
-        clicked => { root.prev(); }
-        Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: "−"; font-size: Type.sz(28px); color: Palette.ink; }
-    }
-    for c[i] in root.has-steps ? root.steps : []: Pressable {
-        property <length> w: (root.width - 24px - 64px - 12px - 100px - 12px - (root.steps.length - 1) * 8px) / root.steps.length;
-        x: 100px + i * (self.w + 8px);
-        y: 14px;
-        width: self.w;
-        height: 60px;
-        border-radius: Shape.key;
-        background: c.state == 1 ? Palette.now : Palette.key;
-        border-width: 1px;
-        border-color: Palette.key-edge;
-        clicked => { root.goto-step(i); }
-        Text {
-            width: parent.width;
-            height: parent.height - 6px;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-            text: c.label;
-            font-size: Type.body;
-            font-weight: c.state == 1 ? 700 : 500;
-            color: c.state == 1 ? Palette.on-lit : (c.state == 0 ? Palette.past : Palette.ink);
-            overflow: elide;
+    // ------------------------------------------------ flush 60px step rail (only from the second step)
+    if root.has-steps: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: 62px;
+        background: Palette.bar;
+        Rectangle { x: 0; y: 60px; width: root.width; height: 2px; background: Palette.key-edge; }
+        Key {
+            x: 0px;
+            y: 0px;
+            width: 68px;
+            height: 60px;
+            border-radius: 0px;
+            clicked => { root.prev(); }
+            Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: "−"; font-size: Type.sz(28px); font-weight: 700; color: Palette.ink; }
         }
-        Rectangle {
-            x: 8px;
-            y: parent.height - 8px;
-            width: parent.width - 16px;
-            height: 3px;
-            border-radius: 1px;
-            background: c.state == 1 ? Palette.on-lit : Palette.kind(c.kind);
+        for c[i] in root.steps: Pressable {
+            property <length> w: (root.width - 136px) / root.steps.length;
+            x: 68px + i * self.w;
+            y: 0px;
+            width: self.w;
+            height: 60px;
+            clip: true;
+            background: c.state == 1 ? Palette.key-on : (c.state == 0 ? Palette.surface : Palette.card);
+            clicked => { root.goto-step(i); }
+            if i > 0: Rectangle { x: 0; y: 0; width: 1px; height: parent.height; background: Palette.rule; }
+            Text {
+                width: parent.width - 12px;
+                x: 6px;
+                height: parent.height - 5px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                text: c.label;
+                font-size: Type.body;
+                font-weight: c.state == 1 ? 800 : 600;
+                color: c.state == 1 ? Palette.ink : (c.state == 0 ? Palette.over : Palette.ink2);
+                overflow: elide;
+            }
+            Rectangle {
+                x: 0px;
+                y: parent.height - (c.state == 1 ? 5px : 3px);
+                width: parent.width;
+                height: c.state == 1 ? 5px : 3px;
+                background: c.state == 1 ? Palette.kind(c.kind) : Palette.kind(c.kind).transparentize(c.state == 0 ? 75% : 30%);
+            }
         }
-    }
-    if root.has-steps: Key {
-        x: root.width - 24px - 64px;
-        y: 14px;
-        width: 64px;
-        height: 60px;
-        clicked => { root.next(); }
-        Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: "+"; font-size: Type.sz(28px); color: Palette.ink; }
+        Key {
+            x: root.width - 68px;
+            y: 0px;
+            width: 68px;
+            height: 60px;
+            border-radius: 0px;
+            clicked => { root.next(); }
+            Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: "+"; font-size: Type.sz(28px); font-weight: 700; color: Palette.ink; }
+        }
     }
 
     // ------------------------------------------------ the sounds
@@ -264,6 +316,8 @@ export component PlayPage inherits Rectangle {
         y: root.row-y(r);
         width: root.left-w;
         height: root.row-h(r);
+        border-radius: Shape.key;
+        clip: true;
         background: Palette.card;
         border-width: self.is-open ? 2px : 1px;
         border-color: self.is-open ? Palette.edit : Palette.rule;
@@ -281,7 +335,24 @@ export component PlayPage inherits Rectangle {
             lamp: true;
             tone: row.l.color;
             clicked => { root.mute(row.i); }
-            Text { y: parent.height >= 52px ? 6px : 0; width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: "ON"; font-size: Type.sz(15px); font-weight: 700; letter-spacing: 1.2px; color: row.l.mute ? Palette.text2 : Palette.ink; }
+            Icon {
+                x: (parent.width - 20px) / 2;
+                y: 10px;
+                width: 20px;
+                height: 20px;
+                name: row.l.mute ? "mute" : "speaker";
+                tint: row.l.mute ? Palette.act : row.l.color;
+            }
+            Text {
+                y: parent.height - 19px;
+                width: parent.width;
+                horizontal-alignment: center;
+                text: row.l.mute ? "MUTE" : "ON";
+                font-size: Type.sz(12px);
+                font-weight: 700;
+                letter-spacing: 0.9px;
+                color: row.l.mute ? Palette.act : Palette.ink;
+            }
         }
         // Folded: name and preset on one line. At rest and open: the name over the preset.
         if row.folded: Text {
@@ -299,7 +370,7 @@ export component PlayPage inherits Rectangle {
             x: 98px;
             y: row.is-open ? 12px : parent.height / 2 - 34px;
             text: row.l.name.to-uppercase() + (row.l.aux ? "  ·  AUX" : "") + (row.l.mute ? "  ·  OFF" : "") + (row.l.loading ? "  ·  LOADING" : "") + (row.l.failed ? "  ·  STOPPED" : "");
-            color: row.l.mute ? Palette.label : row.l.color;
+            color: row.l.mute ? Palette.label : Palette.tone-ink(row.l.color);
         }
         if !row.folded: Text {
             x: 98px;

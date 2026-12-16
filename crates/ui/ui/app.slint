@@ -608,6 +608,8 @@ export component App inherits Window {
     in property <float> usb-meter;
     in property <float> out-meter;
     in property <bool> limiter-on: true;
+    // The output boost before the master EQ and limiter, dB (0, 6, 12). Ours, 2026-12-16.
+    in property <int> boost-db;
     in property <string> limit-text;
     in property <string> message;
     in property <[PluginItem]> plugins;
@@ -725,6 +727,10 @@ export component App inherits Window {
     in property <int> store-tab;
     in property <int> store-updates;
     in property <int> store-installed;
+    // Sort label (Popular, Updated, A to Z) and the search words; the search sheet over the store.
+    in property <string> store-sort: "Popular";
+    in property <string> store-query;
+    in-out property <bool> store-search-open;
     // For stage: how many recommended plugins Install all would still get.
     in property <int> store-stage-missing;
     in property <bool> store-detail-open;
@@ -783,6 +789,11 @@ export component App inherits Window {
     callback store-set-tab(int);
     callback store-details(string);
     callback store-remove(string);
+    callback store-next-sort();
+    callback store-type(string);
+    callback store-erase();
+    callback store-clear();
+    callback store-update-all();
 
     width: 1280px;
     height: 800px;
@@ -839,6 +850,7 @@ export component App inherits Window {
         root.engine-open = false;
         root.same-open = false;
         root.store-open = false;
+        root.store-search-open = false;
         root.confirm-remove = false;
         root.close-panel();
     }
@@ -868,40 +880,40 @@ export component App inherits Window {
         width: parent.width;
         height: 72px;
         background: Palette.bar;
-        // The signal line: hot while the engine runs, grey without it. Under it the song's map:
-        // a segment per step in its kind's colour, played ones faded, this one lit.
+        // Persistent 3px song step-map progress hairline across ALL pages: played ones dim,
+        // current step lit in its kind/now colour, upcoming ready.
         Rectangle {
-            y: parent.height - 2px;
-            height: 2px;
+            y: parent.height - 3px;
+            height: 3px;
             background: Palette.rule;
         }
-        for cell[i] in root.page == 0 ? root.steps : []: Rectangle {
+        for cell[i] in root.steps: Rectangle {
             x: i * (parent.width / max(root.steps.length, 1));
-            y: parent.height - 2px;
+            y: parent.height - 3px;
             width: parent.width / max(root.steps.length, 1) - 2px;
-            height: 2px;
-            background: cell.state == 1 ? Palette.amber : Palette.kind(cell.kind).transparentize(cell.state == 0 ? 70% : 15%);
+            height: 3px;
+            background: cell.state == 1 ? Palette.kind(cell.kind) : Palette.kind(cell.kind).transparentize(cell.state == 0 ? 75% : 55%);
         }
-        // Left to right (owner, 2026-12-10: the bar was crowded): the song, then a status capsule
-        // only while something needs a look, key and tempo in one readout, a small ? key, the
-        // main out and Panic. Calm, the song name gets the room.
+        // Left to right (Concept A v2, 2026-12-16): song identity, conditional warnings/aux left
+        // of the fixed-X OLED telemetry bay (never shifts), Main Out/LIM, 56x56 ? Help buffer,
+        // and flat matte PANIC emergency plate.
         property <bool> warn-set: !root.set-ok;
         property <bool> warn-engine: !root.engine-ok || root.engine-warn;
         property <bool> warn-midi: root.midi-missing != "" || root.keys-as-aux;
         property <int> warns: (warn-set ? 1 : 0) + (warn-engine ? 1 : 0) + (warn-midi ? 1 : 0);
         // Chord detection on: the readout grows left by the chord's cell.
         property <length> chord-w: root.chord-detect ? 104px : 0px;
-        property <length> readout-x: (root.help-key ? 690px : 746px) - chord-w;
+        property <length> readout-x: 690px - chord-w;
         property <length> status-w: warns * 96px + 8px;
         // KEYS MAIN / AUX: shown while there is something to swap (an aux sound in the step, the
         // keys on aux, a KEYS keyboard plugged in). A tap swaps, as 16 LEVELS does.
         property <bool> keys-key: root.has-aux || root.keybed-aux || root.keybed-auto;
-        property <length> keys-x: readout-x - 12px - 112px;
-        property <length> status-x: (keys-key ? keys-x : readout-x) - 12px - status-w;
+        property <length> keys-x: readout-x - 10px - 112px;
+        property <length> status-x: (keys-key ? keys-x : readout-x) - 10px - status-w;
         property <length> title-w: (warns > 0 ? status-x : keys-key ? keys-x : readout-x) - 36px;
         Label {
             x: 24px;
-            y: 12px;
+            y: 10px;
             width: title-w;
             text: (root.medley == "" ? root.set-line : root.set-line + "  ·  " + root.medley).to-uppercase();
             overflow: elide;
@@ -912,8 +924,8 @@ export component App inherits Window {
             width: title-w;
             height: 36px;
             text: root.song;
-            font-size: Type.sz(32px);
-            font-weight: 700;
+            font-size: Type.sz(30px);
+            font-weight: 800;
             color: Palette.text;
             overflow: elide;
             vertical-alignment: center;
@@ -922,13 +934,13 @@ export component App inherits Window {
         // value saying what. All well, the capsule is gone (the Mixer shows the engine's load).
         if warns > 0: Rectangle {
             x: status-x;
-            y: 12px;
+            y: 8px;
             width: status-w;
-            height: 48px;
+            height: 56px;
             border-radius: Shape.key;
-            background: Palette.well;
+            background: Palette.oled-well;
             border-width: 1px;
-            border-color: Palette.orange.transparentize(50%);
+            border-color: Palette.orange;
             for t[i] in [
                 { icon: "set", value: root.set-short, on: warn-set, at: 0 },
                 { icon: "engine", value: root.engine-ok ? root.engine-short : "OFF", on: warn-engine, at: warn-set ? 1 : 0 },
@@ -942,12 +954,12 @@ export component App inherits Window {
                     x: -2px;
                     y: 14px;
                     width: 1px;
-                    height: 20px;
-                    background: Palette.border;
+                    height: 28px;
+                    background: Palette.oled-rule;
                 }
                 Icon {
                     x: 6px;
-                    y: 13px;
+                    y: 17px;
                     width: 22px;
                     height: 22px;
                     name: t.icon;
@@ -971,124 +983,156 @@ export component App inherits Window {
         }
         if keys-key: Button {
             x: keys-x;
-            y: 12px;
+            y: 8px;
             width: 112px;
-            height: 48px;
-            size: 16;
+            height: 56px;
+            size: 15;
             label: root.keybed-aux ? "KEYS AUX" : "KEYS MAIN";
             active: root.keybed-aux;
             accent: Palette.amber;
             clicked => { root.send("{\"cmd\":\"keybed_aux\"}"); }
         }
-        // Key, tempo and meter in one readout. A tapped tempo shows in amber in place of the
-        // song's (TAP TEMPO, this song only).
+        // Fixed-X Recessed Dark OLED Telemetry Bay: Key, Tempo, Meter (+ optional Chord).
         Rectangle {
             x: readout-x;
-            y: 12px;
-            width: 300px + chord-w;
-            height: 48px;
+            y: 8px;
+            width: 292px + chord-w;
+            height: 56px;
             border-radius: Shape.key;
-            background: Palette.well;
+            background: Palette.oled-well;
             border-width: 1px;
-            border-color: Palette.rule;
+            border-color: Palette.key-edge;
             Label {
-                x: 12px;
+                x: 10px;
                 height: parent.height;
                 vertical-alignment: center;
                 text: "KEY";
+                color: Palette.oled-label;
             }
             Mono {
-                x: 46px;
+                x: 44px;
                 width: 66px;
                 height: parent.height;
                 vertical-alignment: center;
                 // The song's key; without one, the key heard (chord detection), in amber.
                 text: root.key != "" ? root.key : root.heard-key != "" ? root.heard-key : "–";
-                color: root.key == "" && root.heard-key != "" ? Palette.amber-ink : Palette.ink;
-                font-size: Type.sz(28px);
+                color: root.key == "" && root.heard-key != "" ? Palette.now : Palette.oled-ink;
+                font-size: Type.sz(26px);
                 overflow: elide;
             }
             Rectangle {
-                x: 118px;
+                x: 112px;
                 y: 12px;
                 width: 1px;
-                height: 24px;
-                background: Palette.border;
+                height: 32px;
+                background: Palette.oled-rule;
             }
             // LED digits, the unlit segments faintly behind. A step that follows the drummer
             // shows the tempo followed, green while locked; its lamp blinks while it listens,
-            // is lit once locked and dim while a fill or break holds the tempo. A tap on the
-            // tempo steps the step's setting: song, follow, catch and hold.
+            // is lit once locked and dim while a fill or break holds the tempo.
             property <bool> followed: root.follow != "" && root.tempo-followed != "";
             Readout {
-                x: 120px;
+                x: 116px;
                 width: 76px;
                 height: parent.height;
                 horizontal-alignment: right;
                 text: followed ? root.tempo-followed : root.tempo-tapped != "" ? root.tempo-tapped : root.tempo;
                 ghost: "888";
-                tone: followed ? (root.follow == "lock" ? Palette.green : Palette.ink) : root.tempo-tapped != "" ? Palette.amber-ink : Palette.ink;
+                tone: followed ? (root.follow == "lock" ? Palette.ok : Palette.oled-ink) : root.tempo-tapped != "" ? Palette.now : Palette.oled-ink;
                 font-size: Type.sz(24px);
             }
             Label {
-                x: 202px;
+                x: 198px;
                 height: parent.height;
                 vertical-alignment: center;
                 text: root.step-tempo == "follow" ? "FOL" : root.step-tempo == "catch" ? "HLD" : root.tempo-tapped != "" ? "TAP" : "BPM";
-                color: root.follow != "" ? Palette.text2 : root.tempo-tapped != "" ? Palette.amber-ink : Palette.muted;
+                color: root.follow != "" ? Palette.ok : root.tempo-tapped != "" ? Palette.now : Palette.oled-label;
             }
             if root.follow != "": Rectangle {
-                x: 228px;
-                y: 9px;
+                x: 224px;
+                y: 10px;
                 width: 8px;
                 height: 8px;
                 border-radius: 4px;
-                background: root.follow == "hold" ? Palette.green.transparentize(65%) : Palette.green;
+                background: root.follow == "hold" ? Palette.ok.transparentize(65%) : Palette.ok;
                 // Searching: blinks (the only time this readout animates).
                 opacity: root.follow == "search" ? (mod(animation-tick() / 1ms, 800) < 400 ? 1 : 0.15) : 1;
             }
             TouchArea {
-                x: 120px;
+                x: 116px;
                 width: 120px;
                 clicked => { root.send("{\"cmd\":\"step_tempo\",\"mode\":\"next\"}"); }
             }
             Mono {
-                x: 242px;
-                width: 52px;
+                x: 238px;
+                width: 48px;
                 height: parent.height;
                 vertical-alignment: center;
                 text: root.meter;
-                font-size: Type.sz(19px);
+                font-size: Type.sz(18px);
                 font-weight: 400;
-                color: Palette.text2;
+                color: Palette.oled-ink2;
             }
             // The chord held now or last (Settings > Chord detection).
             if root.chord-detect: Rectangle {
-                x: 298px;
+                x: 290px;
                 y: 12px;
                 width: 1px;
-                height: 24px;
-                background: Palette.border;
+                height: 32px;
+                background: Palette.oled-rule;
             }
             if root.chord-detect: Mono {
-                x: 306px;
+                x: 298px;
                 width: chord-w - 12px;
                 height: parent.height;
                 vertical-alignment: center;
                 text: root.chord == "" ? "–" : root.chord;
                 font-size: Type.sz(root.chord.character-count > 5 ? 19px : 24px);
-                color: Palette.amber-ink;
+                color: Palette.now;
                 overflow: elide;
             }
         }
-        // Help: what the screen up now is, which key does what (Ours, 2026-12-10, for testers).
-        // A small key, lit white while open; Settings can hide it.
+        // Main Out / LIM meter sits LEFT of ? Help so it never neighbours PANIC. Tapping opens
+        // the Mixer sheet. Honest readout: OUT when idle, amber LIM while limiting.
+        Pressable {
+            // Same place with the ? key hidden, so OUT never moves up against PANIC.
+            x: 992px;
+            y: 8px;
+            width: 76px;
+            height: 56px;
+            border-radius: Shape.key;
+            background: Palette.oled-well;
+            border-width: 1px;
+            border-color: root.limit-text != "" ? Palette.look : Palette.key-edge;
+            clicked => {
+                if (root.mixer-open) { root.close-all(); } else { root.close-all(); root.mixer-open = true; }
+            }
+            Label {
+                x: 8px;
+                width: 34px;
+                height: parent.height;
+                vertical-alignment: center;
+                text: root.limit-text != "" ? "LIM" : "OUT";
+                color: root.limit-text != "" ? Palette.look : Palette.oled-label;
+                overflow: elide;
+            }
+            Meter {
+                x: 46px;
+                y: 6px;
+                width: 22px;
+                height: 44px;
+                level: root.out-meter;
+                segments: 8;
+            }
+        }
+        // Help (?): full 56x56 stage target acting as a harmless buffer between Main Out and PANIC.
         if root.help-key: IconButton {
-            x: 1002px;
-            y: 12px;
-            width: 44px;
-            height: 48px;
+            x: 1076px;
+            y: 8px;
+            width: 56px;
+            height: 56px;
             icon: "help";
+            icon-size: 22px;
             accent: Palette.nav;
             active: root.help-open;
             clicked => {
@@ -1097,46 +1141,44 @@ export component App inherits Window {
                 root.help-open = !root.help-open;
             }
         }
-        // The main out and Panic, at the right hand of the top bar on every page, over any sheet
-        // (2026-12-09: they were in the footer). Panic is a red legend on a plain key, like
-        // a printed emergency button: red stays a signal.
-        Rectangle {
-            x: 1058px;
-            y: 12px;
-            width: 72px;
-            height: 48px;
-            border-radius: Shape.key;
-            background: Palette.well;
-            border-width: 1px;
-            border-color: Palette.border;
-            Label {
-                x: 8px;
-                width: 32px;
-                height: parent.height;
-                vertical-alignment: center;
-                text: root.limit-text != "" ? "LIM" : "OUT";
-                color: root.limit-text != "" ? Palette.red : Palette.muted;
-                overflow: elide;
-            }
-            Meter {
-                x: 44px;
-                y: 4px;
-                width: 20px;
-                height: 40px;
-                level: root.out-meter;
-                segments: 8;
-            }
-        }
-        IconButton {
+        // PANIC: flat matte emergency plate with crisp 3px red top LED bar, isolated at far right.
+        Pressable {
             x: 1140px;
             y: 8px;
             width: 116px;
             height: 56px;
-            icon: "panic";
-            label: "PANIC";
-            tint: Palette.red;
-            border-color: Palette.red.transparentize(40%);
+            border-radius: Shape.key;
+            clip: true;
+            background: Palette.act-well;
+            border-width: 1px;
+            border-color: Palette.act-edge;
             clicked => { root.send("{\"cmd\":\"panic\"}"); }
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: 3px;
+                background: Palette.act;
+            }
+            Icon {
+                x: (parent.width - 21px) / 2;
+                y: 10px;
+                width: 21px;
+                height: 21px;
+                name: "panic";
+                tint: Palette.act;
+            }
+            Text {
+                y: parent.height - 18px;
+                width: parent.width;
+                horizontal-alignment: center;
+                text: "PANIC";
+                font-family: Type.face;
+                font-size: Type.sz(12px);
+                font-weight: 800;
+                letter-spacing: 1.2px;
+                color: Palette.act;
+            }
         }
     }
 
@@ -1186,611 +1228,781 @@ export component App inherits Window {
     }
 
     // ---------------------------------------------------------------- Perform
+    // Ours (2026-12-16, Concept A v2): full-bleed flush hardware grid — 72px step-kind hero banner,
+    // 56px step rail, 760/518 split workspace (56px tab rail + 2-column song tiles left; SOUNDS NOW
+    // -> Splits keybed -> COMING UP right), and 108px edge-to-edge docked Q1-Q4 hardware strip.
     if root.page == 0 && !root.simple: perform := Rectangle {
         x: 0;
         y: 72px;
         width: parent.width;
         height: 664px;
-        // The steps band is one slim row (60 px, ours 2026-12-12: half the height, no step
-        // name: the strip below names and lights the step playing now). Next sits over the right
-        // column. A song with one step (or none) shows only Next: no previous, no now, no strip,
-        // so nothing says "Default", and the left column starts at the top.
         property <bool> one-step: root.strip.length <= 1;
-        // How far what's under the band sits higher than in the 120 px band with a 36 px strip:
-        // the left column, and the right one under Next.
-        property <length> lift: self.one-step ? 192px : 60px;
-        // The right column lines up with the left one (ours, 2026-12-12): Coming up's label
-        // beside the tabs and its rows from the first song row; for a one-step song Next spans
-        // the tabs and the first song row, and Coming up follows under it.
-        property <length> coming-label-y: self.one-step ? 138px : 220px - self.lift;
-        property <length> coming-y: self.one-step ? 162px : 250px - self.lift;
+        property <length> work-y: self.one-step ? 0px : 128px;
+        property <length> work-bottom: root.show-perform-knobs ? 556px : 664px;
+        property <length> work-h: self.work-bottom - self.work-y;
+        property <color> cur-tint: Palette.kind(root.cur-kind);
+        property <color> next-tint: root.next-is-song ? Palette.amber : Palette.kind(root.next-kind);
 
-        // Steps band: previous, now, next.
+        // ---- Row 1: Flush 72px Step Banner (PREV | STEP-KIND HERO | NEXT)
         if !perform.one-step: Pressable {
-            x: 24px;
-            y: 18px;
-            width: 220px;
-            height: 60px;
-            border-radius: Shape.key;
-            background: Palette.card;
-            border-width: 1px;
-            border-color: Palette.rule;
+            x: 0px;
+            y: 0px;
+            width: 196px;
+            height: 72px;
+            clip: true;
+            background: Palette.key;
             enabled: !root.at-start;
             clicked => { root.prev(); }
+            Rectangle { x: parent.width - 1px; y: 0; width: 1px; height: parent.height; background: Palette.key-edge; }
+            Rectangle { x: 0; y: parent.height - 1px; width: parent.width; height: 1px; background: Palette.key-edge; }
             prev-label := Label {
-                x: 16px;
-                y: 9px;
-                text: root.prev-is-song ? "◀ PREVIOUS SONG" : "◀ PREVIOUS";
+                x: 14px;
+                y: 12px;
+                text: root.prev-is-song ? "◀ PREV SONG" : "◀ PREV";
                 color: root.prev-is-song ? Palette.amber-ink : Palette.muted;
             }
             KeyCap {
-                x: 16px + prev-label.preferred-width + 10px;
-                y: 6px;
+                x: 14px + prev-label.preferred-width + 8px;
+                y: 9px;
                 key: "−";
                 tone: root.prev-is-song ? Palette.amber-ink : Palette.muted;
             }
             Text {
-                x: 16px;
-                y: 27px;
-                width: parent.width - 32px;
-                height: 26px;
+                x: 14px;
+                y: 34px;
+                width: parent.width - 28px;
+                height: 28px;
                 vertical-alignment: center;
                 text: root.prev-name;
                 font-size: Type.sz(20px);
-                font-weight: 600;
-                color: root.at-start ? Palette.past : Palette.text2;
+                font-weight: 700;
+                color: root.at-start ? Palette.past : Palette.ink2;
                 overflow: elide;
             }
         }
         if !perform.one-step: Rectangle {
-            x: 256px;
-            y: 18px;
-            width: 680px;
-            height: 60px;
-            border-radius: Shape.key;
-            background: Palette.card;
-            border-width: 1px;
-            border-color: Palette.rule;
-            // The one lit thing on the band: the amber edge of what plays now.
+            x: 196px;
+            y: 0px;
+            width: 812px;
+            height: 72px;
+            clip: true;
+            background: Palette.hero-bg(perform.cur-tint);
+            Rectangle { x: 0; y: parent.height - 1px; width: parent.width; height: 1px; background: Palette.key-edge; }
+            // Bold 10px step-kind left spine.
             Rectangle {
                 x: 0;
                 y: 0;
-                width: 4px;
+                width: 10px;
                 height: parent.height;
-                background: Palette.amber;
+                background: Palette.light ? perform.cur-tint.darker(25%) : perform.cur-tint;
             }
-            // The step number in a display window, as LED digits.
-            Rectangle {
-                x: 12px;
-                y: 6px;
-                width: 64px;
-                height: parent.height - 12px;
-                border-radius: Shape.key;
-                background: Palette.well;
-                border-width: 1px;
-                border-color: Palette.rule;
-                // A medley song played whole: its place in the medley.
-                property <int> no: root.step-count <= 1 && root.medley-no > 0 ? root.medley-no : root.step-no;
-                Readout {
-                    width: parent.width;
-                    height: parent.height;
-                    horizontal-alignment: center;
-                    text: parent.no;
-                    ghost: parent.no >= 10 ? "88" : "8";
-                    tone: Palette.amber-ink;
-                    font-size: Type.sz(34px);
-                }
-            }
+            property <int> no: root.step-count <= 1 && root.medley-no > 0 ? root.medley-no : root.step-no;
             Text {
-                x: 92px;
-                width: parent.width - self.x - 14px;
+                x: 24px;
+                y: 0px;
+                width: 66px;
                 height: parent.height;
                 vertical-alignment: center;
-                // A medley song played whole has no steps to count: the line says where it is in the medley.
+                text: (parent.no < 10 ? "0" : "") + parent.no;
+                font-family: Type.face;
+                font-size: Type.sz(44px);
+                font-weight: 800;
+                color: Palette.hero-sub(perform.cur-tint);
+            }
+            Text {
+                x: 98px;
+                y: 8px;
+                width: parent.width - self.x - 16px;
+                height: 36px;
+                vertical-alignment: center;
+                text: root.cur-name != "" ? root.cur-name.to-uppercase() : "STEP " + root.step-no;
+                font-family: Type.face;
+                font-size: Type.sz(30px);
+                font-weight: 800;
+                letter-spacing: 0.6px;
+                color: Palette.hero-ink-on(perform.cur-tint);
+                overflow: elide;
+            }
+            Text {
+                x: 98px;
+                y: 44px;
+                width: parent.width - self.x - 16px;
+                height: 20px;
+                vertical-alignment: center;
                 text: (root.step-count <= 1 && root.medley-line != "" ? root.medley-line.to-uppercase() : "STEP " + root.step-no + " OF " + root.step-count) + (root.cur-program == "" ? "" : "  ·  " + root.cur-program);
                 font-family: Type.face;
-                font-size: Type.sz(22px);
+                font-size: Type.sz(13px);
                 font-weight: 700;
-                letter-spacing: 1.4px;
-                color: Palette.amber-ink;
+                letter-spacing: 1.2px;
+                color: Palette.hero-sub(Palette.ink2);
                 overflow: elide;
             }
         }
-        Pressable {
-            x: 948px;
-            y: 18px;
-            width: 308px;
-            height: perform.one-step ? 102px : 60px;
-            border-radius: Shape.key;
-            // While trying presets, + (and this key) steps to the next preset: never at the end.
+        if !perform.one-step: Pressable {
+            x: 1008px;
+            y: 0px;
+            width: 272px;
+            height: 72px;
+            clip: true;
             property <bool> trying: root.trying-name != "";
             property <bool> song-next: root.next-is-song && !self.trying;
             property <bool> end: root.at-end && !self.trying;
-            background: self.end ? Palette.card : Palette.key;
-            border-width: 1px;
-            border-color: self.end ? Palette.rule : Palette.key-edge;
+            background: self.end ? Palette.card : Palette.key-on;
             clicked => { root.next(); }
+            Rectangle { x: 0; y: 0; width: 1px; height: parent.height; background: Palette.key-edge; }
+            Rectangle { x: 0; y: parent.height - 1px; width: parent.width; height: 1px; background: Palette.key-edge; }
+            if !self.end: Rectangle {
+                x: parent.width - 8px;
+                y: 0;
+                width: 8px;
+                height: parent.height;
+                background: perform.next-tint;
+            }
             next-label := Label {
                 x: 16px;
-                y: (parent.height - 60px) / 2 + 9px;
+                y: 12px;
                 text: parent.trying ? "NEXT PRESET ▶" : root.next-is-song ? "NEXT SONG ▶" : "NEXT ▶";
-                color: parent.song-next ? Palette.amber-ink : Palette.muted;
+                color: parent.song-next ? Palette.amber-ink : Palette.ink2;
             }
             KeyCap {
-                x: 16px + next-label.preferred-width + 10px;
-                y: next-label.y - 3px;
+                x: 16px + next-label.preferred-width + 8px;
+                y: 9px;
                 key: "+";
-                tone: parent.song-next ? Palette.amber-ink : Palette.muted;
+                tone: parent.song-next ? Palette.amber-ink : Palette.ink2;
             }
             Text {
                 x: 16px;
-                y: next-label.y + 18px;
-                width: parent.width - 32px;
-                height: 26px;
+                y: 34px;
+                width: parent.width - 34px;
+                height: 28px;
                 vertical-alignment: center;
                 text: parent.trying ? "" : root.next-name;
                 font-size: Type.sz(22px);
-                font-weight: 700;
-                color: parent.end ? Palette.past : Palette.text;
+                font-weight: 800;
+                color: parent.end ? Palette.past : Palette.ink;
                 overflow: elide;
             }
         }
 
-        // Step strip: every step of the song; a tap jumps there. The step playing now is the lit
-        // one, so its name is only here.
-        // Inside a medley, the songs beside the steps take a fixed width; the steps share the rest.
+        // ---- Row 2: Flush 56px Step Rail (edge-to-edge 0..1280px, elevated slate active + 5px kind bar)
         property <int> side-cells: (root.strip.length > 0 && root.strip[0].song >= 0 ? 1 : 0) + (root.strip.length > 0 && root.strip[root.strip.length - 1].song >= 0 ? 1 : 0);
         property <bool> songs-only: root.steps.length <= 1;
-        property <length> side-w: self.songs-only ? 0px : 200px;
-        property <length> step-w: (1232px - self.side-cells * self.side-w) / max(root.strip.length - (self.songs-only ? 0 : self.side-cells), 1);
-        for cell[i] in perform.one-step ? [] : root.strip: Pressable {
-            x: 24px + (perform.songs-only ? i * perform.step-w : (i == 0 ? 0px : (root.strip[0].song >= 0 ? perform.side-w + (i - 1) * perform.step-w : i * perform.step-w)));
-            y: 92px;
-            width: (cell.song >= 0 && !perform.songs-only ? perform.side-w : perform.step-w) - 6px;
-            height: 36px;
-            border-radius: Shape.key;
-            // Lit like its pad: the step playing now is the amber one; played ones sink.
-            // Another song of the medley is drawn open (no face): it is a song, not a step.
-            background: cell.song >= 0 ? Palette.bg : (cell.state == 1 ? Palette.amber : (cell.state == 0 ? Palette.card : Palette.key));
-            border-width: 1px;
-            border-color: cell.state == 1 ? Palette.amber : (cell.state == 0 ? Palette.rule : Palette.key-edge);
-            clicked => { if cell.song >= 0 { root.pick(cell.song); } else { root.step(cell.step); } }
-            Text {
-                x: 6px;
-                width: parent.width - 12px;
-                height: parent.height;
-                vertical-alignment: center;
-                horizontal-alignment: center;
-                text: cell.label;
-                font-size: Type.sz(16px);
-                font-weight: cell.state == 1 ? 700 : 600;
-                color: cell.song >= 0 ? Palette.muted : (cell.state == 1 ? Palette.on-lit : (cell.state == 0 ? Palette.past : Palette.text2));
-                overflow: elide;
-            }
-            // What kind of part it is, in the colour its pad lights.
-            if cell.song < 0: Rectangle {
-                x: 6px;
-                y: parent.height - 5px;
-                width: parent.width - 12px;
-                height: 3px;
-                border-radius: 1.5px;
-                background: cell.state == 1 ? Palette.on-lit : Palette.kind(cell.kind).transparentize(cell.state == 0 ? 75% : 20%);
-            }
-        }
-
+        property <length> side-w: self.songs-only ? 0px : 196px;
+        property <length> step-w: (1280px - self.side-cells * self.side-w) / max(root.strip.length - (self.songs-only ? 0 : self.side-cells), 1);
         if !perform.one-step: Rectangle {
-            y: 204px - perform.lift;
-            height: 1px;
-            background: Palette.border;
+            x: 0;
+            y: 72px;
+            width: 1280px;
+            height: 56px;
+            background: Palette.bar;
+            for cell[i] in root.strip: Pressable {
+                x: perform.songs-only ? i * perform.step-w : (i == 0 ? 0px : (root.strip[0].song >= 0 ? perform.side-w + (i - 1) * perform.step-w : i * perform.step-w));
+                y: 0px;
+                width: cell.song >= 0 && !perform.songs-only ? perform.side-w : perform.step-w;
+                height: 54px;
+                clip: true;
+                background: cell.song >= 0 ? Palette.well : (cell.state == 1 ? Palette.key-on : (cell.state == 0 ? Palette.surface : Palette.card));
+                clicked => { if cell.song >= 0 { root.pick(cell.song); } else { root.step(cell.step); } }
+                if i > 0: Rectangle { x: 0; y: 0; width: 1px; height: parent.height; background: Palette.rule; }
+                Text {
+                    x: 8px;
+                    width: parent.width - 16px;
+                    height: parent.height - 5px;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                    text: cell.label;
+                    font-size: Type.sz(17px);
+                    font-weight: cell.state == 1 ? 800 : 600;
+                    color: cell.song >= 0 ? Palette.muted : (cell.state == 1 ? Palette.ink : (cell.state == 0 ? Palette.over : Palette.ink2));
+                    overflow: elide;
+                }
+                if cell.song < 0: Rectangle {
+                    x: 0px;
+                    y: parent.height - (cell.state == 1 ? 5px : 3px);
+                    width: parent.width;
+                    height: cell.state == 1 ? 5px : 3px;
+                    background: cell.state == 1 ? Palette.kind(cell.kind) : Palette.kind(cell.kind).transparentize(cell.state == 0 ? 75% : 30%);
+                }
+            }
+            Rectangle { x: 0; y: 54px; width: 1280px; height: 2px; background: Palette.key-edge; }
         }
 
-        // Songs or chords: two tabs over the middle. Songs is the default: on stage, getting to another
-        // song fast matters more than a chart (2026-12-08).
-        for t[i] in (root.parts-on ? ["SONGS", "CHORDS", "PARTS"] : ["SONGS", "CHORDS"]): Key {
-            x: 24px + i * 112px;
-            y: 210px - perform.lift;
-            width: 104px;
-            height: 36px;
-            on: root.perform-parts && root.parts-on ? i == 2 : (i == 1) == root.perform-chords;
-            tone: Palette.nav;
-            Text {
+        // ---- Row 3 Left Pane (0..760px): 56px Flush Tab Rail + 2-Col Song Grid / Chords / Parts
+        Rectangle {
+            x: 0;
+            y: perform.work-y;
+            width: 760px;
+            height: perform.work-h;
+            background: Palette.surface;
+
+            // Flush 56px Tab Rail + "+ NEW SONG" action.
+            Rectangle {
+                x: 0;
+                y: 0;
+                width: 760px;
+                height: 56px;
+                background: Palette.bar;
+                Rectangle { x: 0; y: 55px; width: 760px; height: 1px; background: Palette.rule; }
+                for t[i] in (root.parts-on ? [
+                    { label: "SONGS", icon: "setlist" },
+                    { label: "CHORDS", icon: "note" },
+                    { label: "PARTS", icon: "parts" },
+                ] : [
+                    { label: "SONGS", icon: "setlist" },
+                    { label: "CHORDS", icon: "note" },
+                ]): Pressable {
+                    property <bool> on: root.perform-parts && root.parts-on ? i == 2 : (i == 1) == root.perform-chords;
+                    x: i * 132px;
+                    y: 0px;
+                    width: 132px;
+                    height: 55px;
+                    background: self.on ? Palette.key-on : Palette.bar;
+                    clicked => {
+                        root.perform-chords = i == 1;
+                        root.perform-parts = i == 2;
+                    }
+                    Rectangle { x: parent.width - 1px; y: 0; width: 1px; height: parent.height; background: Palette.rule; }
+                    if self.on: Rectangle { x: 0; y: parent.height - 3px; width: parent.width; height: 3px; background: Palette.now; }
+                    Icon {
+                        x: 16px;
+                        y: (parent.height - 19px) / 2;
+                        width: 19px;
+                        height: 19px;
+                        name: t.icon;
+                        tint: parent.on ? Palette.now : Palette.ink2;
+                    }
+                    Text {
+                        x: 42px;
+                        width: parent.width - 48px;
+                        height: parent.height;
+                        vertical-alignment: center;
+                        text: t.label;
+                        font-family: Type.face;
+                        font-size: Type.small;
+                        font-weight: 800;
+                        letter-spacing: 1.2px;
+                        color: parent.on ? Palette.ink : Palette.ink2;
+                    }
+                }
+                if root.perform-chords && !(root.perform-parts && root.parts-on) && root.chords-cut: Label {
+                    x: (root.parts-on ? 3 : 2) * 132px + 12px;
+                    height: 55px;
+                    vertical-alignment: center;
+                    text: "DOES NOT FIT, CUT";
+                }
+                if !root.perform-chords && !(root.perform-parts && root.parts-on): Label {
+                    x: (root.parts-on ? 3 : 2) * 132px + 12px;
+                    width: 612px - self.x - 10px;
+                    height: 55px;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                    text: root.songs.length + (root.songs.length == 1 ? " SONG" : " SONGS");
+                }
+                // "+ NEW SONG" flush hardware button at right end of Tab Rail.
+                Pressable {
+                    x: 612px;
+                    y: 0px;
+                    width: 148px;
+                    height: 55px;
+                    background: Palette.key;
+                    clicked => { root.name-open(-1, ""); }
+                    Rectangle { x: 0; y: 0; width: 1px; height: parent.height; background: Palette.rule; }
+                    Icon { x: 16px; y: (parent.height - 18px) / 2; width: 18px; height: 18px; name: "plus"; tint: Palette.edit; }
+                    Text {
+                        x: 40px;
+                        width: parent.width - 48px;
+                        height: parent.height;
+                        vertical-alignment: center;
+                        text: "NEW SONG";
+                        font-family: Type.face;
+                        font-size: Type.small;
+                        font-weight: 800;
+                        letter-spacing: 1px;
+                        color: Palette.edit;
+                    }
+                }
+            }
+
+            // 2-Column Spacious Song Grid (360x82px tiles, 92px pitch).
+            if !root.perform-chords && !(root.perform-parts && root.parts-on): Flickable {
+                x: 16px;
+                y: 56px;
+                width: 728px;
+                property <length> view-h: parent.height - 56px;
+                height: self.view-h;
+                property <length> pitch: 92px;
+                content-height: max(self.view-h, root.grid-h + 20px);
+                property <length> follow: -max(0px, min(root.current-song-y - self.pitch, root.grid-h + 20px - self.view-h));
+                content-y: self.follow;
+                changed follow => { self.content-y = self.follow; }
+                // Medley band header spanning its columns.
+                for b in root.medley-bands: Rectangle {
+                    x: b.col * 368px;
+                    y: 12px + b.y;
+                    width: b.cols * 368px - 8px;
+                    height: 22px;
+                    if b.name != "": Label {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        height: 18px;
+                        overflow: elide;
+                        vertical-alignment: center;
+                        text: b.name.to-uppercase();
+                        color: b.current ? Palette.amber-ink : Palette.ink2;
+                    }
+                    Rectangle {
+                        y: 20px;
+                        width: parent.width;
+                        height: 2px;
+                        background: b.current ? Palette.amber : Palette.key-edge;
+                    }
+                }
+                for r[i] in root.songs: Pressable {
+                    x: r.col * 368px;
+                    y: 12px + r.gy;
+                    width: 360px;
+                    height: 82px;
+                    border-radius: Shape.key;
+                    clip: true;
+                    background: r.current ? Palette.key-on : Palette.card;
+                    border-width: 1px;
+                    border-color: r.current ? Palette.amber : Palette.rule;
+                    opacity: r.done && !r.current ? 0.55 : 1.0;
+                    if r.current: Rectangle {
+                        x: 0;
+                        y: 0;
+                        width: 6px;
+                        height: parent.height;
+                        background: Palette.amber;
+                    }
+                    Text {
+                        x: 16px;
+                        y: 12px;
+                        text: r.number;
+                        font-family: Type.face;
+                        font-size: Type.sz(16px);
+                        font-weight: 800;
+                        color: r.current ? Palette.amber-ink : Palette.muted;
+                    }
+                    Text {
+                        x: 46px;
+                        y: 9px;
+                        // Clear of the NO TAIL badge at every text size (it grows with Larger).
+                        width: parent.width - 58px - (r.not-gapless ? ng.width + 8px : 0px);
+                        text: r.title;
+                        font-size: Type.sz(21px);
+                        font-weight: 800;
+                        overflow: elide;
+                        color: Palette.ink;
+                    }
+                    ng := NotGapless {
+                        visible: r.not-gapless;
+                        x: parent.width - self.width - 8px;
+                        y: 9px;
+                    }
+                    // Step-kind map bottom-left.
+                    for k[j] in r.kinds: Rectangle {
+                        x: 46px + j * min(22px, (parent.width - 170px) / max(1, r.kinds.length));
+                        y: 56px;
+                        width: min(22px, (parent.width - 170px) / max(1, r.kinds.length)) - 3px;
+                        height: 5px;
+                        border-radius: 1px;
+                        background: Palette.kind(k);
+                    }
+                    Text {
+                        x: parent.width - 122px;
+                        y: 46px;
+                        width: 110px;
+                        horizontal-alignment: right;
+                        text: r.detail;
+                        font-family: Type.face;
+                        font-size: Type.sz(16px);
+                        font-weight: 700;
+                        overflow: elide;
+                        color: r.current ? Palette.ink : Palette.ink2;
+                    }
+                    clicked => { root.pick(r.song); }
+                }
+                // End tile: "+ ADD A SONG".
+                Pressable {
+                    x: root.add-col * 368px;
+                    y: 12px + root.add-y;
+                    width: 360px;
+                    height: 82px;
+                    border-radius: Shape.key;
+                    background: Palette.key;
+                    border-width: 1px;
+                    border-color: Palette.edit;
+                    Icon { x: 18px; y: 27px; width: 28px; height: 28px; name: "plus"; tint: Palette.edit; }
+                    Label { x: 58px; y: 18px; text: "ADD A SONG"; color: Palette.edit; }
+                    Text {
+                        x: 58px;
+                        y: 42px;
+                        width: parent.width - 70px;
+                        text: root.library-on ? "New, Jam or from the library" : "New or Jam";
+                        font-family: Type.face;
+                        font-size: Type.sz(15px);
+                        overflow: elide;
+                        color: Palette.ink2;
+                    }
+                    clicked => { root.name-open(-1, ""); }
+                }
+            }
+
+            // PARTS tab inside Left Pane.
+            if root.perform-parts && root.parts-on: PartsTab {
+                x: 16px;
+                y: 66px;
+                width: 728px;
+                height: parent.height - 74px;
+                playing: root.parts-playing;
+                grid: root.parts-grid;
+                count-in: root.parts-count-in;
+                bar: root.parts-bar;
+                beat: root.parts-beat;
+                lanes: root.part-lanes;
+                files: root.part-files;
+                variations: root.part-variations;
+                variation: root.part-variation;
+                fill: root.parts-fill;
+                vamp: root.parts-vamp;
+                send(m) => { root.send(m); }
+            }
+
+            // CHORDS tab inside Left Pane (CHORD_X/CHORD_Y/CHORD_W/CHORD_H in src/lib.rs).
+            if root.perform-chords && !(root.perform-parts && root.parts-on) && root.chords.length == 0: Text {
+                x: 16px;
+                y: 72px;
+                text: "No chord chart for this song.";
+                font-size: Type.sz(19px);
+                color: Palette.muted;
+            }
+            if root.perform-chords && !(root.perform-parts && root.parts-on): Rectangle {
+                x: 16px;
+                y: 66px;
+                width: 728px;
+                height: parent.height - 74px;
+                clip: true;
+                for c in root.chords: Rectangle {
+                    x: c.x;
+                    y: c.y;
+                    width: c.w;
+                    height: c.size * 1.42;
+                    if c.in-group: Rectangle {
+                        x: -12px;
+                        y: 0;
+                        width: 3px;
+                        height: c.size * 1.42;
+                        background: Palette.button-border;
+                    }
+                    if c.kind == 1 && c.current: Rectangle {
+                        x: 0;
+                        y: 2px;
+                        width: min(parent.width, sec-name.preferred-width + 16px);
+                        height: c.size * 1.5;
+                        border-radius: Shape.key;
+                        background: Palette.kind(c.tone);
+                    }
+                    sec-name := Text {
+                        x: c.kind == 1 && c.current ? 8px : 0px;
+                        width: parent.width - self.x;
+                        y: c.kind == 1 || c.kind == 3 ? 6px : 0px;
+                        text: c.kind == 1 ? c.text.to-uppercase() : c.text;
+                        font-size: c.size;
+                        font-family: Type.face;
+                        font-weight: c.kind == 0 || c.current ? 700 : 500;
+                        letter-spacing: c.kind == 1 || c.kind == 3 ? 1.5px : 0px;
+                        color: c.kind == 0 ? Palette.text : (c.kind == 1 ? (c.current ? Palette.on-lit : Palette.kind(c.tone)) : Palette.muted);
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+
+        // Structural 2px vertical divider between Left and Right Panes.
+        Rectangle {
+            x: 760px;
+            y: perform.work-y;
+            width: 2px;
+            height: perform.work-h;
+            background: Palette.key-edge;
+        }
+
+        // ---- Row 3 Right Pane (762..1280px): SOUNDS NOW -> Splits keybed -> COMING UP
+        Rectangle {
+            x: 762px;
+            y: perform.work-y;
+            width: 518px;
+            height: perform.work-h;
+            background: Palette.card;
+            property <length> ry: perform.one-step ? 72px : 0px;
+            property <length> avail: self.height - self.ry;
+            property <length> splits-h: root.boards.length > 0 ? 68px : 0px;
+            property <length> coming-h: root.show-perform-knobs ? 132px : 182px;
+            property <length> sounds-h: self.avail - self.splits-h - self.coming-h;
+
+            // One-step song: NEXT SONG button occupies the top of the right pane.
+            if perform.one-step: Pressable {
                 x: 0;
                 y: 0;
                 width: parent.width;
-                height: parent.height - 9px;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-                text: t;
-                font-family: Type.face;
-                font-size: Type.small;
-                font-weight: 600;
-                letter-spacing: 1.4px;
-                color: parent.on ? Palette.ink : Palette.label;
-            }
-            clicked => {
-                root.perform-chords = i == 1;
-                root.perform-parts = i == 2;
-            }
-        }
-        // The split glimpse (ours, 2026-12-13): beside the tabs, each keyboard with the zones its
-        // sounds play now, so the splits read at a glance as on a stage piano's lights. A tap
-        // opens the Sound page, like Sounds now.
-        property <length> splits-x: 24px + (root.parts-on ? 3 : 2) * 112px + (root.perform-chords && root.chords-cut ? 170px : 8px);
-        if root.boards.length > 0: Splits {
-            x: perform.splits-x;
-            y: 208px - perform.lift;
-            width: 924px - perform.splits-x;
-            height: 38px;
-            boards: root.boards;
-            TouchArea {
-                clicked => { root.page = 2; root.confirm-remove = false; }
-            }
-        }
-
-        // Songs: every song of the set as a tile; a tap goes to its first step.
-        if !root.perform-chords && !(root.perform-parts && root.parts-on): Flickable {
-            x: 24px;
-            y: 250px - perform.lift;
-            width: 900px;
-            property <length> view-h: (root.show-perform-knobs ? 280px : 396px) + perform.lift;
-            height: self.view-h;
-            property <length> pitch: 70px;
-            content-height: max(self.view-h, root.grid-h);
-            // Keep the current song's line in view. Set again on each change (not only bound):
-            // a drag sets viewport-y itself, which ends a binding for good.
-            property <length> follow: -max(0px, min(root.current-song-y - self.pitch, root.grid-h - self.view-h));
-            content-y: self.follow;
-            changed follow => { self.content-y = self.follow; }
-            // A medley: its name and a rule over its tiles, lit while one of its songs plays.
-            for b in root.medley-bands: Rectangle {
-                x: b.col * 227px;
-                y: b.y;
-                width: b.cols * 227px - 8px;
-                height: 20px;
-                if b.name != "": Label {
-                    x: 0;
+                height: 72px;
+                clip: true;
+                property <bool> trying: root.trying-name != "";
+                property <bool> song-next: root.next-is-song && !self.trying;
+                property <bool> end: root.at-end && !self.trying;
+                background: self.end ? Palette.card : Palette.key-on;
+                clicked => { root.next(); }
+                Rectangle { x: 0; y: parent.height - 1px; width: parent.width; height: 1px; background: Palette.key-edge; }
+                if !self.end: Rectangle {
+                    x: parent.width - 8px;
                     y: 0;
-                    width: parent.width;
-                    height: 16px;
-                    overflow: elide;
-                    vertical-alignment: center;
-                    text: b.name.to-uppercase();
-                    color: b.current ? Palette.amber-ink : Palette.text2;
-                }
-                Rectangle {
-                    y: 18px;
-                    width: parent.width;
-                    height: 2px;
-                    background: b.current ? Palette.amber : Palette.key-edge;
-                }
-            }
-            for r[i] in root.songs: Pressable {
-                x: r.col * 227px;
-                y: r.gy;
-                width: 219px;
-                height: 62px;
-                border-radius: Shape.key;
-                background: r.current ? Palette.key-on : Palette.key;
-                border-width: 1px;
-                border-color: r.current ? Palette.amber : Palette.key-edge;
-                opacity: r.done && !r.current ? 0.55 : 1.0;
-                // The song playing now: an amber edge, the rest of the tile stays printed ink.
-                if r.current: Rectangle {
-                    x: 0;
-                    y: 0;
-                    width: 4px;
+                    width: 8px;
                     height: parent.height;
-                    background: Palette.amber;
+                    background: perform.next-tint;
+                }
+                os-next := Label {
+                    x: 16px;
+                    y: 12px;
+                    text: parent.trying ? "NEXT PRESET ▶" : root.next-is-song ? "NEXT SONG ▶" : "NEXT ▶";
+                    color: parent.song-next ? Palette.amber-ink : Palette.ink2;
+                }
+                KeyCap {
+                    x: 16px + os-next.preferred-width + 8px;
+                    y: 9px;
+                    key: "+";
+                    tone: parent.song-next ? Palette.amber-ink : Palette.ink2;
                 }
                 Text {
-                    x: 10px;
-                    y: 8px;
-                    text: r.number;
-                    font-family: Type.face;
-                    font-size: Type.sz(14px);
-                    font-weight: 700;
-                    color: r.current ? Palette.amber-ink : Palette.muted;
-                }
-                Text {
-                    x: 36px;
-                    y: 5px;
-                    width: parent.width - 44px - (r.not-gapless ? 44px : 0px);
-                    text: r.title;
-                    font-size: Type.sz(19px);
-                    font-weight: 700;
+                    x: 16px;
+                    y: 34px;
+                    width: parent.width - 36px;
+                    height: 28px;
+                    vertical-alignment: center;
+                    text: parent.trying ? "" : root.next-name;
+                    font-size: Type.sz(22px);
+                    font-weight: 800;
+                    color: parent.end ? Palette.past : Palette.ink;
                     overflow: elide;
-                    color: Palette.text;
                 }
-                Text {
-                    x: 36px;
-                    y: 30px;
-                    width: parent.width - 44px;
-                    text: r.detail;
-                    font-family: Type.face;
-                    font-size: Type.sz(14px);
-                    overflow: elide;
-                    color: Palette.text2;
-                }
-                // Not gapless: a change to this song cuts held notes (Help on Perform says why).
-                if r.not-gapless: NotGapless {
-                    x: parent.width - self.width - 6px;
-                    y: 6px;
-                }
-                // The song's map: its steps in their pad colours.
-                for k[j] in r.kinds: Rectangle {
-                    x: 36px + j * min(16px, (parent.width - 48px) / max(1, r.kinds.length));
-                    y: parent.height - 9px;
-                    width: min(16px, (parent.width - 48px) / max(1, r.kinds.length)) - 3px;
-                    height: 3px;
-                    border-radius: 1.5px;
-                    background: Palette.kind(k);
-                }
-                clicked => { root.pick(r.song); }
             }
-            // The last tile adds a song (ours, 2026-12-12: adding one wasn't clear). It opens
-            // the same name sheet as NEW on the Setlist page, which also offers the library.
+
+            // 1) SOUNDS NOW: spacious sound cards with 6px colour spines, dB, and horizontal meters.
             Pressable {
-                x: root.add-col * 227px;
-                y: root.add-y;
-                width: 219px;
-                height: 62px;
-                border-radius: Shape.key;
-                background: Palette.key;
-                border-width: 1px;
-                border-color: Palette.edit;
-                Icon { x: 10px; y: 19px; width: 24px; height: 24px; name: "plus"; tint: Palette.edit; }
-                Label { x: 44px; y: 9px; text: "ADD A SONG"; color: Palette.edit; }
-                Text {
-                    x: 44px;
-                    y: 30px;
-                    width: parent.width - 52px;
-                    text: root.library-on ? "New, Jam or from the library" : "New or Jam";
-                    font-family: Type.face;
-                    font-size: Type.sz(14px);
-                    overflow: elide;
-                    color: Palette.text2;
-                }
-                clicked => { root.name-open(-1, ""); }
-            }
-        }
-
-        // Chords: the song's chords-only chart, behind the CHORDS tab.
-        // PARTS: the song's sequencer parts (docs/sequencer.md).
-        if root.perform-parts && root.parts-on: PartsTab {
-            x: 24px;
-            y: 250px - perform.lift;
-            width: 900px;
-            height: (root.show-perform-knobs ? 280px : 396px) + perform.lift;
-            playing: root.parts-playing;
-            grid: root.parts-grid;
-            count-in: root.parts-count-in;
-            bar: root.parts-bar;
-            beat: root.parts-beat;
-            lanes: root.part-lanes;
-            files: root.part-files;
-            variations: root.part-variations;
-            variation: root.part-variation;
-            fill: root.parts-fill;
-            vamp: root.parts-vamp;
-            send(m) => { root.send(m); }
-        }
-        if root.perform-chords && !(root.perform-parts && root.parts-on) && root.chords-cut: Label {
-            // Just after the tabs (the split glimpse starts 170px after them, `splits-x`).
-            x: 24px + (root.parts-on ? 3 : 2) * 112px + 12px;
-            y: 220px - perform.lift;
-            text: "DOES NOT FIT, CUT";
-        }
-        if root.perform-chords && !(root.perform-parts && root.parts-on) && root.chords.length == 0: Text {
-            x: 24px;
-            y: 250px - perform.lift;
-            text: "No chord chart for this song.";
-            font-size: Type.sz(19px);
-            color: Palette.muted;
-        }
-        // CHORD_X/CHORD_Y/CHORD_W/CHORD_H/CHORD_LIFT in src/lib.rs
-        if root.perform-chords && !(root.perform-parts && root.parts-on): Rectangle {
-            x: 24px;
-            y: 246px - perform.lift;
-            width: 900px;
-            height: (root.show-perform-knobs ? 284px : 400px) + perform.lift;
-            clip: true;
-            for c in root.chords: Rectangle {
-                x: c.x;
-                y: c.y;
-                width: c.w;
-                height: c.size * 1.42;
-                // A repeat's lines share one bracket down their left (2026-12-09 review: a short
-                // bar per line drew like a text cursor).
-                if c.in-group: Rectangle {
-                    x: -12px;
-                    y: 0;
-                    width: 3px;
-                    height: c.size * 1.42;
-                    background: Palette.button-border;
-                }
-                // The section playing now: its name on a band of its colour.
-                if c.kind == 1 && c.current: Rectangle {
-                    x: 0;
-                    y: 2px;
-                    width: min(parent.width, sec-name.preferred-width + 16px);
-                    height: c.size * 1.5;
-                    border-radius: Shape.key;
-                    background: Palette.kind(c.tone);
-                }
-                sec-name := Text {
-                    x: c.kind == 1 && c.current ? 8px : 0px;
-                    width: parent.width - self.x;
-                    y: c.kind == 1 || c.kind == 3 ? 6px : 0px;
-                    text: c.kind == 1 ? c.text.to-uppercase() : c.text;
-                    font-size: c.size;
-                    font-family: Type.face;
-                    font-weight: c.kind == 0 || c.current ? 700 : 500;
-                    letter-spacing: c.kind == 1 || c.kind == 3 ? 1.5px : 0px;
-                    color: c.kind == 0 ? Palette.text : (c.kind == 1 ? (c.current ? Palette.on-lit : Palette.kind(c.tone)) : Palette.muted);
-                    overflow: elide;
-                }
-            }
-        }
-
-        // The Q-Links on stage: what this step pinned to them on the Sound page.
-        // Across the whole width under both columns (2026-12-09 review: at 218 px the names were cut
-        // and the chips were 4 mm), the four Q-Links in the hardware's order.
-        if root.show-perform-knobs: Label {
-            x: 24px;
-            y: 538px;
-            text: "Q-LINKS ON STAGE";
-        }
-        for k[i] in root.show-perform-knobs ? root.perform-knobs : []: PerformTile {
-            x: 24px + i * 310px;
-            y: 558px;
-            width: 302px;
-            height: 96px;
-            item: k;
-            number: i + 1;
-            focused: root.wheel-focus == "pk" + i;
-            select => { root.focus-wheel("pk" + i, "{\"cmd\":\"perform_knob\",\"knob\":" + (i + 1) + ",\"delta\":%D}", 2); }
-            turn(d) => { root.send("{\"cmd\":\"perform_knob\",\"knob\":" + (i + 1) + ",\"delta\":" + d + "}"); }
-            keep => { root.send("{\"cmd\":\"keep_knob\",\"knob\":" + (i + 1) + "}"); }
-            morph => { root.send("{\"cmd\":\"morph_source\",\"knob\":" + (i + 1) + "}"); }
-            morph-end => { root.send("{\"cmd\":\"morph_end\",\"knob\":" + (i + 1) + "}"); }
-        }
-
-        // Coming up: the next rows of the set.
-        Label {
-            x: 948px;
-            y: perform.coming-label-y;
-            text: "COMING UP";
-        }
-        // As many rows as leave Sounds now its four lines (COMING in src/view.rs is the most).
-        property <length> column-bottom: root.show-perform-knobs ? 530px : 646px;
-        property <int> coming-rows: min(4, floor((self.column-bottom - 180px - self.coming-y) / 56px));
-        for r[i] in root.coming: RowView {
-            visible: i < perform.coming-rows;
-            x: 948px;
-            y: perform.coming-y + i * 56px;
-            width: 308px;
-            item: r;
-            large: false;
-            picked(s) => { root.pick(s); }
-        }
-
-        // The sounds playing now: what the keys reach on this step. Under the Coming up rows, down
-        // to the Q-Links or the footer; four sounds at least, up to eight when there is room.
-        Pressable {
-            property <length> bottom: perform.column-bottom;
-            x: 948px;
-            y: perform.coming-y + perform.coming-rows * 56px + 8px;
-            width: 308px;
-            height: self.bottom - self.y;
-            border-radius: Shape.key;
-            background: Palette.card;
-            border-width: 1px;
-            border-color: Palette.border;
-            // The Sound page, to shape them (2026-12-08); MIXER in the footer is the mixer.
-            clicked => { root.page = 2; root.confirm-remove = false; }
-            Icon {
-                x: parent.width - 30px;
-                y: 9px;
-                width: 16px;
-                height: 16px;
-                stroke: 2.2px;
-                name: "sound";
-                tint: Palette.muted;
-            }
-            Label {
-                x: 14px;
-                y: 12px;
-                text: root.shared-from == "" ? "SOUNDS NOW" : "SOUNDS NOW  ·  FROM " + root.shared-from.to-uppercase();
-                width: parent.width - (root.scene > 0 ? 130px : 28px);
-                overflow: elide;
-            }
-            // The step's scene, when it has two: shown only; TC ON/OFF or a pedal flips it, the
-            // mixer's II buttons set it (2026-12-08).
-            if root.scene > 0: Rectangle {
-                x: parent.width - 112px;
-                y: 6px;
-                width: 74px;
-                height: 24px;
-                border-radius: Shape.key;
-                background: root.scene == 2 ? Palette.key-on : Palette.key;
-                border-width: 1px;
-                border-color: root.scene == 2 ? Palette.amber : Palette.button-border;
-                Text {
-                    width: parent.width;
-                    height: parent.height;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                    text: root.scene == 2 ? "SCENE II" : "SCENE I";
-                    font-family: Type.face;
-                    font-size: Type.sz(12px);
-                    color: root.scene == 2 ? Palette.amber-ink : Palette.text2;
-                }
-            }
-            if root.layers.length == 0: Text {
-                x: 14px;
-                y: 36px;
-                width: parent.width - 28px;
-                text: root.engine-ok ? "No sounds on this step yet. Tap to add one." : "The engine is not running.";
-                font-size: Type.sz(16px);
-                color: Palette.muted;
-                wrap: word-wrap;
-            }
-            for l[i] in root.layers: Rectangle {
-                visible: i < floor((parent.height - 64px) / 26px);
-                x: 14px;
-                y: 34px + i * 26px;
-                width: parent.width - 28px;
-                height: 22px;
-                Rectangle {
-                    x: 0;
-                    y: 4px;
-                    width: 14px;
-                    height: 14px;
-                    border-radius: 3px;
-                    background: l.mute ? Palette.past : l.color;
-                }
-                Text {
-                    x: 22px;
-                    width: parent.width - 60px;
-                    height: parent.height;
-                    vertical-alignment: center;
-                    text: l.name + (l.preset == "" ? "" : "  ·  " + l.preset);
-                    font-size: Type.sz(16px);
-                    font-weight: 600;
-                    color: l.mute ? Palette.muted : Palette.text;
-                    overflow: elide;
-                }
-                Meter {
-                    x: parent.width - 30px;
-                    y: 3px;
-                    width: 30px;
-                    height: 16px;
-                    level: l.meter;
-                    segments: 4;
-                }
-            }
-            Rectangle {
-                x: 14px;
-                y: parent.height - 30px;
-                width: parent.width - 28px;
-                height: 22px;
+                x: 0;
+                y: parent.ry;
+                width: parent.width;
+                height: parent.sounds-h;
+                clip: true;
+                background: Palette.card;
+                clicked => { root.page = 2; root.confirm-remove = false; }
                 Label {
-                    x: 0;
-                    height: parent.height;
-                    vertical-alignment: center;
-                    width: parent.width - 40px;
-                    text: (root.midi-missing != "" ? "NOT PLUGGED IN: " + root.midi-missing : root.keybed-aux ? "AUX: MPC KEYS" + (root.aux-present ? " + " + root.aux-device : "") : root.keys-as-aux ? "KEYS → AUX" : "AUX " + (root.aux-present ? root.aux-device + " CH " + root.aux-channel : "–")) + " · IN " + root.line-text;
-                    color: root.midi-missing != "" || root.keys-as-aux ? Palette.amber-ink : (root.aux-present ? Palette.text2 : Palette.muted);
+                    x: 14px;
+                    y: 10px;
+                    text: root.shared-from == "" ? "SOUNDS NOW" : "SOUNDS NOW  ·  FROM " + root.shared-from.to-uppercase();
+                    width: parent.width - (root.scene > 0 ? 130px : 46px);
                     overflow: elide;
                 }
-                Meter {
-                    x: parent.width - 30px;
-                    y: 3px;
-                    width: 30px;
-                    height: 16px;
-                    level: root.line-meter;
-                    segments: 4;
+                if root.scene > 0: Rectangle {
+                    x: parent.width - 118px;
+                    y: 6px;
+                    width: 78px;
+                    height: 24px;
+                    border-radius: Shape.key;
+                    background: root.scene == 2 ? Palette.key-on : Palette.key;
+                    border-width: 1px;
+                    border-color: root.scene == 2 ? Palette.amber : Palette.key-edge;
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        text: root.scene == 2 ? "SCENE II" : "SCENE I";
+                        font-family: Type.face;
+                        font-size: Type.sz(12px);
+                        font-weight: 700;
+                        color: root.scene == 2 ? Palette.amber-ink : Palette.ink2;
+                    }
                 }
+                Icon {
+                    x: parent.width - 30px;
+                    y: 9px;
+                    width: 16px;
+                    height: 16px;
+                    name: "sound";
+                    tint: Palette.muted;
+                }
+                if root.layers.length == 0: Text {
+                    x: 14px;
+                    y: 38px;
+                    width: parent.width - 28px;
+                    text: root.engine-ok ? "No sounds on this step yet. Tap to add one." : "The engine is not running.";
+                    font-size: Type.sz(17px);
+                    color: Palette.muted;
+                    wrap: word-wrap;
+                }
+                property <length> row-h: root.layers.length <= 3 ? 48px : 40px;
+                property <length> row-step: self.row-h + 4px;
+                for l[i] in root.layers: Rectangle {
+                    visible: i < floor((parent.height - 56px) / parent.row-step);
+                    x: 12px;
+                    y: 32px + i * parent.row-step;
+                    width: parent.width - 24px;
+                    height: parent.row-h;
+                    border-radius: Shape.key;
+                    clip: true;
+                    background: Palette.key;
+                    border-width: 1px;
+                    border-color: Palette.rule;
+                    Rectangle {
+                        x: 0;
+                        y: 0;
+                        width: 6px;
+                        height: parent.height;
+                        background: l.mute ? Palette.past : l.color;
+                    }
+                    Text {
+                        x: 16px;
+                        y: parent.height >= 46px ? 4px : 2px;
+                        width: parent.width - 122px;
+                        text: l.name;
+                        font-size: Type.sz(18px);
+                        font-weight: 800;
+                        color: l.mute ? Palette.muted : Palette.ink;
+                        overflow: elide;
+                    }
+                    Text {
+                        x: 16px;
+                        y: parent.height >= 46px ? 25px : 20px;
+                        width: parent.width - 122px;
+                        text: l.preset;
+                        font-size: Type.sz(14px);
+                        color: Palette.ink2;
+                        overflow: elide;
+                    }
+                    Mono {
+                        x: parent.width - 98px;
+                        y: parent.height >= 46px ? 5px : 2px;
+                        width: 88px;
+                        horizontal-alignment: right;
+                        text: l.mute ? "MUTE" : l.level;
+                        font-size: Type.sz(14px);
+                        color: l.mute ? Palette.red : Palette.ink2;
+                    }
+                    Meter {
+                        x: parent.width - 96px;
+                        y: parent.height - 17px;
+                        width: 86px;
+                        height: 12px;
+                        level: l.meter;
+                        segments: 8;
+                        horizontal: true;
+                    }
+                }
+                // AUX / Line-In telemetry strip at bottom of SOUNDS NOW.
+                Rectangle {
+                    x: 12px;
+                    y: parent.height - 26px;
+                    width: parent.width - 24px;
+                    height: 20px;
+                    Label {
+                        x: 0;
+                        height: parent.height;
+                        vertical-alignment: center;
+                        width: parent.width - 94px;
+                        text: (root.midi-missing != "" ? "NOT PLUGGED IN: " + root.midi-missing : root.keybed-aux ? "AUX: MPC KEYS" + (root.aux-present ? " + " + root.aux-device : "") : root.keys-as-aux ? "KEYS → AUX" : "AUX " + (root.aux-present ? root.aux-device + " CH " + root.aux-channel : "–")) + " · IN " + root.line-text;
+                        color: root.midi-missing != "" || root.keys-as-aux ? Palette.amber-ink : (root.aux-present ? Palette.ink2 : Palette.muted);
+                        overflow: elide;
+                    }
+                    Meter {
+                        x: parent.width - 86px;
+                        y: 4px;
+                        width: 86px;
+                        height: 12px;
+                        level: root.line-meter;
+                        segments: 8;
+                        horizontal: true;
+                    }
+                }
+            }
+
+            // 2) Splits keybed glimpse directly under SOUNDS NOW on dark well.
+            if root.boards.length > 0: Rectangle {
+                x: 0;
+                y: parent.ry + parent.sounds-h;
+                width: parent.width;
+                height: parent.splits-h;
+                background: Palette.well;
+                Rectangle { x: 0; y: 0; width: parent.width; height: 1px; background: Palette.rule; }
+                Rectangle { x: 0; y: parent.height - 1px; width: parent.width; height: 1px; background: Palette.rule; }
+                Splits {
+                    x: 12px;
+                    y: 8px;
+                    width: parent.width - 24px;
+                    height: parent.height - 16px;
+                    boards: root.boards;
+                    TouchArea {
+                        clicked => { root.page = 2; root.confirm-remove = false; }
+                    }
+                }
+            }
+
+            // 3) COMING UP: upcoming setlist rows at bottom of Right Pane.
+            Rectangle {
+                x: 0;
+                y: parent.ry + parent.sounds-h + parent.splits-h;
+                width: parent.width;
+                height: parent.coming-h;
+                clip: true;
+                background: Palette.surface;
+                Label {
+                    x: 14px;
+                    y: 8px;
+                    text: "COMING UP";
+                }
+                property <int> coming-rows: min(4, floor((self.height - 30px) / 48px));
+                for r[i] in root.coming: RowView {
+                    visible: i < parent.coming-rows;
+                    x: 12px;
+                    y: 30px + i * 48px;
+                    width: parent.width - 24px;
+                    height: 44px;
+                    item: r;
+                    large: false;
+                    picked(s) => { root.pick(s); }
+                }
+            }
+        }
+
+        // ---- Row 4: Docked Edge-to-Edge Q1-Q4 Hardware Strip (y: 556..664, height 108px)
+        if root.show-perform-knobs: Rectangle {
+            x: 0;
+            y: 556px;
+            width: 1280px;
+            height: 108px;
+            background: Palette.bar;
+            Rectangle { x: 0; y: 0; width: 1280px; height: 2px; background: Palette.key-edge; }
+            for k[i] in root.perform-knobs: PerformTile {
+                x: i * 320px;
+                y: 2px;
+                width: 320px;
+                height: 106px;
+                item: k;
+                number: i + 1;
+                focused: root.wheel-focus == "pk" + i;
+                select => { root.focus-wheel("pk" + i, "{\"cmd\":\"perform_knob\",\"knob\":" + (i + 1) + ",\"delta\":%D}", 2); }
+                turn(d) => { root.send("{\"cmd\":\"perform_knob\",\"knob\":" + (i + 1) + ",\"delta\":" + d + "}"); }
+                keep => { root.send("{\"cmd\":\"keep_knob\",\"knob\":" + (i + 1) + "}"); }
+                morph => { root.send("{\"cmd\":\"morph_source\",\"knob\":" + (i + 1) + "}"); }
+                morph-end => { root.send("{\"cmd\":\"morph_end\",\"knob\":" + (i + 1) + "}"); }
+            }
+            for div in [1, 2, 3]: Rectangle {
+                x: div * 320px;
+                y: 2px;
+                width: 1px;
+                height: 106px;
+                background: Palette.rule;
             }
         }
     }
@@ -1936,437 +2148,484 @@ export component App inherits Window {
     }
 
     // ---------------------------------------------------------------- Sound: shape the step's sounds
+    // Ours (2026-12-16, Concept A v2): full-bleed flush 370/908 split — flush 86px sound rows left
+    // with 2x2 stage-safe keys, right sculpting pane with 74px bar, 56px OLED preset browser,
+    // 2-row section chips, 4 geometric arc-gauge Knobs, and 56px Morph bar with 56x56 delete keys.
     if root.page == 2: Rectangle {
         x: 0;
         y: 72px;
         width: parent.width;
         height: 664px;
+        background: Palette.surface;
 
-        // Left: the step's sounds, which pads 1-8 select.
-        Label {
-            x: 24px;
-            y: 16px;
-            text: "STEP " + root.step-no + "  ·  " + root.cur-name.to-uppercase();
-            width: 380px;
-            overflow: elide;
-            color: Palette.amber-ink;
-        }
-        // The sounds of another step instead of its own (2026-12-08): the step before, or
-        // any step of the song set up earlier. Its own are removed.
-        if root.shared-from != "": Rectangle {
-            x: 24px;
-            y: 38px;
-            width: 380px;
-            height: 44px;
-            border-radius: Shape.key;
-            background: Palette.well;
-            border-width: 1px;
-            border-color: Palette.border;
-            Text {
-                x: 12px;
-                width: parent.width - 150px;
-                height: parent.height;
-                vertical-alignment: center;
-                text: (root.same-as ? "Same as " : "Plays the sounds of ") + root.shared-from + "  ▾";
-                font-size: Type.sz(16px);
-                color: root.same-as ? Palette.edit : Palette.text2;
-                overflow: elide;
+        // ---- Left Flush Pane (0..370px): Step header, 86px LayerRows, 2x2 action keys
+        Rectangle {
+            x: 0;
+            y: 0;
+            width: 370px;
+            height: 664px;
+            background: Palette.card;
+
+            // Flush 44px step header bar.
+            Rectangle {
+                x: 0;
+                y: 0;
+                width: 370px;
+                height: 44px;
+                background: Palette.bar;
+                Rectangle { x: 0; y: 43px; width: 370px; height: 1px; background: Palette.rule; }
+                Rectangle { x: 0; y: 0; width: 6px; height: 43px; background: Palette.kind(root.cur-kind); }
+                Label {
+                    x: 16px;
+                    y: 0;
+                    width: 344px;
+                    height: 43px;
+                    vertical-alignment: center;
+                    text: "STEP " + root.step-no + "  ·  " + root.cur-name.to-uppercase();
+                    overflow: elide;
+                    color: Palette.ink;
+                }
             }
-            // Tap the words: play another step's sounds.
-            TouchArea {
-                width: parent.width - 140px;
+
+            // Shared sounds banner when this step plays another step's sounds.
+            if root.shared-from != "": Rectangle {
+                x: 0;
+                y: 44px;
+                width: 370px;
+                height: 48px;
+                background: Palette.well;
+                Rectangle { x: 0; y: 47px; width: 370px; height: 1px; background: Palette.rule; }
+                Text {
+                    x: 12px;
+                    width: parent.width - 144px;
+                    height: parent.height;
+                    vertical-alignment: center;
+                    text: (root.same-as ? "Same as " : "Plays ") + root.shared-from + "  ▾";
+                    font-size: Type.sz(16px);
+                    color: root.same-as ? Palette.edit : Palette.ink2;
+                    overflow: elide;
+                }
+                TouchArea {
+                    width: parent.width - 134px;
+                    clicked => { root.same-open = !root.same-open; }
+                }
+                Button {
+                    x: parent.width - 128px;
+                    y: 6px;
+                    width: 120px;
+                    height: 36px;
+                    size: 15;
+                    label: "Make own";
+                    accent: Palette.edit;
+                    active: true;
+                    clicked => { root.send("{\"cmd\":\"own_sounds\"}"); }
+                }
+            }
+
+            // Flush list of step sounds (up to 8, 86px each).
+            lf := Flickable {
+                x: 0;
+                y: root.shared-from != "" ? 92px : 44px;
+                width: 370px;
+                height: 536px - self.y;
+                content-height: max(self.height, root.layers.length * 86px);
+                property <length> follow: -max(0px, min(root.selected * 86px + 86px - self.height, self.content-height - self.height));
+                content-y: self.follow;
+                changed follow => { self.content-y = self.follow; }
+                for l[i] in root.layers: LayerRow {
+                    x: 0;
+                    y: i * 86px;
+                    width: 370px;
+                    item: l;
+                    number: i + 1;
+                    key-count: root.key-count;
+                    key-lo: root.key-lo;
+                    down: root.keys-down;
+                    clicked => { root.send("{\"cmd\":\"select_layer\",\"layer\":" + i + "}"); }
+                    double-clicked => { root.open-plugin(i); }
+                    lifted: root.slot-drag == i;
+                }
+                if root.slot-drag >= 0 && root.slot-to != root.slot-drag: Rectangle {
+                    x: 0;
+                    y: (root.slot-to > root.slot-drag ? root.slot-to + 1 : root.slot-to) * 86px - 2px;
+                    width: 370px;
+                    height: 4px;
+                    background: Palette.edit;
+                }
+            }
+            // Grip column over the list for reordering layers.
+            if root.layers.length > 1: TouchArea {
+                x: lf.x;
+                y: lf.y;
+                width: 38px;
+                height: min(lf.height, root.layers.length * 86px + lf.content-y);
+                property <int> at: max(0, min(root.layers.length - 1, floor((self.pressed-y - lf.content-y) / 86px)));
+                mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none;
+                moved => {
+                    if (self.pressed) {
+                        if (self.mouse-y - self.pressed-y > 16px || self.mouse-y - self.pressed-y < -16px || root.slot-drag >= 0) {
+                            root.slot-drag = self.at;
+                            root.slot-to = max(0, min(root.layers.length - 1, round(self.at + (self.mouse-y - self.pressed-y) / 86px)));
+                        }
+                    }
+                }
+                pointer-event(e) => {
+                    if (e.kind == PointerEventKind.up) {
+                        if (root.slot-drag >= 0 && root.slot-to != root.slot-drag) {
+                            root.send("{\"cmd\":\"move_layer\",\"from\":" + root.slot-drag + ",\"to\":" + root.slot-to + "}");
+                        } else if (root.slot-drag < 0) {
+                            root.send("{\"cmd\":\"select_layer\",\"layer\":" + self.at + "}");
+                        }
+                        root.slot-drag = -1;
+                        root.slot-to = -1;
+                    } else if (e.kind == PointerEventKind.cancel) {
+                        root.slot-drag = -1;
+                        root.slot-to = -1;
+                    }
+                }
+            }
+            if root.layers.length == 0: Text {
+                x: 16px;
+                y: root.shared-from != "" ? 104px : 56px;
+                width: 338px;
+                text: root.engine-ok ? "No sounds on this step. Add one: it plays on this step and on the next steps that have none of their own." : "The live engine is not running: sounds can't be shaped now.";
+                font-size: Type.sz(17px);
+                color: Palette.muted;
+                wrap: word-wrap;
+            }
+
+            // Bottom 2x2 stage-safe hardware keys (58px tall).
+            Rectangle { x: 0; y: 536px; width: 370px; height: 1px; background: Palette.rule; }
+            IconButton {
+                x: 6px;
+                y: 541px;
+                width: 176px;
+                height: 57px;
+                icon: "plus";
+                label: "ADD SOUND";
+                enabled: root.engine-ok && root.layers.length < 8;
+                tint: Palette.edit;
+                clicked => { root.picker-replace = false; root.picker-open = true; }
+            }
+            IconButton {
+                x: 188px;
+                y: 541px;
+                width: 176px;
+                height: 57px;
+                icon: "share";
+                label: "SAME AS…";
+                enabled: root.step-no > 1;
+                active: root.same-open || root.shared-from != "";
+                accent: Palette.edit;
                 clicked => { root.same-open = !root.same-open; }
             }
-            Button {
-                x: parent.width - 132px;
-                y: 5px;
-                width: 126px;
-                height: 34px;
-                size: 15;
-                label: "Make own";
-                accent: Palette.edit;
-                active: true;
-                clicked => { root.send("{\"cmd\":\"own_sounds\"}"); }
-            }
-        }
-        // Every sound of the step (up to 8): the list scrolls when they don't fit, and keeps the
-        // selected one in view (2026-12-08: only the first six showed).
-        lf := Flickable {
-            x: 24px;
-            y: root.shared-from != "" ? 92px : 40px;
-            width: 380px;
-            height: 524px - self.y;
-            content-height: max(self.height, root.layers.length * 80px - 6px);
-            property <length> follow: -max(0px, min(root.selected * 80px + 74px - self.height, self.content-height - self.height));
-            content-y: self.follow;
-            changed follow => { self.content-y = self.follow; }
-            for l[i] in root.layers: LayerRow {
-                x: 0;
-                y: i * 80px;
-                width: 380px;
-                item: l;
-                number: i + 1;
-                key-count: root.key-count;
-                key-lo: root.key-lo;
-                down: root.keys-down;
-                clicked => { root.send("{\"cmd\":\"select_layer\",\"layer\":" + i + "}"); }
-                double-clicked => { root.open-plugin(i); }
-                lifted: root.slot-drag == i;
-            }
-            // Where the dragged sound goes: a line between rows.
-            if root.slot-drag >= 0 && root.slot-to != root.slot-drag: Rectangle {
-                x: 0;
-                y: (root.slot-to > root.slot-drag ? root.slot-to + 1 : root.slot-to) * 80px - 5px;
-                width: 380px;
-                height: 4px;
-                border-radius: 2px;
-                background: Palette.edit;
-            }
-        }
-        // The sounds' grips (their number column), over the list so its scrolling can't take
-        // the drag: hold one and drag it up or down to move the sound; a tap picks it.
-        if root.layers.length > 1: TouchArea {
-            x: lf.x;
-            y: lf.y;
-            width: 38px;
-            height: min(lf.height, root.layers.length * 80px + lf.content-y);
-            property <int> at: max(0, min(root.layers.length - 1, floor((self.pressed-y - lf.content-y) / 80px)));
-            mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none;
-            moved => {
-                if (self.pressed) {
-                    if (self.mouse-y - self.pressed-y > 16px || self.mouse-y - self.pressed-y < -16px || root.slot-drag >= 0) {
-                        root.slot-drag = self.at;
-                        root.slot-to = max(0, min(root.layers.length - 1, round(self.at + (self.mouse-y - self.pressed-y) / 80px)));
+            IconButton {
+                x: 6px;
+                y: 602px;
+                width: 176px;
+                height: 57px;
+                icon: root.learning-cc ? "trash" : "midi";
+                label: root.learning-cc ? "FORGET ALL" : (root.midi-missing != "" ? "MIDI  ·  MISSING" : "MIDI");
+                active: root.learning-cc ? false : root.midi-missing != "";
+                accent: root.learning-cc ? Palette.red : Palette.amber;
+                clicked => {
+                    if (root.learning-cc) {
+                        root.send("{\"cmd\":\"forget_cc\"}");
+                    } else {
+                        root.midi-open = true;
                     }
                 }
             }
-            pointer-event(e) => {
-                if (e.kind == PointerEventKind.up) {
-                    if (root.slot-drag >= 0 && root.slot-to != root.slot-drag) {
-                        root.send("{\"cmd\":\"move_layer\",\"from\":" + root.slot-drag + ",\"to\":" + root.slot-to + "}");
-                    } else if (root.slot-drag < 0) {
-                        root.send("{\"cmd\":\"select_layer\",\"layer\":" + self.at + "}");
-                    }
-                    root.slot-drag = -1;
-                    root.slot-to = -1;
-                } else if (e.kind == PointerEventKind.cancel) {
-                    root.slot-drag = -1;
-                    root.slot-to = -1;
-                }
+            IconButton {
+                x: 188px;
+                y: 602px;
+                width: 176px;
+                height: 57px;
+                icon: "learn";
+                enabled: root.sel-midi || root.learning-cc;
+                label: root.learning-cc ? "DONE" : (root.midi-send > 0 ? "CC + " + root.midi-send : "LEARN CC");
+                active: root.learning-cc;
+                accent: Palette.amber;
+                clicked => { root.send("{\"cmd\":\"learn_cc\"}"); }
             }
-        }
-        if root.layers.length == 0: Text {
-            x: 24px;
-            y: root.shared-from != "" ? 100px : 48px;
-            width: 380px;
-            text: root.engine-ok ? "No sounds on this step. Add one: it plays on this step and on the next steps that have none of their own." : "The live engine is not running: sounds can't be shaped now.";
-            font-size: Type.sz(17px);
-            color: Palette.muted;
-            wrap: word-wrap;
-        }
-        // Two rows of full-size buttons (2026-12-08: tiny buttons). The line in and the
-        // limiter are in Settings.
-        IconButton {
-            x: 24px;
-            y: 536px;
-            width: 186px;
-            height: 56px;
-            icon: "plus";
-            label: "ADD SOUND";
-            enabled: root.engine-ok && root.layers.length < 8;
-            tint: Palette.edit;
-            clicked => { root.picker-replace = false; root.picker-open = true; }
-        }
-        // The sounds of another step instead of its own (2026-12-08): the step before, or
-        // any step of the song set up earlier. Its own are removed.
-        IconButton {
-            x: 218px;
-            y: 536px;
-            width: 186px;
-            height: 56px;
-            icon: "share";
-            label: "SAME AS…";
-            enabled: root.step-no > 1;
-            active: root.same-open || root.shared-from != "";
-            accent: Palette.edit;
-            clicked => { root.same-open = !root.same-open; }
-        }
-        // The Rig page: every MIDI device, its roles and what it is sending (Keys → Aux is per
-        // sound, in Touch). While learning, this button forgets the MIDI out layer's learned
-        // settings instead.
-        IconButton {
-            x: 24px;
-            y: 600px;
-            width: 186px;
-            height: 56px;
-            icon: root.learning-cc ? "trash" : "midi";
-            label: root.learning-cc ? "FORGET ALL" : (root.midi-missing != "" ? "MIDI  ·  MISSING" : "MIDI");
-            active: root.learning-cc ? false : root.midi-missing != "";
-            accent: root.learning-cc ? Palette.red : Palette.amber;
-            clicked => {
-                if (root.learning-cc) {
-                    root.send("{\"cmd\":\"forget_cc\"}");
-                } else {
-                    root.midi-open = true;
-                }
-            }
-        }
-        // REC: learn an instrument's knobs (on MIDI IN) into the selected MIDI out layer, sent
-        // after its program each time its step starts.
-        IconButton {
-            x: 218px;
-            y: 600px;
-            width: 186px;
-            height: 56px;
-            icon: "learn";
-            enabled: root.sel-midi || root.learning-cc;
-            label: root.learning-cc ? "DONE" : (root.midi-send > 0 ? "CC + " + root.midi-send : "LEARN CC");
-            active: root.learning-cc;
-            accent: Palette.amber;
-            clicked => { root.send("{\"cmd\":\"learn_cc\"}"); }
         }
 
+        // Structural 2px vertical divider.
         Rectangle {
-            x: 424px;
-            y: 16px;
-            width: 1px;
-            height: 636px;
-            background: Palette.border;
+            x: 370px;
+            y: 0;
+            width: 2px;
+            height: 664px;
+            background: Palette.key-edge;
         }
 
-        // Right: the selected sound.
+        // ---- Right Sculpting Pane (372..1280px, width 908px)
         if root.layers.length > 0: sel-panel := Rectangle {
-            x: 444px;
+            x: 372px;
             y: 0;
-            width: 812px;
+            width: 908px;
             height: 664px;
             property <color> lc: root.layers[root.selected].color;
 
-            Label {
+            // Flush 74px Sound Header Bar.
+            Rectangle {
                 x: 0;
-                y: 16px;
-                text: root.board-bus >= 0
-                    ? "SEND " + (root.board-bus + 3) + "  ·  SHARED BY EVERY SOUND OF THE STEP"
-                    : root.sound-preset != ""
-                    // Where the sound came from in the library; the song's own Saved is in the
-                    // footer. Ours (2026-12-09).
-                    ? "SOUND " + (root.selected + 1) + "  ·  " + root.sound-preset.to-uppercase() + (root.sound-preset-changed ? "  ·  CHANGED" : "")
-                    : "SOUND " + (root.selected + 1) + "  ·  PAD " + (root.selected + 1) + (root.dirty ? "  ·  EDITED" : "  ·  SAVED");
-                width: root.board-bus >= 0 ? 520px : 332px;
-                overflow: elide;
-                color: parent.lc;
-            }
-            // A shared send's board: back to the FX page, or to the sound.
-            if root.board-bus >= 0: IconButton {
-                x: parent.width - 220px;
-                y: 18px;
-                width: 220px;
-                height: 56px;
-                icon: "prev";
-                label: "BACK TO SOUND " + (root.selected + 1);
-                active: true;
-                accent: parent.lc;
-                clicked => { root.send("{\"cmd\":\"select_layer\",\"layer\":" + root.selected + "}"); }
-            }
-            if root.board-bus >= 0: IconButton {
-                x: parent.width - 384px;
-                y: 18px;
-                width: 156px;
-                height: 56px;
-                icon: "fx";
-                label: "ALL FX";
-                clicked => { root.fx-open = true; }
-            }
-            Text {
-                x: 0;
-                y: 34px;
-                width: 332px;
-                text: root.plugin-name;
-                font-size: Type.sz(32px);
-                font-weight: 800;
-                letter-spacing: -0.5px;
-                color: Palette.text;
-                overflow: elide;
-            }
-            // A tap on the sound's name renames it; the dotted line says it can be (2026-12-10).
-            if root.board-bus < 0: Rectangle {
-                x: 0;
-                y: 74px;
-                width: min(332px, title-w.preferred-width);
-                height: 2px;
-                for d in 40: Rectangle { x: d * 8px; width: 4px; visible: self.x < parent.width; background: Palette.rule; }
-            }
-            title-w := Text { visible: false; text: root.plugin-name; font-size: Type.sz(32px); font-weight: 800; letter-spacing: -0.5px; }
-            if root.board-bus < 0: TouchArea {
-                x: 0;
-                y: 30px;
-                width: 332px;
-                height: 48px;
-                mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none;
-                clicked => {
-                    root.rename-layer = root.selected;
-                    root.rename-name = root.layers[root.selected].name;
-                    root.rename-from = root.rename-name;
-                    root.rename-open = true;
+                y: 0;
+                width: 908px;
+                height: 74px;
+                background: Palette.bar;
+                Rectangle { x: 0; y: 73px; width: 908px; height: 1px; background: Palette.rule; }
+                Label {
+                    x: 16px;
+                    y: 8px;
+                    text: root.board-bus >= 0
+                        ? "SEND " + (root.board-bus + 3) + "  ·  SHARED BY EVERY SOUND OF THE STEP"
+                        : root.sound-preset != ""
+                        ? "SOUND " + (root.selected + 1) + "  ·  " + root.sound-preset.to-uppercase() + (root.sound-preset-changed ? "  ·  CHANGED" : "")
+                        : "SOUND " + (root.selected + 1) + "  ·  PAD " + (root.selected + 1) + (root.dirty ? "  ·  EDITED" : "  ·  SAVED");
+                    width: root.board-bus >= 0 ? 520px : 344px;
+                    overflow: elide;
+                    color: sel-panel.lc;
+                }
+                if root.board-bus >= 0: IconButton {
+                    x: parent.width - 236px;
+                    y: 9px;
+                    width: 220px;
+                    height: 56px;
+                    icon: "prev";
+                    label: "BACK TO SOUND " + (root.selected + 1);
+                    active: true;
+                    accent: sel-panel.lc;
+                    clicked => { root.send("{\"cmd\":\"select_layer\",\"layer\":" + root.selected + "}"); }
+                }
+                if root.board-bus >= 0: IconButton {
+                    x: parent.width - 400px;
+                    y: 9px;
+                    width: 156px;
+                    height: 56px;
+                    icon: "fx";
+                    label: "ALL FX";
+                    clicked => { root.fx-open = true; }
+                }
+                Text {
+                    x: 16px;
+                    y: 26px;
+                    width: 344px;
+                    text: root.plugin-name;
+                    font-size: Type.sz(30px);
+                    font-weight: 800;
+                    letter-spacing: -0.4px;
+                    color: Palette.ink;
+                    overflow: elide;
+                }
+                if root.board-bus < 0: Rectangle {
+                    x: 16px;
+                    y: 64px;
+                    width: min(344px, title-w.preferred-width);
+                    height: 2px;
+                    for d in 42: Rectangle { x: d * 8px; width: 4px; visible: self.x < parent.width; background: Palette.rule; }
+                }
+                title-w := Text { visible: false; text: root.plugin-name; font-size: Type.sz(30px); font-weight: 800; letter-spacing: -0.4px; }
+                if root.board-bus < 0: TouchArea {
+                    x: 16px;
+                    y: 22px;
+                    width: 344px;
+                    height: 48px;
+                    mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none;
+                    clicked => {
+                        root.rename-layer = root.selected;
+                        root.rename-name = root.layers[root.selected].name;
+                        root.rename-from = root.rename-name;
+                        root.rename-open = true;
+                    }
+                }
+                // Sub-tabs: SOUND / KEYS / FX / ARP (72x56px each).
+                for t[j] in [
+                    { icon: "sound", label: "SOUND", on: false },
+                    { icon: "keys-split", label: "KEYS", on: root.curve != "normal" || root.vel-lo > 1 || root.vel-hi < 127 || root.midi-channel > 0 || root.layer-aux },
+                    { icon: "fx", label: "FX", on: root.has-insert || root.fx-plugins.length > 0 },
+                    { icon: "arp", label: "ARP", on: root.arp-has && root.arp-on },
+                ]: IconButton {
+                    x: 372px + j * 76px;
+                    y: 9px;
+                    width: 72px;
+                    height: 56px;
+                    visible: root.board-bus < 0;
+                    icon: t.icon;
+                    label: t.label;
+                    active: root.stab == j;
+                    accent: sel-panel.lc;
+                    tint: t.on ? Palette.edit : (root.stab == j ? sel-panel.lc : Palette.ink2);
+                    clicked => {
+                        root.confirm-remove = false;
+                        if (root.pedal-on || root.editing-insert) {
+                            root.send("{\"cmd\":\"board_overview\"}");
+                        }
+                        root.sound-tab = j;
+                    }
+                }
+                // Sound-level actions (hidden during pedal editing so they never conflict with pedal Remove).
+                IconButton {
+                    x: 682px;
+                    y: 9px;
+                    width: 68px;
+                    height: 56px;
+                    icon: "save";
+                    label: "PRESET";
+                    visible: root.board-bus < 0 && !root.pedal-on;
+                    active: root.sound-preset-changed;
+                    accent: Palette.amber;
+                    tint: root.sound-preset-changed ? Palette.amber : Palette.ink2;
+                    clicked => {
+                        root.confirm-remove = false;
+                        root.save-tab = 1;
+                        root.save-name = root.save-name-sound;
+                        root.save-open = true;
+                    }
+                }
+                IconButton {
+                    x: 756px;
+                    y: 9px;
+                    width: 68px;
+                    height: 56px;
+                    icon: "swap";
+                    label: "SWAP";
+                    visible: root.board-bus < 0 && !root.pedal-on;
+                    clicked => { root.confirm-remove = false; root.picker-replace = true; root.picker-open = true; }
+                }
+                IconButton {
+                    x: 830px;
+                    y: 9px;
+                    width: 68px;
+                    height: 56px;
+                    icon: "trash";
+                    label: root.confirm-remove ? "SURE?" : "REMOVE";
+                    tint: root.confirm-remove ? Palette.red : Palette.ink2;
+                    visible: root.board-bus < 0 && !root.pedal-on;
+                    active: root.confirm-remove;
+                    accent: Palette.red;
+                    clicked => {
+                        if (root.confirm-remove) {
+                            root.send("{\"cmd\":\"remove_layer\"}");
+                            root.confirm-remove = false;
+                        } else {
+                            root.confirm-remove = true;
+                        }
+                    }
                 }
             }
-            // Presets: the wheel steps through them; here too.
+
+            // 56px Recessed OLED Preset Browser Bar.
             Rectangle {
                 visible: !root.board-shown && root.stab == 0 && !root.sel-midi;
-                x: 0;
-                y: 80px;
-                width: 812px;
-                height: 52px;
+                x: 16px;
+                y: 82px;
+                width: 876px;
+                height: 56px;
                 border-radius: Shape.key;
-                background: Palette.well;
+                clip: true;
+                background: Palette.oled-well;
                 border-width: 1px;
-                border-color: Palette.border;
+                border-color: Palette.key-edge;
                 Pressable {
-                    x: 4px;
-                    y: 4px;
+                    x: 0px;
+                    y: 0px;
                     width: 56px;
-                    height: 44px;
-                    border-radius: 4px;
-                    background: Palette.button;
+                    height: 56px;
+                    background: Palette.key;
                     clicked => { root.send("{\"cmd\":\"program\",\"delta\":-1}"); }
-                    Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: "◀"; font-size: Type.sz(18px); color: Palette.text; }
+                    Rectangle { x: parent.width - 1px; y: 0; width: 1px; height: parent.height; background: Palette.key-edge; }
+                    Icon { x: 18px; y: 18px; width: 20px; height: 20px; name: "prev"; tint: Palette.ink; }
                 }
                 preset-label := Label {
-                    x: 74px;
-                    y: 5px;
+                    x: 70px;
+                    y: 7px;
                     text: "PRESET";
+                    color: Palette.oled-label;
                 }
                 KeyCap {
-                    x: 74px + preset-label.preferred-width + 8px;
-                    y: 3px;
+                    x: 70px + preset-label.preferred-width + 8px;
+                    y: 5px;
                     height: 18px;
                     key: "WHEEL";
                 }
                 Mono {
-                    x: 74px;
-                    y: 22px;
-                    width: parent.width - (root.panel-available ? 410px : 300px);
+                    x: 70px;
+                    y: 26px;
+                    width: parent.width - (root.panel-available ? 416px : 296px);
                     text: root.preset-name;
-                    font-size: Type.sz(20px);
+                    font-size: Type.sz(21px);
+                    color: Palette.oled-ink;
                     overflow: elide;
                 }
-                Button {
-                    x: parent.width - 326px;
-                    y: 4px;
-                    width: 104px;
-                    label: "Panel";
-                    accent: Palette.edit;
-                    visible: root.panel-available;
+                if root.panel-available: Pressable {
+                    x: parent.width - 332px;
+                    y: 0px;
+                    width: 116px;
+                    height: 56px;
+                    background: Palette.key;
                     clicked => { root.send("{\"cmd\":\"panel\",\"tab\":0}"); }
-                }
-                Button {
-                    x: parent.width - 216px;
-                    y: 4px;
-                    width: 150px;
-                    label: "All presets";
-                    clicked => { root.send("{\"cmd\":\"presets\"}"); root.presets-open = true; }
+                    Rectangle { x: 0; y: 0; width: 1px; height: parent.height; background: Palette.key-edge; }
+                    Icon { x: 14px; y: 18px; width: 20px; height: 20px; name: "panel"; tint: Palette.edit; }
+                    Text {
+                        x: 40px;
+                        width: parent.width - 48px;
+                        height: parent.height;
+                        vertical-alignment: center;
+                        text: "PANEL";
+                        font-family: Type.face;
+                        font-size: Type.small;
+                        font-weight: 800;
+                        letter-spacing: 0.9px;
+                        color: Palette.edit;
+                    }
                 }
                 Pressable {
-                    x: parent.width - 60px;
-                    y: 4px;
+                    x: parent.width - 216px;
+                    y: 0px;
+                    width: 160px;
+                    height: 56px;
+                    background: Palette.key;
+                    clicked => { root.send("{\"cmd\":\"presets\"}"); root.presets-open = true; }
+                    Rectangle { x: 0; y: 0; width: 1px; height: parent.height; background: Palette.key-edge; }
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        text: "ALL PRESETS";
+                        font-family: Type.face;
+                        font-size: Type.small;
+                        font-weight: 800;
+                        letter-spacing: 0.9px;
+                        color: Palette.ink;
+                    }
+                }
+                Pressable {
+                    x: parent.width - 56px;
+                    y: 0px;
                     width: 56px;
-                    height: 44px;
-                    border-radius: 4px;
-                    background: Palette.button;
+                    height: 56px;
+                    background: Palette.key;
                     clicked => { root.send("{\"cmd\":\"program\",\"delta\":1}"); }
-                    Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: "▶"; font-size: Type.sz(18px); color: Palette.text; }
-                }
-            }
-            // The tabs: the sound itself, how the keys play it, its FX. Then swap it, remove it.
-            for t[j] in [
-                { icon: "sound", label: "SOUND", on: false },
-                { icon: "keys-split", label: "KEYS", on: root.curve != "normal" || root.vel-lo > 1 || root.vel-hi < 127 || root.midi-channel > 0 || root.layer-aux },
-                { icon: "fx", label: "FX", on: root.has-insert || root.fx-plugins.length > 0 },
-                { icon: "arp", label: "ARP", on: root.arp-has && root.arp-on },
-            ]: IconButton {
-                x: 340px + j * 72px;
-                y: 18px;
-                width: 68px;
-                height: 56px;
-                visible: root.board-bus < 0;
-                icon: t.icon;
-                label: t.label;
-                active: root.stab == j;
-                accent: parent.lc;
-                tint: t.on ? Palette.edit : Palette.text;
-                clicked => {
-                    root.confirm-remove = false;
-                    if (root.pedal-on || root.editing-insert) {
-                        // Off the pedal being edited, back to the sound (and the FX tab's board).
-                        root.send("{\"cmd\":\"board_overview\"}");
-                    }
-                    root.sound-tab = j;
-                }
-            }
-            // Save to the library: back to the preset it came from, or as a new one. Its lamp is
-            // lit while the sound has changed since that preset.
-            IconButton {
-                x: 628px;
-                y: 18px;
-                width: 56px;
-                height: 56px;
-                icon: "save";
-                label: "PRESET";
-                visible: root.board-bus < 0 && !root.pedal-on;
-                active: root.sound-preset-changed;
-                accent: Palette.amber;
-                clicked => {
-                    root.confirm-remove = false;
-                    root.save-tab = 1;
-                    root.save-name = root.save-name-sound;
-                    root.save-open = true;
-                }
-            }
-            IconButton {
-                x: 692px;
-                y: 18px;
-                width: 56px;
-                height: 56px;
-                icon: "plugin";
-                label: "SWAP";
-                visible: root.board-bus < 0 && !root.pedal-on;
-                clicked => { root.confirm-remove = false; root.picker-replace = true; root.picker-open = true; }
-            }
-            IconButton {
-                x: 756px;
-                y: 18px;
-                width: 56px;
-                height: 56px;
-                icon: "trash";
-                label: root.confirm-remove ? "SURE?" : "REMOVE";
-                tint: root.confirm-remove ? Palette.red : Palette.text;
-                visible: root.board-bus < 0 && !root.pedal-on;
-                active: root.confirm-remove;
-                accent: Palette.red;
-                clicked => {
-                    if (root.confirm-remove) {
-                        root.send("{\"cmd\":\"remove_layer\"}");
-                        root.confirm-remove = false;
-                    } else {
-                        root.confirm-remove = true;
-                    }
+                    Rectangle { x: 0; y: 0; width: 1px; height: parent.height; background: Palette.key-edge; }
+                    Icon { x: 18px; y: 18px; width: 20px; height: 20px; name: "next"; tint: Palette.ink; }
                 }
             }
 
-            // A MIDI out layer: where it sends, its program and bank (Q1-Q4 under the same
-            // columns as the knobs), and what it lets through. Ours, 2026-12-09.
+            // A MIDI out layer: where it sends, its program and bank (Q1-Q4), and what it lets through.
             SectionLabel {
                 visible: !root.board-shown && root.stab == 0 && root.sel-midi;
-                x: 0;
-                y: 80px;
-                width: 812px;
+                x: 16px;
+                y: 84px;
+                width: 876px;
                 text: "SENDS TO";
             }
             Rectangle {
                 visible: !root.board-shown && root.stab == 0 && root.sel-midi;
-                x: 0;
-                y: 100px;
-                width: 812px;
+                x: 16px;
+                y: 106px;
+                width: 876px;
                 height: 72px;
                 border-radius: Shape.key;
                 background: Palette.card;
@@ -2374,15 +2633,15 @@ export component App inherits Window {
                 border-color: root.wheel-focus == "mdev" ? Palette.edit : Palette.rule;
                 Pressable {
                     x: 0;
-                    width: 600px;
+                    width: 664px;
                     height: parent.height;
                     border-radius: Shape.key;
                     clicked => { root.focus-wheel("mdev", "{\"cmd\":\"midi_layer\",\"field\":\"device\",\"delta\":%D}", 1); }
-                    Text { x: 18px; y: 8px; width: 560px; horizontal-alignment: left; text: root.midi-device == "MIDI" ? "MIDI OUT (DIN)" : root.midi-device; font-size: Type.body + 4px; font-weight: 700; color: Palette.text; overflow: elide; }
-                    Mono { x: 18px; y: 44px; width: 560px; horizontal-alignment: left; text: root.midi-present ? "PLUGGED IN  ·  ◀ ▶ OR THE WHEEL PICKS ANOTHER" : "NOT PLUGGED IN  ·  PLAYS WHEN IT IS"; font-size: Type.sz(13px); color: root.midi-present ? Palette.text2 : Palette.amber-ink; }
+                    Text { x: 18px; y: 8px; width: 620px; horizontal-alignment: left; text: root.midi-device == "MIDI" ? "MIDI OUT (DIN)" : root.midi-device; font-size: Type.body + 4px; font-weight: 700; color: Palette.text; overflow: elide; }
+                    Mono { x: 18px; y: 44px; width: 620px; horizontal-alignment: left; text: root.midi-present ? "PLUGGED IN  ·  ◀ ▶ OR THE WHEEL PICKS ANOTHER" : "NOT PLUGGED IN  ·  PLAYS WHEN IT IS"; font-size: Type.sz(13px); color: root.midi-present ? Palette.text2 : Palette.amber-ink; }
                 }
                 for d[j] in [-1, 1]: Key {
-                    x: 620px + j * 92px;
+                    x: 684px + j * 92px;
                     y: 8px;
                     width: 86px;
                     height: Shape.floor;
@@ -2395,9 +2654,9 @@ export component App inherits Window {
             }
             SectionLabel {
                 visible: !root.board-shown && root.stab == 0 && root.sel-midi;
-                x: 0;
-                y: 190px;
-                width: 812px;
+                x: 16px;
+                y: 194px;
+                width: 876px;
                 text: "LETS THROUGH";
             }
             for p[i] in [
@@ -2411,20 +2670,20 @@ export component App inherits Window {
                 { name: "LEVEL CC7", f: "volume", on: root.midi-volume },
             ]: Key {
                 visible: !root.board-shown && root.stab == 0 && root.sel-midi;
-                x: i * 102px;
-                y: 210px;
-                width: 96px;
+                x: 16px + i * 110px;
+                y: 216px;
+                width: 104px;
                 height: Shape.floor;
                 on: p.on;
                 tone: Palette.edit;
                 clicked => { root.send("{\"cmd\":\"midi_layer\",\"field\":\"" + p.f + "\",\"delta\":1}"); }
-                Mono { y: 8px; width: parent.width; height: parent.height - 8px; horizontal-alignment: center; vertical-alignment: center; text: p.name; font-size: Type.sz(13px); color: p.on ? Palette.text : Palette.muted; }
+                Mono { y: 4px; width: parent.width; height: parent.height - 4px; horizontal-alignment: center; vertical-alignment: center; text: p.name; font-size: Type.sz(13px); color: p.on ? Palette.text : Palette.muted; }
             }
             SectionLabel {
                 visible: !root.board-shown && root.stab == 0 && root.sel-midi;
-                x: 0;
-                y: 270px;
-                width: 812px;
+                x: 16px;
+                y: 282px;
+                width: 876px;
                 text: "PROGRAM AND BANK";
             }
             for f[i] in [
@@ -2434,10 +2693,10 @@ export component App inherits Window {
                 { name: "BANK LSB", value: root.midi-lsb, field: "lsb" },
             ]: MidiField {
                 visible: !root.board-shown && root.stab == 0 && root.sel-midi;
-                x: i * 206px;
-                y: 290px;
-                width: 194px;
-                height: 160px;
+                x: 16px + i * 221px;
+                y: 306px;
+                width: 213px;
+                height: 168px;
                 number: i + 1;
                 name: f.name;
                 value: f.value;
@@ -2448,9 +2707,9 @@ export component App inherits Window {
             }
             Text {
                 visible: !root.board-shown && root.stab == 0 && root.sel-midi;
-                x: 0;
-                y: 472px;
-                width: 812px;
+                x: 16px;
+                y: 492px;
+                width: 876px;
                 wrap: word-wrap;
                 text: (root.midi-send > 0 ? root.midi-send + " learned " + (root.midi-send == 1 ? "control" : "controls") + ", sent after the program.  " : "")
                     + "LEARN CC, then move a knob on the instrument: the step keeps its value and sends it each time the step comes up. Program, bank and learned values only go out when they change.";
@@ -2458,36 +2717,42 @@ export component App inherits Window {
                 color: Palette.text2;
             }
 
-            // Sections on pads 9-16, laid out as the pads are: 13-16 on top, 9-12 under them.
+            // Sections on pads 9-16 (2 rows x 4 wide chips + active section/page readout).
             Label {
                 visible: !root.board-shown && root.stab == 0 && !root.sel-midi;
-                x: 0;
-                y: 146px;
+                x: 16px;
+                y: 145px;
                 text: "SECTIONS  ·  PADS 9-16" + (root.banks > 1 ? "  ·  BANK " + ["A", "B", "C", "D"][root.bank] + " OF " + root.banks : "");
             }
-            // Only with more than one bank: a lone "A" said nothing (2026-12-09 review).
+            Label {
+                visible: !root.board-shown && root.stab == 0 && !root.sel-midi;
+                x: 420px;
+                y: 145px;
+                width: root.banks > 1 ? 472px - root.banks * 66px : 472px;
+                horizontal-alignment: right;
+                text: root.section-name == "Quick" ? "QUICK" : root.section-name.to-uppercase() + "  ·  PG " + (root.sound-page + 1) + "/" + max(root.sound-pages, 1);
+                color: Palette.tone-ink(root.section-color);
+            }
             for b in root.banks: Key {
                 visible: !root.board-shown && root.stab == 0 && !root.sel-midi && root.banks > 1;
-                x: 812px - (root.banks - b) * 70px;
-                y: 136px;
-                width: 64px;
-                height: 32px;
+                x: 892px - (root.banks - b) * 66px;
+                y: 140px;
+                width: 60px;
+                height: 24px;
                 on: b == root.bank;
                 tone: Palette.edit;
                 clicked => { root.send("{\"cmd\":\"section\",\"index\":" + (b * 8) + "}"); }
-                Mono { width: parent.width; height: parent.height - 6px; horizontal-alignment: center; vertical-alignment: center; text: ["A", "B", "C", "D"][b]; font-size: Type.sz(15px); color: b == root.bank ? Palette.ink : Palette.text2; }
+                Mono { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: ["A", "B", "C", "D"][b]; font-size: Type.sz(14px); color: b == root.bank ? Palette.ink : Palette.text2; }
             }
-            // Unused pads draw nothing: an empty box looked tappable.
             for c[i] in root.sections: Pressable {
                 visible: !root.board-shown && root.stab == 0 && !root.sel-midi && c.index >= 0;
-                x: Math.mod(i, 4) * 204px;
-                y: i < 4 ? 218px : 170px;
-                width: 198px;
+                x: 16px + Math.mod(i, 4) * 221px;
+                y: i < 4 ? 216px : 166px;
+                width: 213px;
                 height: 44px;
                 border-radius: Shape.key;
+                clip: true;
                 enabled: c.index >= 0;
-                // A key with its pad's colour along the left edge; the section on the Q-Links is
-                // lit: its edge glows full and the face lifts, like the pad.
                 background: c.current ? Palette.key-on : Palette.key;
                 border-width: 1px;
                 border-color: c.current ? c.color : Palette.key-edge;
@@ -2506,48 +2771,46 @@ export component App inherits Window {
                     vertical-alignment: center;
                     text: c.name;
                     font-size: Type.sz(17px);
-                    font-weight: c.current ? 700 : 600;
-                    color: c.current ? Palette.text : Palette.text2;
+                    font-weight: c.current ? 800 : 600;
+                    color: c.current ? Palette.ink : Palette.ink2;
                     overflow: elide;
                 }
             }
 
-            // The effects board (2026-12-13, one board everywhere): the rack's units and the
-            // effect plugins as one row of pedals in signal order, then + for another. Tap a
-            // pedal for its knobs (a unit tapped again: its type), its footswitch row bypasses
-            // it. The same board for a sound and for a shared send.
+            // The effects board: units and effect plugins in signal order.
             if root.board-shown: Rectangle {
-                y: 80px;
-                width: 812px;
+                x: 16px;
+                y: 82px;
+                width: 876px;
                 height: 150px;
                 Label {
                     x: 0;
                     y: 0;
-                    width: 600px;
+                    width: 640px;
                     text: root.board-bus >= 0
                         ? "CHAIN  ·  WHAT SOUNDS SEND HERE PLAYS THROUGH THESE, IN ORDER"
                         : "CHAIN  ·  SOUND " + (root.selected + 1) + " PLAYS THROUGH THESE, IN ORDER";
                     overflow: elide;
                 }
                 Label {
-                    x: 600px;
+                    x: 640px;
                     y: 0;
-                    width: 212px;
+                    width: 236px;
                     horizontal-alignment: right;
                     text: root.chain-ms;
                 }
                 Rectangle {
                     y: 22px;
-                    width: 812px;
+                    width: 876px;
                     height: 128px;
-                    property <length> step: min(124px, (812px - 116px) / (root.pedal-board.length + 1));
+                    property <length> step: min(132px, (876px - 116px) / (root.pedal-board.length + 1));
                     border-radius: Shape.key;
                     background: Palette.card;
                     border-width: 1px;
                     border-color: Palette.rule;
                     Label { x: 12px; y: 56px; text: "IN"; color: Palette.text2; }
-                    Rectangle { x: 40px; y: 63px; width: 700px; height: 2px; background: Palette.rule; }
-                    Label { x: 752px; y: 48px; text: root.board-bus >= 0 ? "OUT" : "OUT\n▸ SENDS"; color: Palette.text2; }
+                    Rectangle { x: 40px; y: 63px; width: 764px; height: 2px; background: Palette.rule; }
+                    Label { x: 816px; y: 48px; text: root.board-bus >= 0 ? "OUT" : "OUT\n▸ SENDS"; color: Palette.text2; }
                     for pd[i] in root.pedal-board: PedalTile {
                         x: 44px + i * parent.step;
                         y: 8px;
@@ -2581,51 +2844,51 @@ export component App inherits Window {
                     if root.board-add-plugin || root.board-add-unit: PedalAdd {
                         x: 44px + root.pedal-board.length * parent.step;
                         y: 8px;
-                        width: root.pedal-board.length == 0 ? 300px : parent.step - 8px;
+                        width: root.pedal-board.length == 0 ? 320px : parent.step - 8px;
                         height: 112px;
                         alone: root.pedal-board.length == 0;
                         clicked => { root.confirm-remove = false; root.fx-picker-open = true; }
                     }
                 }
             }
-            // The pedal being edited: what it is, and move it, bypass it, take it out, its
-            // type (a unit) or its own panel (a plugin that has one); x leaves it.
+            // The pedal being edited: 56px tall action bar.
             if root.board-shown && root.pedal-on: Rectangle {
-                y: 236px;
-                width: 812px;
-                height: 48px;
+                x: 16px;
+                y: 238px;
+                width: 876px;
+                height: 56px;
                 property <bool> is-unit: root.pedal-sel.unit >= 0;
                 property <int> n: root.pedal-sel.plugin >= 0 ? root.pedal-sel.plugin : root.fx-unit;
                 Label {
                     x: 0;
                     y: 4px;
-                    width: 250px;
+                    width: 340px;
                     text: (is-unit ? "RACK UNIT " + (root.fx-unit + 1) : "EFFECT " + (root.pedal-sel.plugin + 1)) + (root.pedal-sel.maker != "" ? "  ·  " + root.pedal-sel.maker.to-uppercase() : "");
                     color: Palette.edit;
                     overflow: elide;
                 }
                 Text {
                     x: 0;
-                    y: 20px;
-                    width: 250px;
+                    y: 24px;
+                    width: 340px;
                     text: root.pedal-sel.name;
-                    font-size: Type.sz(20px);
+                    font-size: Type.sz(21px);
                     font-weight: 800;
-                    color: Palette.text;
+                    color: Palette.ink;
                     overflow: elide;
                 }
                 for b[j] in [
-                    { label: "◀", w: 52px, on: false },
-                    { label: "▶", w: 52px, on: false },
-                    { label: root.pedal-sel.on ? "BYPASS" : "TURN ON", w: 104px, on: !root.pedal-sel.on },
-                    { label: root.confirm-remove ? "SURE?" : "REMOVE", w: 96px, on: root.confirm-remove },
+                    { label: "◀", w: 56px, on: false },
+                    { label: "▶", w: 56px, on: false },
+                    { label: root.pedal-sel.on ? "BYPASS" : "TURN ON", w: 108px, on: !root.pedal-sel.on },
+                    { label: root.confirm-remove ? "SURE?" : "REMOVE", w: 102px, on: root.confirm-remove },
                     { label: is-unit ? "TYPE" : "PANEL", w: 96px, on: false },
-                    { label: "✕", w: 52px, on: false },
+                    { label: "✕", w: 56px, on: false },
                 ]: Button {
-                    x: 320px + [0px, 60px, 120px, 232px, 336px, 440px][j];
+                    x: 374px + [0px, 62px, 124px, 238px, 346px, 448px][j];
                     y: 0;
                     width: b.w;
-                    height: 48px;
+                    height: 56px;
                     label: b.label;
                     active: b.on;
                     accent: j == 3 ? Palette.red : Palette.edit;
@@ -2665,12 +2928,12 @@ export component App inherits Window {
                     }
                 }
             }
-            // An effect plugin's sections in one row (pads 9-16 pick them too).
+            // An effect plugin's sections in one row.
             for c[i] in root.sections: Pressable {
                 visible: root.board-shown && root.editing-fx >= 0 && c.index >= 0;
-                x: i * 102px;
-                y: 290px;
-                width: 96px;
+                x: 16px + i * 110px;
+                y: 300px;
+                width: 104px;
                 height: 40px;
                 border-radius: Shape.key;
                 background: c.current ? Palette.key-on : Palette.key;
@@ -2691,20 +2954,13 @@ export component App inherits Window {
                 }
             }
 
-            // The four Q-Links.
-            Label {
-                visible: !root.board-shown && root.stab == 0 && !root.sel-midi;
-                x: 0;
-                y: 270px;
-                text: root.section-name == "Quick" ? "QUICK" : root.section-name.to-uppercase() + "  ·  " + (root.sound-page + 1) + "/" + max(root.sound-pages, 1);
-                color: root.section-color;
-            }
+            // The four Q-Links: tall geometric arc-gauge cards (213x326px).
             for k[i] in root.knobs: Knob {
                 visible: root.board-shown ? root.pedal-on : root.stab == 0 && !root.sel-midi;
-                x: i * 206px;
-                y: root.board-shown && root.editing-fx >= 0 ? 338px : 290px;
-                width: 194px;
-                height: root.editing-fx >= 0 ? 260px : 324px;
+                x: 16px + i * 221px;
+                y: root.board-shown && root.editing-fx >= 0 ? 346px : (root.board-shown ? 302px : 268px);
+                width: 213px;
+                height: root.editing-fx >= 0 ? 256px : (root.board-shown ? 294px : 328px);
                 item: k;
                 plain: root.editing-fx >= 0;
                 number: i + 1;
@@ -2717,92 +2973,108 @@ export component App inherits Window {
                 reset => { root.send("{\"cmd\":\"reset_knob\",\"knob\":" + (i + 1) + "}"); }
             }
 
-            // Morphs: MORPH learns them (pick what moves them, turn what they move to where it
-            // goes at full, DONE); the list shows each with its source, × takes one away. Compact
-            // on purpose: morph is too prominent when it is large (spec).
+            // Stage-safe 56px Morph Bar with dedicated 56x56 delete keys.
             if root.board-shown ? root.chain-shown && root.fx-unit >= 0 : root.stab == 0 && !root.sel-midi: Rectangle {
-                y: 622px;
-                width: 812px;
-                height: 40px;
-                IconButton {
+                x: 16px;
+                y: 602px;
+                width: 876px;
+                height: 56px;
+                Key {
                     x: 0;
-                    width: 112px;
-                    height: 40px;
-                    icon-size: 18px;
-                    icon: "morph";
-                    label: root.morph-learn != "" ? "" : "MORPH";
-                    active: root.morph-learn != "";
-                    accent: Palette.edit;
+                    width: 120px;
+                    height: 56px;
+                    on: root.morph-learn != "";
+                    lamp: true;
+                    tone: Palette.edit;
                     clicked => { root.send(root.morph-learn != "" ? "{\"cmd\":\"morph_learn\",\"source\":\"\"}" : "{\"cmd\":\"morph_learn\",\"source\":\"wheel\"}"); }
+                    Icon {
+                        x: root.morph-learn != "" ? (parent.width - 20px) / 2 : 16px;
+                        y: (parent.height - 20px) / 2 + 1px;
+                        width: 20px;
+                        height: 20px;
+                        name: "morph";
+                        tint: root.morph-learn != "" ? Palette.edit : Palette.ink2;
+                    }
+                    if root.morph-learn == "": Text {
+                        x: 42px;
+                        y: 1px;
+                        width: parent.width - 48px;
+                        height: parent.height;
+                        vertical-alignment: center;
+                        text: "MORPH";
+                        font-family: Type.face;
+                        font-size: Type.sz(14px);
+                        font-weight: 800;
+                        letter-spacing: 0.9px;
+                        color: Palette.ink2;
+                    }
                 }
-                // Learning: which source the edits are for, then DONE.
                 if root.morph-learn != "": Rectangle {
-                    x: 120px;
-                    width: 692px;
-                    height: 40px;
+                    x: 128px;
+                    width: 748px;
+                    height: 56px;
                     for src[j] in [
                         { id: "wheel", label: "WHL" }, { id: "aftertouch", label: "AT" }, { id: "pedal", label: "PED" },
                         { id: "q1", label: "Q1" }, { id: "q2", label: "Q2" }, { id: "q3", label: "Q3" }, { id: "q4", label: "Q4" },
                         { id: "midi", label: "MIDI" },
                     ]: Button {
-                        x: j * 70px;
-                        width: 64px;
-                        height: 40px;
-                        size: 15;
+                        x: j * 78px;
+                        width: 72px;
+                        height: 56px;
+                        size: 16;
                         label: src.label;
                         active: root.morph-learn == src.id;
                         accent: Palette.edit;
                         clicked => { root.send("{\"cmd\":\"morph_learn\",\"source\":\"" + src.id + "\"}"); }
                     }
                     Button {
-                        x: 692px - 112px;
-                        width: 112px;
-                        height: 40px;
-                        size: 15;
+                        x: 748px - 116px;
+                        width: 116px;
+                        height: 56px;
+                        size: 16;
                         label: "DONE";
                         clicked => { root.send("{\"cmd\":\"morph_learn\",\"source\":\"\"}"); }
                     }
                 }
                 if root.morph-learn == "" && root.morphs.length == 0: Label {
-                    x: 124px;
-                    height: 40px;
+                    x: 136px;
+                    height: 56px;
                     vertical-alignment: center;
-                    text: "NO MORPHS";
+                    text: "NO MORPHS  ·  TAP MORPH TO ASSIGN WHEEL / AT / PEDAL";
                 }
                 for m[j] in root.morphs: Rectangle {
-                    visible: root.morph-learn == "" && j < 4;
-                    x: 120px + j * 173px;
-                    width: 167px;
-                    height: 40px;
+                    visible: root.morph-learn == "" && j < 3;
+                    x: 128px + j * 252px;
+                    width: 244px;
+                    height: 56px;
                     border-radius: Shape.key;
+                    clip: true;
                     background: Palette.card;
                     border-width: 1px;
-                    border-color: Palette.border;
+                    border-color: Palette.rule;
                     Mono {
-                        x: 8px;
-                        y: 3px;
-                        width: parent.width - 48px;
+                        x: 10px;
+                        y: 7px;
+                        width: parent.width - 70px;
                         text: m.source + "  " + m.range;
-                        font-size: Type.sz(11px);
+                        font-size: Type.sz(12px);
                         font-weight: 700;
                         color: Palette.edit;
                         overflow: elide;
                     }
                     Text {
-                        x: 8px;
-                        y: 19px;
-                        width: parent.width - 48px;
-                        text: j == 3 && root.morphs.length > 4 ? m.name + "  +" + (root.morphs.length - 4) : m.name;
-                        font-size: Type.sz(14px);
-                        font-weight: 600;
-                        color: Palette.text;
+                        x: 10px;
+                        y: 26px;
+                        width: parent.width - 70px;
+                        text: j == 2 && root.morphs.length > 3 ? m.name + "  +" + (root.morphs.length - 3) : m.name;
+                        font-size: Type.sz(16px);
+                        font-weight: 700;
+                        color: Palette.ink;
                         overflow: elide;
                     }
-                    // A tap opens the MORPHS window on it: nudge its start and end, copy it.
                     Pressable {
-                        width: parent.width - 40px;
-                        height: 40px;
-                        border-radius: Shape.key;
+                        width: parent.width - 56px;
+                        height: 56px;
                         clicked => {
                             root.morph-sel = j;
                             root.morph-copy-all = false;
@@ -2810,40 +3082,42 @@ export component App inherits Window {
                             root.focus-wheel("mto", "{\"cmd\":\"morph_edit\",\"index\":" + m.index + ",\"field\":\"to\",\"delta\":%D}", 0.01);
                         }
                     }
+                    // Dedicated 56x56 delete key.
                     Pressable {
-                        x: parent.width - 40px;
-                        width: 40px;
-                        height: 40px;
-                        border-radius: Shape.key;
+                        x: parent.width - 56px;
+                        width: 56px;
+                        height: 56px;
+                        background: Palette.key;
                         clicked => { root.send("{\"cmd\":\"morph_remove\",\"index\":" + m.index + "}"); }
-                        Icon { x: 12px; y: 12px; width: 16px; height: 16px; name: "close"; tint: Palette.text2; }
+                        Rectangle { x: 0; y: 0; width: 1px; height: parent.height; background: Palette.rule; }
+                        Icon { x: 18px; y: 18px; width: 20px; height: 20px; name: "close"; tint: Palette.ink2; }
                     }
                 }
             }
 
-            // KEYS: where on the keybed it plays, an octave up or down, how loud, and the touch.
+            // KEYS: where on the keybed it plays, octave, level, mute, and touch.
             if root.stab == 1 && root.board-bus < 0: Rectangle {
-                y: 92px;
-                width: 812px;
-                height: 564px;
+                x: 16px;
+                y: 86px;
+                width: 876px;
+                height: 566px;
                 Rectangle {
                     x: 0;
                     y: 0;
-                    width: 812px;
-                    height: 196px;
+                    width: 876px;
+                    height: 198px;
                     border-radius: Shape.key;
                     background: Palette.card;
                     border-width: 1px;
-                    border-color: root.learning ? Palette.edit : Palette.border;
+                    border-color: root.learning ? Palette.edit : Palette.rule;
                     Label {
                         x: 14px;
                         y: 12px;
                         text: root.learning ? "ZONE  ·  PLAY THE LOWEST KEY, THEN THE HIGHEST" : "ZONE  ·  " + root.zone-text;
                         color: root.learning ? Palette.edit : Palette.muted;
                     }
-                    // Where the octave buttons put the keybed, when moved.
                     if root.keybed-text != "": Label {
-                        x: 634px - self.width;
+                        x: 696px - self.width;
                         y: 12px;
                         text: root.keybed-text;
                         color: Palette.amber-ink;
@@ -2851,8 +3125,8 @@ export component App inherits Window {
                     Keys {
                         x: 14px;
                         y: 36px;
-                        width: 620px;
-                        height: 146px;
+                        width: 682px;
+                        height: 148px;
                         from: root.sel-keys.from;
                         to: root.sel-keys.to;
                         count: root.sel-keys.count;
@@ -2864,10 +3138,10 @@ export component App inherits Window {
                         tint: sel-panel.lc;
                     }
                     IconButton {
-                        x: 648px;
+                        x: 710px;
                         y: 36px;
-                        width: 150px;
-                        height: 146px;
+                        width: 152px;
+                        height: 148px;
                         icon-size: 32px;
                         icon: "learn";
                         label: root.learning ? "PLAY 2 KEYS" : "LEARN ZONE";
@@ -2876,36 +3150,38 @@ export component App inherits Window {
                         clicked => { root.send("{\"cmd\":\"learn_zone\"}"); }
                     }
                 }
-                // Transpose and level: a value the wheel turns when tapped, between − and +.
                 for v[j] in [
                     { name: "TRANSPOSE", val: root.transpose-text, id: "transpose", cmd: "{\"cmd\":\"transpose\",\"delta\":%D}", step: 1, d: 12, down: "{\"cmd\":\"transpose\",\"delta\":-12}", up: "{\"cmd\":\"transpose\",\"delta\":12}" },
                     { name: "LEVEL", val: root.level-text, id: "level", cmd: "{\"cmd\":\"level\",\"delta_db\":%D}", step: 0.5, d: 1, down: "{\"cmd\":\"level\",\"delta_db\":-1.0}", up: "{\"cmd\":\"level\",\"delta_db\":1.0}" },
                 ]: Rectangle {
-                    x: j * 342px;
-                    y: 212px;
-                    width: 330px;
+                    x: j * 366px;
+                    y: 214px;
+                    width: 354px;
                     height: 150px;
                     border-radius: Shape.key;
                     background: Palette.card;
                     border-width: root.wheel-focus == v.id ? 2px : 1px;
-                    border-color: root.wheel-focus == v.id ? Palette.edit : Palette.border;
+                    border-color: root.wheel-focus == v.id ? Palette.edit : Palette.rule;
                     Label { x: 14px; y: 12px; text: v.name; }
-                    Button { x: 14px; y: 46px; width: 80px; height: 90px; size: 26; label: "−"; clicked => { root.send(v.down); } }
+                    Button { x: 14px; y: 46px; width: 84px; height: 90px; size: 26; label: "−"; clicked => { root.send(v.down); } }
                     Pressable {
-                        x: 100px;
+                        x: 106px;
                         y: 46px;
-                        width: 130px;
+                        width: 142px;
                         height: 90px;
                         border-radius: Shape.key;
+                        background: Palette.oled-well;
+                        border-width: 1px;
+                        border-color: Palette.key-edge;
                         clicked => { root.focus-wheel(v.id, v.cmd, v.step); }
-                        Mono { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: v.val; font-size: Type.sz(24px); }
+                        Mono { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: v.val; font-size: Type.sz(26px); color: Palette.oled-ink; }
                     }
-                    Button { x: 236px; y: 46px; width: 80px; height: 90px; size: 26; label: "+"; clicked => { root.send(v.up); } }
+                    Button { x: 256px; y: 46px; width: 84px; height: 90px; size: 26; label: "+"; clicked => { root.send(v.up); } }
                 }
                 IconButton {
-                    x: 684px;
-                    y: 212px;
-                    width: 128px;
+                    x: 732px;
+                    y: 214px;
+                    width: 144px;
                     height: 150px;
                     icon-size: 34px;
                     icon: root.layer-mute ? "mute" : "speaker";
@@ -2914,43 +3190,43 @@ export component App inherits Window {
                     accent: Palette.red;
                     clicked => { root.send("{\"cmd\":\"mute\"}"); }
                 }
-                // The touch: curve, velocities, who plays it, pedals and split, on their own page.
                 Pressable {
                     x: 0;
-                    y: 378px;
-                    width: 812px;
+                    y: 380px;
+                    width: 876px;
                     height: 186px;
                     border-radius: Shape.key;
                     background: Palette.card;
                     border-width: 1px;
-                    border-color: Palette.border;
+                    border-color: Palette.rule;
                     clicked => { root.touch-open = true; }
                     Icon { x: 22px; y: 22px; width: 34px; height: 34px; name: "touch"; tint: Palette.edit; }
-                    Text { x: 72px; y: 22px; text: "Touch"; font-size: Type.sz(24px); font-weight: 800; color: Palette.text; }
+                    Text { x: 72px; y: 22px; text: "Touch"; font-size: Type.sz(24px); font-weight: 800; color: Palette.ink; }
                     for f[j] in [
                         { name: "CURVE", val: root.curve == "soft" ? "Soft" : root.curve == "hard" ? "Hard" : "Normal", on: root.curve != "normal" },
                         { name: "VELOCITIES", val: root.vel-lo + " – " + root.vel-hi, on: root.vel-lo > 1 || root.vel-hi < 127 },
                         { name: "PLAYED BY", val: root.played-by, on: root.midi-channel > 0 || root.layer-aux },
                     ]: Rectangle {
-                        x: 22px + j * 250px;
+                        x: 22px + j * 270px;
                         y: 84px;
-                        width: 240px;
+                        width: 260px;
                         height: 80px;
                         Label { x: 0; y: 0; text: f.name; }
-                        Text { x: 0; y: 22px; text: f.val; font-size: Type.sz(26px); font-weight: 700; color: f.on ? Palette.edit : Palette.text; }
+                        Text { x: 0; y: 22px; text: f.val; font-size: Type.sz(26px); font-weight: 700; color: f.on ? Palette.edit : Palette.ink; }
                     }
-                    Text { x: parent.width - 50px; y: 0; height: parent.height; vertical-alignment: center; text: "›"; font-size: Type.sz(40px); color: Palette.text2; }
+                    Text { x: parent.width - 50px; y: 0; height: parent.height; vertical-alignment: center; text: "›"; font-size: Type.sz(40px); color: Palette.ink2; }
                 }
             }
 
-            // ARP: the sound's arp (design "Live OS arpeggiator", 2026-12-09).
+            // ARP tab.
             if root.stab == 3 && root.board-bus < 0: ArpTab {
-                y: 92px;
-                width: 812px;
-                height: 564px;
+                x: 16px;
+                y: 86px;
+                width: 876px;
+                height: 566px;
                 has: root.arp-has;
                 on: root.arp-on;
-                accent: parent.lc;
+                accent: sel-panel.lc;
                 sound: root.plugin-name;
                 mode: root.arp-mode;
                 rate: root.arp-rate;
@@ -2975,18 +3251,18 @@ export component App inherits Window {
                 send(m) => { root.send(m); }
             }
 
-            // The board with no pedal edited: under it, the sound's sends to the step's shared
-            // FX (reverb, delay, sends 3 and 4).
+            // Sends faders under the pedalboard when no pedal is selected.
             if root.board-shown && root.board-bus < 0 && !root.pedal-on: Rectangle {
-                y: 236px;
-                width: 812px;
-                height: 428px;
+                x: 16px;
+                y: 240px;
+                width: 876px;
+                height: 416px;
                 Label { x: 0; y: 6px; text: "SENDS  ·  HOW MUCH OF THIS SOUND GOES TO THE STEP'S SHARED FX"; }
                 for f[i] in root.sends: SendFader {
-                    x: i * 205px;
+                    x: i * 221px;
                     y: 30px;
-                    width: 197px;
-                    height: 352px;
+                    width: 213px;
+                    height: 368px;
                     visible: i < 4;
                     name: i == 0 ? "Reverb" : i == 1 ? "Delay" : "Send " + (i + 1);
                     icon: i == 0 ? "fx-reverb" : i == 1 ? "fx-delay" : "fx";
@@ -2999,16 +3275,17 @@ export component App inherits Window {
                     set(v) => { root.send("{\"cmd\":\"set_send\",\"unit\":" + i + ",\"value\":" + v + "}"); }
                 }
             }
-            // A shared send's board with no pedal edited: its return level.
+            // Shared send return level.
             if root.board-bus >= 0 && !root.pedal-on && root.board-bus < root.buses.length: Rectangle {
-                y: 236px;
-                width: 812px;
-                height: 428px;
+                x: 16px;
+                y: 240px;
+                width: 876px;
+                height: 416px;
                 Label { x: 0; y: 6px; text: "RETURN  ·  HOW LOUD THIS SEND COMES BACK INTO THE MIX"; }
                 FxRow {
                     x: 0;
                     y: 30px;
-                    width: 400px;
+                    width: 420px;
                     name: "LEVEL";
                     value: (root.buses[root.board-bus].return-db > 0 ? "+" : "") + round(root.buses[root.board-bus].return-db * 10) / 10 + " dB";
                     tint: root.board-bus == 0 ? Palette.fx-rack1 : Palette.fx-rack2;
@@ -3018,26 +3295,25 @@ export component App inherits Window {
                 }
                 Text {
                     x: 0;
-                    y: 150px;
-                    width: 760px;
+                    y: 146px;
+                    width: 800px;
                     wrap: word-wrap;
                     text: "Each sound's Send " + (root.board-bus + 3) + " fader (Sound > FX) sets how much of it plays through this chain. Tap a pedal to set it.";
                     font-size: Type.sz(18px);
-                    color: Palette.text2;
+                    color: Palette.ink2;
                 }
             }
         }
         if root.layers.length == 0: Rectangle {
-            x: 444px;
+            x: 372px;
             y: 0;
-            width: 812px;
+            width: 908px;
             height: 664px;
-            // An empty step starts from a saved preset or a plugin (2026-12-08).
-            Label { x: 24px; y: 150px; text: "STEP " + root.step-no + "  ·  NO SOUNDS YET"; }
+            Label { x: 40px; y: 150px; text: "STEP " + root.step-no + "  ·  NO SOUNDS YET"; }
             Pressable {
-                x: 24px;
+                x: 40px;
                 y: 176px;
-                width: 372px;
+                width: 404px;
                 height: 260px;
                 border-radius: Shape.key;
                 background: Palette.amber-soft;
@@ -3049,9 +3325,9 @@ export component App inherits Window {
                 Text { y: 192px; width: parent.width; horizontal-alignment: center; text: root.step-presets-n + " saved steps"; font-size: Type.sz(17px); color: Palette.text2; }
             }
             Pressable {
-                x: 416px;
+                x: 464px;
                 y: 176px;
-                width: 372px;
+                width: 404px;
                 height: 260px;
                 border-radius: Shape.key;
                 background: Palette.card;
@@ -3968,6 +4244,18 @@ export component App inherits Window {
                 active: root.limiter-on;
                 accent: root.limiter-on ? Palette.green : Palette.red;
                 clicked => { root.send("{\"cmd\":\"limiter\"}"); }
+            }
+            // The output boost: louder main out with the knob at max; the limiter still holds -1 dBFS.
+            Label { x: 332px; y: 370px; text: "OUTPUT BOOST"; }
+            Button {
+                x: 332px;
+                y: 390px;
+                width: 296px;
+                height: 56px;
+                label: root.boost-db > 0 ? "+" + root.boost-db + " dB" : "Off";
+                active: root.boost-db > 0;
+                accent: Palette.amber;
+                clicked => { root.send("{\"cmd\":\"boost\"}"); }
             }
             Rectangle { x: 664px; y: 120px; width: 1px; height: 516px; background: Palette.border; }
             // One row per subpage, with what it holds now. MIDI devices opens the Rig page.
@@ -5767,75 +6055,79 @@ export component App inherits Window {
         y: 72px;
         width: parent.width;
         height: 664px;
-        background: Palette.bg;
+        background: Palette.surface;
         TouchArea { mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none; }
-        // The step's FX: its reverb, delay and racks, which its sounds send to. A step starts
-        // with all of them off. Ours (2026-12-08).
-        Label { x: 24px; y: 18px; text: "FX  ·  THIS STEP"; color: Palette.edit; }
-        Text { x: 24px; y: 36px; width: 760px; text: root.cur-name; font-size: Type.sz(30px); font-weight: 800; color: Palette.text; overflow: elide; }
-        IconButton {
-            x: 900px;
-            y: 14px;
-            width: 200px;
-            height: 56px;
-            icon: "share";
-            label: "WHOLE SONG";
-            clicked => { root.send("{\"cmd\":\"fx_to_song\"}"); }
-        }
-        Button {
-            x: 1116px;
-            y: 14px;
-            width: 140px;
-            height: 56px;
-            label: "Done";
-            clicked => { root.fx-open = false; root.focus-wheel("", "", 0); }
+        // Flush 64px FX header bar.
+        Rectangle {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: 64px;
+            background: Palette.bar;
+            Rectangle { x: 0; y: 63px; width: parent.width; height: 1px; background: Palette.key-edge; }
+            Label { x: 16px; y: 8px; text: "FX  ·  THIS STEP"; color: Palette.edit; }
+            Text { x: 16px; y: 26px; width: 760px; text: root.cur-name; font-size: Type.sz(28px); font-weight: 800; color: Palette.ink; overflow: elide; }
+            IconButton {
+                x: 912px;
+                y: 4px;
+                width: 204px;
+                height: 56px;
+                icon: "share";
+                label: "WHOLE SONG";
+                clicked => { root.send("{\"cmd\":\"fx_to_song\"}"); }
+            }
+            Button {
+                x: 1124px;
+                y: 4px;
+                width: 140px;
+                height: 56px;
+                label: "Done";
+                clicked => { root.fx-open = false; root.focus-wheel("", "", 0); }
+            }
         }
         for u[i] in [
             { name: "Reverb", icon: "fx-reverb", tint: Palette.fx-reverb, on: root.reverb-on },
             { name: "Delay", icon: "fx-delay", tint: Palette.fx-delay, on: root.delay-on },
         ]: Rectangle {
-            x: 24px + i * 310px;
-            y: 92px;
-            width: 302px;
-            height: 556px;
+            x: 16px + i * 314px;
+            y: 76px;
+            width: 306px;
+            height: 576px;
             border-radius: Shape.key;
+            clip: true;
             background: Palette.card;
             border-width: 1px;
             border-color: u.on ? u.tint : Palette.rule;
-            Icon { x: 20px; y: 22px; width: 34px; height: 34px; stroke: 2.4px; name: u.icon; tint: u.on ? u.tint : Palette.muted; }
-            Text { x: 66px; y: 22px; height: 34px; vertical-alignment: center; text: u.name; font-size: Type.sz(24px); font-weight: 800; color: u.on ? Palette.text : Palette.text2; }
-            // On or off for this step: a lit tile, as every other on/off (2026-12-09 review: this was
-            // the one phone-style switch).
-            Pressable {
-                x: parent.width - 100px;
-                y: 14px;
+            Rectangle {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: 4px;
+                background: u.on ? u.tint : Palette.lamp-off;
+            }
+            Icon { x: 16px; y: 22px; width: 30px; height: 30px; name: u.icon; tint: u.on ? u.tint : Palette.muted; }
+            Text { x: 56px; y: 20px; height: 34px; vertical-alignment: center; text: u.name; font-size: Type.sz(24px); font-weight: 800; color: u.on ? Palette.ink : Palette.ink2; }
+            Key {
+                x: parent.width - 98px;
+                y: 12px;
                 width: 84px;
-                height: 52px;
-                border-radius: Shape.key;
-                background: u.on ? Palette.key-on : Palette.key;
-                border-width: u.on ? 2px : 1px;
-                border-color: u.on ? u.tint : Palette.key-edge;
+                height: 56px;
+                on: u.on;
+                lamp: true;
+                tone: u.tint;
                 clicked => { root.send("{\"cmd\":\"fx\",\"unit\":" + i + ",\"param\":\"on\",\"delta\":0}"); }
-                Rectangle {
-                    x: 12px;
-                    y: (parent.height - 8px) / 2;
-                    width: 8px;
-                    height: 8px;
-                    border-radius: 4px;
-                    background: u.on ? u.tint : Palette.past;
-                }
                 Mono {
-                    x: 26px;
-                    width: parent.width - 32px;
+                    y: 2px;
+                    width: parent.width;
                     height: parent.height;
                     vertical-alignment: center;
                     horizontal-alignment: center;
                     text: u.on ? "ON" : "OFF";
                     font-size: Type.sz(17px);
-                    color: u.on ? Palette.text : Palette.text2;
+                    color: u.on ? u.tint : Palette.ink2;
                 }
             }
-            if i == 1: Label { x: 20px; y: 66px; text: round(root.delay-ms) + " MS  ·  SONG TEMPO"; color: u.on ? u.tint : Palette.muted; }
+            if i == 1: Label { x: 16px; y: 66px; text: round(root.delay-ms) + " MS  ·  SONG TEMPO"; color: u.on ? u.tint : Palette.muted; }
             for r[j] in (i == 0 ? [
                 { name: "LEVEL", val: (root.reverb-db > 0 ? "+" : "") + round(root.reverb-db) + " dB", p: "level" },
                 { name: "DECAY", val: round(root.reverb-decay * 100) + " %", p: "decay" },
@@ -5844,9 +6136,9 @@ export component App inherits Window {
                 { name: "TIME", val: root.delay-note, p: "time" },
                 { name: "REPEATS", val: round(root.delay-feedback * 100) + " %", p: "feedback" },
             ]): FxRow {
-                x: 20px;
-                y: 100px + j * 104px;
-                width: parent.width - 40px;
+                x: 16px;
+                y: 96px + j * 98px;
+                width: parent.width - 32px;
                 name: r.name;
                 value: r.val;
                 tint: u.tint;
@@ -5855,25 +6147,31 @@ export component App inherits Window {
                 step(d) => { root.send("{\"cmd\":\"fx\",\"unit\":" + i + ",\"param\":\"" + r.p + "\",\"delta\":" + d + "}"); }
             }
         }
-        // Sends 3 and 4: each a chain of effect plugins (and the rack's units where the rack
-        // plugin is installed), shared by every sound of the step. Ours (2026-12-13).
         for b[i] in root.buses: Rectangle {
-            x: 24px + (2 + i) * 310px;
-            y: 92px;
-            width: 302px;
-            height: 556px;
+            x: 16px + (2 + i) * 314px;
+            y: 76px;
+            width: 306px;
+            height: 576px;
             visible: i < 2;
             property <color> tint: i == 0 ? Palette.fx-rack1 : Palette.fx-rack2;
             border-radius: Shape.key;
+            clip: true;
             background: Palette.card;
             border-width: 1px;
             border-color: b.live ? tint : Palette.rule;
-            Icon { x: 20px; y: 22px; width: 34px; height: 34px; stroke: 2.4px; name: "fx"; tint: b.live ? tint : Palette.muted; }
-            Text { x: 66px; y: 22px; height: 34px; vertical-alignment: center; text: "Send " + (i + 3); font-size: Type.sz(24px); font-weight: 800; color: b.live ? Palette.text : Palette.text2; }
-            Label { x: 20px; y: 66px; width: parent.width - 40px; text: b.live ? "SHARED  ·  " + b.pedals.length + (b.pedals.length == 1 ? " EFFECT" : " EFFECTS") : "SHARED  ·  EMPTY"; color: b.live ? tint : Palette.muted; overflow: elide; }
+            Rectangle {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: 4px;
+                background: b.live ? tint : Palette.lamp-off;
+            }
+            Icon { x: 16px; y: 22px; width: 30px; height: 30px; name: "fx"; tint: b.live ? tint : Palette.muted; }
+            Text { x: 56px; y: 20px; height: 34px; vertical-alignment: center; text: "Send " + (i + 3); font-size: Type.sz(24px); font-weight: 800; color: b.live ? Palette.ink : Palette.ink2; }
+            Label { x: 16px; y: 66px; width: parent.width - 32px; text: b.live ? "SHARED  ·  " + b.pedals.length + (b.pedals.length == 1 ? " EFFECT" : " EFFECTS") : "SHARED  ·  EMPTY"; color: b.live ? tint : Palette.muted; overflow: elide; }
             for p[k] in b.pedals: PedalRow {
                 x: 12px;
-                y: 96px + k * 58px;
+                y: 94px + k * 58px;
                 width: parent.width - 24px;
                 height: 52px;
                 visible: k < 5;
@@ -5886,9 +6184,9 @@ export component App inherits Window {
             }
             if b.pedals.length < 5: Pressable {
                 x: 12px;
-                y: 96px + b.pedals.length * 58px;
+                y: 94px + b.pedals.length * 58px;
                 width: parent.width - 24px;
-                height: 52px;
+                height: 54px;
                 border-radius: Shape.key;
                 background: Palette.key;
                 border-width: 1px;
@@ -5898,13 +6196,13 @@ export component App inherits Window {
                     root.send("{\"cmd\":\"edit_bus\",\"bus\":" + i + "}");
                     root.fx-picker-open = true;
                 }
-                Icon { x: 16px; y: 14px; width: 24px; height: 24px; name: "plus"; tint: Palette.edit; }
-                Text { x: 50px; height: parent.height; vertical-alignment: center; text: "Add an effect"; font-size: Type.sz(18px); font-weight: 700; color: Palette.text2; }
+                Icon { x: 16px; y: 15px; width: 24px; height: 24px; name: "plus"; tint: Palette.edit; }
+                Text { x: 50px; height: parent.height; vertical-alignment: center; text: "Add an effect"; font-size: Type.sz(18px); font-weight: 700; color: Palette.ink2; }
             }
             FxRow {
-                x: 20px;
-                y: 386px;
-                width: parent.width - 40px;
+                x: 16px;
+                y: 404px;
+                width: parent.width - 32px;
                 name: "RETURN";
                 value: (b.return-db > 0 ? "+" : "") + round(b.return-db * 10) / 10 + " dB";
                 tint: tint;
@@ -5914,13 +6212,14 @@ export component App inherits Window {
             }
             IconButton {
                 x: 12px;
-                y: parent.height - 70px;
+                y: parent.height - 68px;
                 width: parent.width - 24px;
-                height: 60px;
+                height: 58px;
                 icon: "next";
                 label: "OPEN BOARD";
                 active: true;
                 accent: tint;
+                tint: tint;
                 clicked => { root.fx-open = false; root.send("{\"cmd\":\"edit_bus\",\"bus\":" + i + "}"); }
             }
         }
@@ -6059,8 +6358,8 @@ export component App inherits Window {
     }
 
     // ---------------------------------------------------------------- footer
-    // Ours (2026-12-08): the pages as icons with their printed label, and the Mixer at the right
-    // hand. Panic and the main out sit in the top bar (2026-12-09); Sync on the Setlist page.
+    // Ours (2026-12-16, Concept A v2): flat matte anodized chrome bar with custom 2-layer icons,
+    // crisp 12px legends, and sharp 3px top LED strips.
     Rectangle {
         x: 0;
         y: 736px;
@@ -6070,7 +6369,7 @@ export component App inherits Window {
         Rectangle {
             height: 1px;
             y: 0;
-            background: Palette.border;
+            background: Palette.rule;
         }
         if !root.simple: IconButton {
             x: 24px;
@@ -6079,8 +6378,9 @@ export component App inherits Window {
             height: 56px;
             icon: "perform";
             label: "PERFORM";
-            accent: Palette.nav;
-            active: root.page == 0 && !root.pedals-open && !root.fx-open;
+            accent: Palette.now;
+            active: root.page == 0 && !root.pedals-open && !root.fx-open && !root.mixer-open && !root.samples-open;
+            tint: self.active ? Palette.now : Palette.ink2;
             clicked => { root.close-all(); root.page = 0; }
         }
         if !root.simple: IconButton {
@@ -6090,8 +6390,9 @@ export component App inherits Window {
             height: 56px;
             icon: "sound";
             label: "SOUND";
-            accent: Palette.nav;
-            active: root.page == 2 && !root.pedals-open && !root.fx-open;
+            accent: Palette.now;
+            active: root.page == 2 && !root.pedals-open && !root.fx-open && !root.mixer-open && !root.samples-open;
+            tint: self.active ? Palette.now : Palette.ink2;
             clicked => { root.close-all(); root.page = 2; }
         }
         if !root.simple: IconButton {
@@ -6101,8 +6402,9 @@ export component App inherits Window {
             height: 56px;
             icon: "fx";
             label: "FX";
-            accent: Palette.nav;
+            accent: Palette.now;
             active: root.fx-open;
+            tint: self.active ? Palette.now : Palette.ink2;
             clicked => { if (root.fx-open) { root.close-all(); } else { root.close-all(); root.fx-open = true; } }
         }
         // Samples: import, chop, clean and send to pads (docs/samples.md).
@@ -6113,12 +6415,14 @@ export component App inherits Window {
             height: 56px;
             icon: "wave";
             label: "SAMPLES";
+            accent: Palette.now;
             active: root.samples-open;
+            tint: self.active ? Palette.now : Palette.ink2;
             clicked => { if (root.samples-open) { root.close-all(); } else { root.close-all(); root.samples-open = true; } }
         }
         // Simple mode: Play and its Notes view, Songs; Settings and FULL at the right hand.
         for b[i] in [
-            { icon: "perform", label: "PLAY", on: root.page == 0 && !root.notes && !root.pedals-open },
+            { icon: "play", label: "PLAY", on: root.page == 0 && !root.notes && !root.pedals-open },
             { icon: "note", label: "NOTES", on: root.page == 0 && root.notes && !root.pedals-open },
             { icon: "setlist", label: "SONGS", on: root.page == 1 && !root.pedals-open },
         ]: IconButton {
@@ -6129,8 +6433,9 @@ export component App inherits Window {
             visible: root.simple;
             icon: b.icon;
             label: b.label;
-            accent: Palette.nav;
+            accent: Palette.now;
             active: b.on;
+            tint: b.on ? Palette.now : Palette.ink2;
             clicked => {
                 root.close-all();
                 root.page = i == 2 ? 1 : 0;
@@ -6144,9 +6449,9 @@ export component App inherits Window {
             y: 4px;
             width: 96px;
             height: 56px;
-            icon: "grid";
+            icon: "full";
             label: "FULL";
-            accent: Palette.nav;
+            accent: Palette.now;
             clicked => { root.close-all(); root.send("{\"cmd\":\"simple\",\"on\":false}"); }
         }
         Text {
@@ -6156,7 +6461,7 @@ export component App inherits Window {
             vertical-alignment: center;
             horizontal-alignment: right;
             text: root.message;
-            font-size: Type.sz(16px);
+            font-size: Type.sz(15px);
             color: Palette.muted;
             overflow: elide;
         }
@@ -6169,12 +6474,14 @@ export component App inherits Window {
             width: 120px;
             height: 56px;
             border-radius: Shape.key;
-            background: Palette.amber-soft;
-            border-width: 2px;
-            border-color: Palette.orange;
+            clip: true;
+            background: Palette.key-on;
+            border-width: 1px;
+            border-color: Palette.look;
             clicked => { root.close-all(); root.pedals-open = true; }
-            Icon { x: 12px; y: (parent.height - 24px) / 2; width: 24px; height: 24px; name: "keep"; tint: Palette.orange; }
-            Text { x: 42px; height: parent.height; vertical-alignment: center; text: "LOCKED"; font-size: Type.sz(16px); font-weight: 800; color: Palette.orange; }
+            Rectangle { x: 0; y: 0; width: parent.width; height: 3px; background: Palette.look; }
+            Icon { x: 14px; y: (parent.height - 21px) / 2 + 1px; width: 21px; height: 21px; name: "keep"; tint: Palette.look; }
+            Text { x: 42px; height: parent.height; vertical-alignment: center; text: "LOCKED"; font-size: Type.sz(15px); font-weight: 800; color: Palette.look; }
         }
         if root.save-mode == "manual" && root.dirty: Button {
             x: 796px;
@@ -6202,8 +6509,9 @@ export component App inherits Window {
             height: 56px;
             icon: "global";
             label: "SETTINGS";
-            accent: Palette.nav;
+            accent: Palette.now;
             active: root.pedals-open;
+            tint: self.active ? Palette.now : Palette.ink2;
             clicked => { if (root.pedals-open) { root.close-all(); } else { root.close-all(); root.pedals-open = true; } }
         }
         // The Mixer is a sheet over any page, not a page: its button sits apart from the pages
@@ -6215,8 +6523,9 @@ export component App inherits Window {
             height: 56px;
             icon: "mixer";
             label: "MIXER";
-            accent: Palette.nav;
+            accent: Palette.now;
             active: root.mixer-open;
+            tint: self.active ? Palette.now : Palette.ink2;
             clicked => { if (root.mixer-open) { root.close-all(); } else { root.close-all(); root.mixer-open = true; } }
         }
     }
@@ -6562,14 +6871,15 @@ export component App inherits Window {
                 width: 112px;
                 height: 40px;
                 size: 15;
-                label: c.state == 1 ? "Installed" : (c.state == 2 ? "Installing…" : (c.state == 3 ? "Try again" : (c.state == 4 ? "Update" : (c.state == 5 ? "Removing…" : "Install"))));
-                active: c.state == 1 || c.state == 2 || c.state == 5;
+                label: c.state == 1 ? "Installed" : (c.state == 2 ? "Installing…" : (c.state == 3 ? "Try again" : (c.state == 4 ? "Update" : (c.state == 5 ? "Removing…" : (c.state == 6 ? "Queued" : "Install")))));
+                active: c.state == 1 || c.state == 2 || c.state == 5 || c.state == 6;
                 accent: c.state == 3 ? Palette.red : Palette.green;
                 enabled: c.state == 0 || c.state == 3 || c.state == 4;
                 clicked => { root.store-get(c.id); }
             }
         }
-        if root.store-pages > 1: Rectangle {
+        // The bottom bar: pages, search, sort and Update all (2026-12-16, as Open MPC's Plugin Manager).
+        Rectangle {
             x: 24px;
             y: 600px;
             width: 1232px;
@@ -6582,11 +6892,43 @@ export component App inherits Window {
                 clicked => { root.store-turn(-1); }
             }
             Mono {
-                x: 140px;
-                width: 300px;
+                x: 136px;
+                width: 150px;
                 height: 44px;
                 vertical-alignment: center;
-                text: "PAGE " + (root.store-page + 1) + " OF " + root.store-pages;
+                text: root.store-pages > 1 ? "PAGE " + (root.store-page + 1) + " / " + root.store-pages : "";
+            }
+            Button {
+                x: 292px;
+                width: root.store-query == "" ? 300px : 244px;
+                size: 15;
+                label: root.store-query == "" ? "Search" : "“" + root.store-query + "”";
+                active: root.store-query != "";
+                accent: Palette.edit;
+                clicked => { root.store-search-open = true; }
+            }
+            if root.store-query != "": Button {
+                x: 540px;
+                width: 52px;
+                label: "✕";
+                clicked => { root.store-clear(); }
+            }
+            if root.store-tab != 3: Button {
+                x: 604px;
+                width: 220px;
+                size: 15;
+                label: "Sort: " + root.store-sort;
+                accent: Palette.edit;
+                clicked => { root.store-next-sort(); }
+            }
+            if root.store-updates > 0: Button {
+                x: 836px;
+                width: 260px;
+                size: 15;
+                label: "Update all (" + root.store-updates + ")";
+                active: true;
+                accent: Palette.green;
+                clicked => { root.store-update-all(); }
             }
             Button {
                 x: 1112px;
@@ -6594,6 +6936,64 @@ export component App inherits Window {
                 label: "▶";
                 enabled: root.store-page < root.store-pages - 1;
                 clicked => { root.store-turn(1); }
+            }
+        }
+        // Search: words typed on the screen narrow the list as they are typed.
+        if root.store-search-open: Rectangle {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            background: Palette.bg;
+            TouchArea { mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none; }
+            Label { x: 24px; y: 18px; text: "SEARCH THE CATALOG  ·  NAME, MAKER OR WHAT IT DOES"; color: Palette.edit; }
+            Text {
+                x: 24px;
+                y: 36px;
+                width: 900px;
+                text: root.store-status;
+                font-size: Type.sz(22px);
+                font-weight: 700;
+                color: Palette.text;
+                overflow: elide;
+            }
+            Button {
+                x: 1116px;
+                y: 14px;
+                width: 140px;
+                height: 56px;
+                label: "Done";
+                accent: Palette.edit;
+                active: true;
+                clicked => { root.store-search-open = false; }
+            }
+            Rectangle {
+                x: 232px;
+                y: 100px;
+                width: 816px;
+                height: 64px;
+                border-radius: Shape.key;
+                background: Palette.well;
+                border-width: 1px;
+                border-color: Palette.edit;
+                Mono { x: 16px; width: parent.width - 72px; height: parent.height; vertical-alignment: center; text: root.store-query + "▏"; font-size: Type.sz(24px); overflow: elide; }
+                Pressable {
+                    x: parent.width - 56px;
+                    y: 4px;
+                    width: 52px;
+                    height: 56px;
+                    border-radius: Shape.key;
+                    clicked => { root.store-clear(); }
+                    Icon { x: (parent.width - 22px) / 2; y: (parent.height - 22px) / 2; width: 22px; height: 22px; name: "close"; tint: Palette.text2; }
+                }
+            }
+            Keyboard {
+                x: 232px;
+                y: 190px;
+                width: 816px;
+                height: 426px;
+                typed(t) => { root.store-type(t); }
+                erase => { root.store-erase(); }
             }
         }
         // One plugin's details: its screen, what it is, its release notes, and what can be done.
@@ -6738,8 +7138,7 @@ export component App inherits Window {
             }
         }
     }
-    // ---------------------------------------------------------------- Mixer: a sheet over the page, and over a plugin panel or the store (last: on top)
-    // It slides up and back (2026-12-08: it popped in without a clean animation).
+    // ---------------------------------------------------------------- Mixer: full-bleed flush console sheet over the workspace (stops above footer so Panic/pages stay live)
     property <float> sheet: root.mixer-open ? 1 : 0;
     in property <duration> sheet-anim: 200ms; // 0 for screenshots and tests
     animate sheet { duration: root.sheet-anim; easing: ease-out; }
@@ -6747,32 +7146,24 @@ export component App inherits Window {
         x: 0;
         y: 72px;
         width: parent.width;
-        // Not over the footer: Panic stays live while the mixer is up.
-        height: 736px - 72px;
+        height: 664px;
         background: Palette.scrim;
         opacity: root.sheet;
         TouchArea {
             clicked => { root.mixer-open = false; }
         }
     }
-    // It stops above the footer, so Panic and the pages stay one press away (2026-12-09 review).
     if root.sheet > 0: Rectangle {
-        x: 12px;
-        y: 76px + (1 - root.sheet) * (parent.height - 76px);
-        width: parent.width - 24px;
-        height: 736px - 76px - 4px;
+        x: 0px;
+        y: 72px + (1 - root.sheet) * 664px;
+        width: 1280px;
+        height: 664px;
         clip: true;
-        border-radius: Shape.key;
-        background: Palette.bar;
-        border-width: 1px;
-        border-color: Palette.border;
-        drop-shadow-blur: 30px;
-        drop-shadow-color: Palette.shadow;
-        // Taps on the sheet stay on the sheet.
+        background: Palette.surface;
         TouchArea { }
         MixerPage {
-            x: -12px;
-            y: 28px;
+            x: 0px;
+            y: 0px;
             width: 1280px;
             height: 664px;
             strips: root.strips;
@@ -6801,36 +7192,20 @@ export component App inherits Window {
             focus-wheel(id, run, step) => { root.focus-wheel(id, run, step); }
             add-sound => { root.mixer-open = false; root.page = 2; root.picker-replace = false; root.picker-open = true; }
             add-fx => { root.mixer-open = false; root.fx-open = true; }
+            close => { root.mixer-open = false; }
             open-sound(i) => { root.open-plugin(i); }
             open-engine => { root.engine-open = true; }
             scenes: root.scenes;
         }
-        Rectangle {
-            x: (parent.width - 56px) / 2;
-            y: 10px;
-            width: 56px;
-            height: 6px;
-            border-radius: 3px;
-            background: Palette.button-border;
-        }
-        // Pull the sheet down by its top edge, or tap there, to close it.
+        // Pull the console down from the middle of its sub-header to dismiss.
         Swipe {
-            x: 200px;
+            x: 340px;
             y: 0;
-            width: parent.width - 400px;
-            height: 44px;
+            width: 520px;
+            height: 56px;
             direction: 1;
             swiped => { root.mixer-open = false; }
             tapped => { root.mixer-open = false; }
-        }
-        IconButton {
-            x: parent.width - 60px;
-            y: 8px;
-            width: 44px;
-            height: 36px;
-            icon: "down";
-            icon-size: 20px;
-            clicked => { root.mixer-open = false; }
         }
     }
 

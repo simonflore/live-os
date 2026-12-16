@@ -60,6 +60,9 @@ impl Brain {
             }
             // No slot or chain bus left: a send's tail ringing out gives way first.
             let taken: Vec<usize> = self.chain_buses_taken().into_iter().chain(now.iter().flatten().map(|x| x.bus)).chain(had.iter().map(|x| x.bus)).collect();
+            if self.free_slot().is_none() {
+                self.drop_rack_spares(h); // a rack's spare gives way to a sound's effect
+            }
             if (self.free_slot().is_none() || !CHAIN_BUSES.clone().any(|b| !taken.contains(&b))) && !self.bus_tails.is_empty() {
                 let (x, _) = self.bus_tails.remove(0);
                 self.stop_fx_host(x.slot, h, Some(&mut *o));
@@ -73,7 +76,7 @@ impl Brain {
             self.used[r] = true;
             self.assign(h, r, &w.plugin, &w.state);
             h.remember(r, &w.state);
-            o.render(ToRender::Input { slot: r as u8, bus: Some(bus as u8) });
+            self.set_input(r, Some(bus as u8), o);
             o.render(ToRender::Gain { slot: r as u8, gain: 0.0 });
             o.render(ToRender::Sends { slot: r as u8, sends: [0.0; SENDS] });
             now.push(Some(FxHost { slot: r, bus, plugin: w.plugin.clone(), given: w.state.clone() }));
@@ -94,7 +97,7 @@ impl Brain {
             o.render(ToRender::Silence { slot: r as u8 });
             o.render(ToRender::Gain { slot: r as u8, gain: 0.0 });
             o.render(ToRender::Sends { slot: r as u8, sends: [0.0; SENDS] });
-            o.render(ToRender::Input { slot: r as u8, bus: None });
+            self.set_input(r, None, o);
         }
     }
 
@@ -106,7 +109,13 @@ impl Brain {
 
     /// The buses the sounds' own chains and FX plugins take now.
     pub(super) fn chain_buses_taken(&self) -> Vec<usize> {
-        self.inserts.values().map(|&(_, b)| b).chain(self.fx_hosts.values().chain(&self.bus_hosts).flatten().flatten().chain(self.bus_tails.iter().map(|(x, _)| x)).map(|x| x.bus)).collect()
+        self.inserts
+            .values()
+            .map(|&(_, b)| b)
+            .chain(self.fx_hosts.values().chain(&self.bus_hosts).flatten().flatten().chain(self.bus_tails.iter().map(|(x, _)| x)).map(|x| x.bus))
+            .chain(self.rack_tails.iter().map(|t| t.bus))
+            .chain(self.fx_tail.iter().flat_map(|t| [t.reverb_bus, t.delay_bus]).flatten())
+            .collect()
     }
 
     /// Slot `s` runs one of a sound's FX plugins.

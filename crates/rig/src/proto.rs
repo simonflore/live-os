@@ -62,6 +62,8 @@ pub enum Cmd {
     LineLevel { delta_db: f32 },
     /// Turns the master limiter on or off.
     Limiter,
+    /// The output boost to its next step (`engine::volume::BOOSTS_DB`: 0, +6, +12 dB).
+    Boost,
     /// The engine stats sheet opened or closed: while it is open the view carries
     /// `View::engine_stats`, about once a second.
     EngineStats { open: bool },
@@ -919,6 +921,9 @@ pub struct View {
     /// The master limiter, and its deepest gain reduction since the last view (dB, 0 or less).
     #[serde(default)]
     pub limiter: bool,
+    /// The output boost before the master EQ and limiter, dB (0, 6 or 12; Global, saved).
+    #[serde(default)]
+    pub boost_db: f32,
     /// The screen's look, light or dark (Global, saved).
     #[serde(default)]
     pub light: bool,
@@ -1331,6 +1336,15 @@ pub struct HostStat {
     /// Resident memory, and major page faults (reads from storage) in the last minute.
     pub rss_mb: Option<u64>,
     pub faults_minute: u64,
+    /// The audio bus it takes in (a chain's or rack's bus, line in), as the brain last set it.
+    #[serde(default)]
+    pub input: Option<u8>,
+    /// Blocks in the last minute its plugin ran for MIDI, and for audio in alone: a host meant to
+    /// idle (a sound loaded ahead) should show neither.
+    #[serde(default)]
+    pub woke_midi_minute: u64,
+    #[serde(default)]
+    pub woke_input_minute: u64,
 }
 
 fn is_zero_u16(v: &u16) -> bool {

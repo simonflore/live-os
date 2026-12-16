@@ -465,7 +465,7 @@ fn install_reader_with_limit<R: Read + std::io::Seek>(reader: R, e: &Entry, plug
         let mut total: u64 = 0;
         for i in 0..ar.len() {
             let mut f = ar.by_index(i).map_err(|err| format!("broken zip ({err})"))?;
-            let name = f.name().to_string();
+            let name = f.name().map_err(|err| format!("broken zip ({err})"))?.to_string();
             let path = safe(&name).ok_or_else(|| format!("the zip has a path that leaves it: {name}"))?;
             // Below the top folder ("6W6-1.3.1/"), then below the plugin folder.
             let mut parts = path.components();
@@ -748,7 +748,11 @@ mod tests {
             forged[cd + 24..cd + 28].copy_from_slice(&1u32.to_le_bytes());
         }
         let err = install_reader_with_limit(std::io::Cursor::new(&forged), &e, &d, 1024).unwrap_err();
-        assert!(err.contains("2 GB"), "forged header must still fail on actual decompressed bytes: {err}");
+        // zip itself may catch the lie first ("larger than its declared uncompressed size").
+        assert!(
+            err.contains("2 GB") || err.contains("declared uncompressed size"),
+            "forged header must still fail on actual decompressed bytes: {err}"
+        );
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
 
         // Streaming to a file enforces max byte cap and computes matching sha256.

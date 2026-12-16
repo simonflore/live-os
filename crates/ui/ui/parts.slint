@@ -35,6 +35,8 @@ export component PartsTab inherits Rectangle {
     in property <bool> fill;
     in property <bool> vamp;
     property <bool> import-open;
+    // Where the cards, the empty note and the import list start: under the two key rows.
+    property <length> body-y: 136px;
     callback send(string);
 
     // ---- where the song is, PLAY, STOP
@@ -58,8 +60,8 @@ export component PartsTab inherits Rectangle {
             font-size: Type.sz(34px);
         }
     }
-    // Kept clear of the variation keys at x 334 at every text size; at the largest size the
-    // GRID / FREE word drops (the count-in or STARTS ON PLAY already tells which).
+    // Kept clear of PLAY at every text size; at the largest size the GRID / FREE word drops (the
+    // count-in or STARTS ON PLAY already tells which).
     Label {
         x: 146px;
         y: 8px;
@@ -76,10 +78,12 @@ export component PartsTab inherits Rectangle {
         font-weight: 700;
         color: root.playing ? Palette.amber-ink : Palette.text2;
     }
-    // Variations: which parts play (SHIFT + pad 9-12 with TRACK MUTE held keeps them).
+    // Variations: which parts play (SHIFT + pad 9-12 with TRACK MUTE held keeps them). Their own
+    // row under PLAY (2026-12-16): the pane is 728 px wide since Concept A, too narrow for the
+    // count, the variations and PLAY / STOP / IMPORT side by side.
     for v[i] in root.variations: Key {
-        x: 334px + i * 64px;
-        y: 0;
+        x: i * 64px;
+        y: 68px;
         width: 60px;
         height: 60px;
         on: root.variation == i;
@@ -136,9 +140,9 @@ export component PartsTab inherits Rectangle {
     // ---- no parts yet
     if root.lanes.length == 0 && !root.import-open: Rectangle {
         x: 0;
-        y: 68px;
+        y: root.body-y;
         width: root.width;
-        height: min(root.height - 68px, 180px);
+        height: min(root.height - root.body-y, 180px);
         border-radius: Shape.key;
         background: Palette.card;
         border-width: 1px;
@@ -169,13 +173,13 @@ export component PartsTab inherits Rectangle {
 
     // ---- the parts: two columns, or three when two don't fit. Cards are 60 px high, a stage
     // key (2026-12-10: they were 48).
-    property <int> cols: root.lanes.length <= 2 * floor((root.height - 60px) / 66px) ? 2 : 3;
+    property <int> cols: root.lanes.length <= 2 * floor((root.height - root.body-y + 6px) / 66px) ? 2 : 3;
     property <length> card-w: (root.width - (root.cols - 1) * 8px) / root.cols;
     // Where the clip and state start on a card.
     property <length> mid: root.cols == 2 ? 214px : 150px;
     for l[i] in root.lanes: Pressable {
         x: mod(i, root.cols) * (root.card-w + 8px);
-        y: 66px + floor(i / root.cols) * 66px;
+        y: root.body-y + floor(i / root.cols) * 66px;
         width: root.card-w;
         height: 60px;
         visible: !root.import-open;
@@ -260,9 +264,9 @@ export component PartsTab inherits Rectangle {
     // ---- import: the MIDI files found
     if root.import-open: Rectangle {
         x: 0;
-        y: 68px;
+        y: root.body-y;
         width: root.width;
-        height: root.height - 68px;
+        height: root.height - root.body-y;
         border-radius: Shape.key;
         background: Palette.card;
         border-width: 1px;

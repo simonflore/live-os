@@ -3,7 +3,7 @@ lead: Adds an effect at the end of the board: of the sound (on every step that h
 
 ## Effects
 area: 24 172 1232 548
-Every effect plugin in VST2 Plugins on the MPC, after Rack unit when the FX rack plugin is installed. Tap one: it plays at once, and its knobs open. A board takes three plugins at most. More than fit: drag the list or turn the wheel.
+Every effect plugin in VST2 Plugins on the MPC, after Rack unit (Live FX, or the rack plugin your setup names). Tap one: it plays at once, and its knobs open. A board takes three plugins at most. More than fit: drag the list or turn the wheel.
 
 ## Get plugins
 area: 930 94 180 44

@@ -328,6 +328,7 @@ pub fn store_json(st: &Store) -> Value {
                 State::Failed => "failed",
                 State::Update => "update",
                 State::Removing => "removing",
+                State::Queued => "queued",
             };
             json!({
                 "id": e.id, "name": e.name, "author": e.author, "kind": e.kind, "summary": e.summary,

@@ -1,6 +1,6 @@
 # Installing Live OS
 
-Status: 2026-12-12. Holding SHIFT while Live OS starts skips it once (not yet tried on the unit). The Live OS Launcher plugin added (install and start Seen on a Key 37 G2; AUTOSTART start hook Seen at power-on). Before: 2026-12-11. Live OS checks the MPC OS version before it starts. Rewritten for testers who have never used a terminal; updates over Wi-Fi and the Live OS Installer app added; no 15-minute timer on start.
+Status: 2026-12-16. On MPC OS 3.11 and later, a Live OS tile in the mode menu (Akai's Launchers; not yet tried on a unit). Before: 2026-12-12. Holding SHIFT while Live OS starts skips it once (not yet tried on the unit). The Live OS Launcher plugin added (install and start Seen on a Key 37 G2; AUTOSTART start hook Seen at power-on). Before: 2026-12-11. Live OS checks the MPC OS version before it starts. Rewritten for testers who have never used a terminal; updates over Wi-Fi and the Live OS Installer app added; no 15-minute timer on start.
 
 Live OS runs on an MPC Key 37 G2 in place of the normal MPC app. It is copied into the MPC's internal
 storage and runs from memory. Nothing on the MPC is replaced: restart the MPC and the normal MPC app is
@@ -108,7 +108,8 @@ installing only copies files into the MPC's storage.
     ssh root@mpc-key-37.local "sh /storage/mpc-live-os/live/live-start.sh"
 
 The MPC's screen goes dark for a few seconds, then Live OS appears. Basic Keys, the keyboard sound that
-comes with Live OS, is among your instruments from the start. If anything looks wrong, hold SHIFT + MENU
+comes with Live OS, is among your instruments from the start, and Live FX, its FX rack (reverbs, delays,
+chorus, amps, rotary and more), can be used on every sound's FX board and on Send 3 and 4. If anything looks wrong, hold SHIFT + MENU
 for 2 seconds or restart the MPC: the normal MPC app comes back (see below).
 
 You can close the terminal window: Live OS keeps running.
@@ -128,10 +129,22 @@ safe sound (Basic Keys on the keys, nothing else), hold **SHIFT + STOP** for 2 s
 After a restart the MPC opens its normal app. To start Live OS again, turn on Developer mode
 (SHIFT + MENU > Developer) and paste the line from step 5. There is no need to install again.
 
+On MPC OS 3.11 and later there is an easier way: the **Live OS tile** in the MPC's mode menu. The
+installer puts it in the `Launchers` folder of the internal drive. To see it, turn on
+**Preferences > Enhancements > Enable Enhancements** once (the **Launchers** box is ticked already), open
+the mode menu and go to the page after the last page of modes. Pressing **LIVE OS** stops the MPC app,
+without saving, and starts Live OS: save your project first. On an MPC OS that Live OS was not tested on,
+the MPC app keeps running. What happened is in `Launchers/live-os/last-start.log` on the internal drive.
+
 ## Your instruments
 
 Live OS plays the plugins in the MPC's *VST2 Plugins* folder, the same ones the MPC app uses. More are in
 **Get plugins** inside Live OS (it needs Wi-Fi).
+
+To browse the whole Open MPC catalog with search, sorting and Update all, use Open MPC's **Plugin Manager
+App** (open-mpc.github.io, add-ins) in the normal MPC app: it installs into the same *VST2 Plugins* folder, so
+every plugin it installs is in Live OS at its next start. Its web page shares port 8790 with Live OS's, so Live
+OS stops the Plugin Manager's background service when it starts; it comes back with the MPC app.
 
 ## If something goes wrong
 

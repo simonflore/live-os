@@ -1,5 +1,5 @@
 # A rack unit
-lead: One unit of the FX rack plugin on the board: a sound's own units, or a shared send's. Each unit is one of the rack's 52 effect types.
+lead: One unit of the FX rack (Live FX, which comes with Live OS, unless your setup names another) on the board: a sound's own units, or a shared send's. Each unit is one of the rack's 52 effect types.
 
 ## The pedal
 area: 444 308 812 48

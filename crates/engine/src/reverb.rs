@@ -80,6 +80,17 @@ impl Reverb {
         self.damp = 0.5 - 0.3 * d;
     }
 
+    /// Empties its tail: what it held rings no more. No allocation.
+    pub fn clear(&mut self) {
+        for c in self.combs.iter_mut().flatten() {
+            c.buf.fill(0.0);
+            c.store = 0.0;
+        }
+        for a in self.allpasses.iter_mut().flatten() {
+            a.buf.fill(0.0);
+        }
+    }
+
     /// Adds the wet sound of `in_*` (the summed sends) to `out_*`, scaled by `level`.
     pub fn process(&mut self, in_l: &[f32], in_r: &[f32], level: f32, out_l: &mut [f32], out_r: &mut [f32]) {
         let n = in_l.len().min(in_r.len()).min(out_l.len()).min(out_r.len());
@@ -106,6 +117,20 @@ impl Reverb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleared_it_rings_no_more() {
+        let mut r = Reverb::new(44_100.0);
+        let mut x = vec![0.0; 512];
+        x[0] = 1.0;
+        let (mut l, mut rr) = (vec![0.0; 512], vec![0.0; 512]);
+        r.process(&x, &x, 1.0, &mut l, &mut rr);
+        r.clear();
+        let z = vec![0.0; 4096];
+        let (mut l, mut rr) = (vec![0.0; 4096], vec![0.0; 4096]);
+        r.process(&z, &z, 1.0, &mut l, &mut rr);
+        assert!(l.iter().chain(&rr).all(|&v| v == 0.0));
+    }
 
     fn tail(decay: f32) -> (f32, f32) {
         let mut r = Reverb::new(44_100.0);

@@ -310,6 +310,12 @@ impl Brain {
                 }
             }
             Cmd::EngineStats { open } => self.engine_stats_open(open),
+            Cmd::Boost => {
+                self.boost_db = engine::volume::next_boost(self.boost_db);
+                o.render(ToRender::Boost(self.boost_db));
+                self.message = format!("Output boost {}", if self.boost_db > 0.0 { format!("+{} dB", self.boost_db as i32) } else { "off".into() });
+                self.save_global();
+            }
             Cmd::Limiter => {
                 self.limiter = !self.limiter;
                 o.render(ToRender::Limiter(self.limiter));

@@ -3,7 +3,7 @@ lead: The top bar and the footer, the same on every screen.
 
 ## The top bar
 area: 24 8 1110 56
-The song, then its key, tempo and meter in one readout (TAP in amber after a tapped tempo). CHORDS on: the chord held, and a key heard in amber. An orange capsule shows up only when something needs a look: the set (not synced), the engine (DROP, HEAVY, LATE, OFF) or MIDI (MISSING when a sound needs a device that isn't plugged in, K→AUX when the keys play the aux part). OUT shows the main output; LIM in red while the limiter works hard. The ? key opens this help.
+The song, then its key, tempo and meter in one readout (TAP in amber after a tapped tempo). CHORDS on: the chord held, and a key heard in amber. An amber capsule shows up only when something needs a look: the set (not synced), the engine (DROP, HEAVY, LATE, OFF) or MIDI (MISSING when a sound needs a device that isn't plugged in, K→AUX when the keys play the aux part). OUT shows the main output (amber LIM while the limiter works), separated from Panic by the ? help key.
 
 ## Tempo
 area: 810 12 120 48

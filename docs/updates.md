@@ -42,7 +42,7 @@ updates are off", so it is never replaced by a public release.
    `systemd-run --unit=mpc-live-update`, so it outlives the Live OS it stops. The script:
    - stops the `--net` timer and Live OS (`systemctl stop mpc-live`: superd tells lived to save and stop, as
      every stop does; saving by hand, unsaved edits are lost, which is why the confirm sheet names them),
-   - keeps the installed version in `update/previous/` (bin/, the live scripts, VERSION, Basic Keys),
+   - keeps the installed version in `update/previous/` (bin/, the live scripts, VERSION, Basic Keys, Live FX),
    - writes `update/installing`, runs the new package's own `install.sh` (it never touches live.conf, keeps
      report.dsn unless the package carries one, and leaves sounds, setlists, presets, samples, settings and
      the outbox alone),

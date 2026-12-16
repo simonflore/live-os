@@ -64,6 +64,7 @@ mod stats;
 mod harmony;
 mod follow;
 mod gapless;
+mod racktails;
 pub use stats::{RawSlot, RawStats};
 pub use follow::FollowInput;
 pub use remote::Remote;
@@ -141,10 +142,17 @@ pub enum ToRender {
     LineDirect(bool),
     /// The master limiter on or off.
     Limiter(bool),
+    /// The output boost before the master EQ and limiter, dB.
+    Boost(f32),
     /// The master EQ, dB: low, mid, high.
     Eq([f32; 3]),
     /// The FX units: returns as gains, the reverb's decay, the delay's time and feedback.
     Fx { reverb_gain: f32, reverb_decay: f32, delay_gain: f32, delay_ms: f32, delay_feedback: f32 },
+    /// The step's reverb and delay before a change ring out (`racktails::FxTail`). `swap`: the
+    /// units playing become the tail ones with their returns, spare ones take the step (the
+    /// `Fx` that follows). The buses the held sounds send to the tail units on; both None
+    /// without `swap`: the tail is done, off.
+    FxTail { swap: bool, reverb_bus: Option<u8>, delay_bus: Option<u8> },
     /// A slot's sends to the buses, gains: reverb, delay, then the racks.
     Sends { slot: u8, sends: [f32; SENDS] },
     /// A gain on a slot's sound before its level and sends: the expression pedal.
@@ -336,6 +344,9 @@ pub const TIDY_QUIET: Duration = Duration::from_secs(15);
 /// delay) before its host stops. Ours (2026-12-14: send 3/4 tails were cut at a change).
 pub const BUS_TAIL: Duration = Duration::from_secs(12);
 const TIDY_EVERY: Duration = Duration::from_secs(5);
+/// A sound's own chain that does not play the units it was given is given them again after
+/// this long (`check_insert`).
+pub const CHAIN_RECHECK: Duration = Duration::from_secs(5);
 
 /// Seen 2026-12-07: one such host takes about 480 MB with its first program and grows to
 /// about 1 GB as presets are browsed (its sample cache), and the unit has no swap. Since
@@ -498,6 +509,7 @@ pub struct Brain {
     line_in_plugins: Vec<String>,
     line_db: f32,
     limiter: bool,
+    boost_db: f32,
     light: bool,
     text_size: u8,
     /// Scenes in use (`sounds::Global::scenes`).
@@ -596,6 +608,14 @@ pub struct Brain {
     gapless_shared: std::collections::HashSet<String>,
     /// Slots set to no level and no sends by `quiet_idle`, until a step plays them again.
     muted: u64,
+    /// Slots whose host took a new sound (`assign`) and whose audio input nothing has set since:
+    /// `quiet_idle` gives them none. The engine keeps a slot's input across hosts, so a slot that
+    /// was a sound's own chain and then took a sound loaded ahead still took the chain's bus,
+    /// and the audio of a chain playing now kept that host awake. Seen 16 Dec 2026: Fix You's
+    /// organs, loaded ahead, ran at 7 to 10% CPU while Maniac played, instead of about 1%.
+    input_unset: std::cell::Cell<u64>,
+    /// The audio bus each slot takes, as last set (`set_input`): the stats sheet shows it.
+    inputs: std::cell::Cell<[Option<u8>; SLOTS]>,
     /// Each running host's lean size, MB: measured after it starts, before it is browsed.
     rss_base: HashMap<usize, u64>,
     /// What each device held (unshared, MB) when first measured after its host started: a device
@@ -656,6 +676,8 @@ pub struct Brain {
     inserts: HashMap<usize, (usize, usize)>,
     insert_given: HashMap<usize, PluginState>,
     insert_names: HashMap<usize, String>,
+    /// Each chain's host since it was given its units, or last given them again (`check_insert`).
+    insert_at: HashMap<usize, Instant>,
     /// The Sound page edits the selected sound's own chain.
     editing_insert: bool,
     /// The Sound page edits the selected sound's FX plugin at this place (`Layer::fx_plugins`).
@@ -671,6 +693,22 @@ pub struct Brain {
     /// Shared sends' FX plugin hosts the step no longer uses, ringing out their tails until the
     /// time beside each (`BUS_TAIL`), then stopped (`end_tails`).
     bus_tails: Vec<(fxplugins::FxHost, Instant)>,
+    /// Per rack, a spare host holding the next position's units (slot, units), and the old rack
+    /// hosts ringing out with sounds that left (`racktails`).
+    rack_spare: Vec<Option<(usize, PluginState)>>,
+    rack_tails: Vec<racktails::RackTail>,
+    /// The sounds of the step being left, noted at a move (`note_leaving`); empty otherwise.
+    leaving: Vec<racktails::Leaving>,
+    /// Each shared send's return level on the step being left, dB (with `leaving`).
+    leaving_db: Vec<f32>,
+    /// The step's reverb and delay ringing out with sounds that left (`racktails`), and the FX
+    /// units' values as last sent (`render_fx`).
+    fx_tail: Option<racktails::FxTail>,
+    /// The sends of sounds that left and feed tails: slot -> (last stage, sends).
+    left_sends: HashMap<usize, (usize, [f32; SENDS])>,
+    /// When the last move was: a rack's spare starts only once it has settled (`ready_racks`).
+    moved_at: Option<Instant>,
+    fx_sent: std::cell::Cell<Option<racktails::FxSent>>,
     /// The FX rack plugin's unit types (`fxunits::TYPES`, 0 Off) on each rack or own-chain slot,
     /// as last read, for the boards.
     unit_kinds: HashMap<usize, Vec<usize>>,
@@ -796,7 +834,7 @@ impl Brain {
     pub fn new(paths: Paths, set: Set, pos: Position) -> Brain {
         let (devtab, devtab_unreadable) = match DeviceTable::load(paths.sounds.parent().unwrap_or(Path::new("."))) {
             Ok(t) => (t, None),
-            Err(e) => (DeviceTable::default(), Some(e)),
+            Err(e) => (DeviceTable::default().with_default_rack(), Some(e)),
         };
         let plugins = offer(&devtab, list_plugins(&paths.plugins));
         let effects = effects_of(&devtab, &paths.plugins);
@@ -846,6 +884,7 @@ impl Brain {
             line_in_plugins,
             line_db: global.line_db,
             limiter: global.limiter,
+            boost_db: engine::volume::boost_step(global.boost_db),
             light: global.light,
             text_size: global.text_size.min(2),
             scenes: global.scenes,
@@ -901,6 +940,8 @@ impl Brain {
             revived_at: HashMap::new(),
             gapless_shared: Default::default(),
             muted: 0,
+            input_unset: Default::default(),
+            inputs: std::cell::Cell::new([None; SLOTS]),
             rss_base: HashMap::new(),
             device_base: HashMap::new(),
             readying: false,
@@ -931,12 +972,21 @@ impl Brain {
             inserts: HashMap::new(),
             insert_given: HashMap::new(),
             insert_names: HashMap::new(),
+            insert_at: HashMap::new(),
             editing_insert: false,
             editing_fx: None,
             fx_hosts: HashMap::new(),
             fx_bus: None,
             bus_hosts: Vec::new(),
             bus_tails: Vec::new(),
+            rack_spare: Vec::new(),
+            rack_tails: Vec::new(),
+            leaving: Vec::new(),
+            leaving_db: Vec::new(),
+            fx_tail: None,
+            left_sends: HashMap::new(),
+            moved_at: None,
+            fx_sent: Default::default(),
             unit_kinds: HashMap::new(),
             device_owner: HashMap::new(),
             device_dirty: std::collections::HashSet::new(),
@@ -1033,6 +1083,7 @@ impl Brain {
         self.read_library();
         o.render(ToRender::LineGain(db_to_gain(self.line_db)));
         o.render(ToRender::Limiter(self.limiter));
+        o.render(ToRender::Boost(self.boost_db));
         o.render(ToRender::Eq(self.eq));
         o.render(ToRender::KeybedOctave(self.keybed_oct));
         self.tell_port_roles(o);
@@ -1070,6 +1121,21 @@ impl Brain {
         }
     }
 
+    /// Sets the audio slot `s` takes (None: none).
+    pub(super) fn set_input(&self, s: usize, bus: Option<u8>, o: &mut dyn Out) {
+        self.input_unset.set(self.input_unset.get() & !(1u64 << s));
+        self.note_input(s, bus);
+        o.render(ToRender::Input { slot: s as u8, bus });
+    }
+
+    fn note_input(&self, s: usize, bus: Option<u8>) {
+        let mut all = self.inputs.get();
+        if let Some(x) = all.get_mut(s) {
+            *x = bus;
+        }
+        self.inputs.set(all);
+    }
+
     /// The level and sends of the sound on slot `s`: straight to the mix, or, with its own
     /// chain, all of it into the chain, whose output then has the level's sends.
     fn route(&self, s: usize, layer: &Layer, o: &mut dyn Out) {
@@ -1082,7 +1148,7 @@ impl Brain {
         // when none of the racks it sends to runs, instead of going silent.
         let racks_only = layer.racks_only && layer.rack_sends.iter().enumerate().any(|(r, &g)| g > 0.0 && self.bus_live(r));
         o.render(ToRender::Trim { slot: s as u8, gain: layer.expression_gain(self.expression) });
-        o.render(ToRender::Input { slot: s as u8, bus: self.audio_bus(layer) });
+        self.set_input(s, self.audio_bus(layer), o);
         // The stages after the sound, each taking the one before as its audio in: its own chain
         // (a rack), then its FX plugins that are on. (slot, the bus it takes.)
         let mut stages: Vec<(usize, usize)> = Vec::new();
@@ -1250,6 +1316,8 @@ impl Brain {
         let song_changed = p.song != self.pos.song;
         let cut = song_changed && p != self.pos && !self.gapless_between(self.pos.song, p.song);
         if p != self.pos {
+            self.note_leaving(); // a rack that changes keeps those still ringing (`swap_rack`)
+            self.moved_at = Some(Instant::now());
             self.scene_ii = false;
             self.solo.clear();
             self.browse = None;
@@ -1284,16 +1352,20 @@ impl Brain {
         }
         if cut {
             self.cut_held(o); // Gapless off: the notes held end before the new sound plays
+        } else if song_changed {
+            self.cut_shared_held(o); // a device shared for want of memory: the same, for it alone
         }
         if song_changed {
             self.selected = 0;
         }
         self.apply(h, o);
+        self.leaving.clear();
         if here_held {
             self.hold_around(p, &keep, h, o);
         }
         self.quiet_idle(o, Instant::now()); // what was just loaded ahead is not heard
         self.ready_ahead(h, Instant::now());
+        self.ready_racks(h, Instant::now());
         self.rank_hosts(h);
     }
 
@@ -1309,20 +1381,27 @@ impl Brain {
     }
 
     /// The current step's slots and their own chains.
+    /// The slots after sound `s`: its own chain and its FX plugins.
+    fn stages_mask(&self, s: usize) -> u64 {
+        let mut m = self.inserts.get(&s).map_or(0, |&(r, _)| 1u64 << r);
+        for x in self.fx_hosts.get(&s).into_iter().flatten().flatten() {
+            m |= 1 << x.slot;
+        }
+        m
+    }
+
     fn playing_mask(&self) -> u64 {
         let mut m = self.current_mask;
         for s in 0..SLOTS {
             if self.current_mask & (1 << s) != 0 {
-                if let Some(&(r, _)) = self.inserts.get(&s) {
-                    m |= 1 << r;
-                }
-                for x in self.fx_hosts.get(&s).into_iter().flatten().flatten() {
-                    m |= 1 << x.slot;
-                }
+                m |= self.stages_mask(s);
             }
         }
         for x in self.bus_hosts.iter().flatten().flatten().chain(self.bus_tails.iter().map(|(x, _)| x)) {
             m |= 1 << x.slot;
+        }
+        for t in &self.rack_tails {
+            m |= 1 << t.slot;
         }
         m
     }
@@ -1330,6 +1409,7 @@ impl Brain {
     /// Takes every sound the step does not play off the mix now, tails included (PANIC, ERASE).
     pub(super) fn quiet_left(&mut self, o: &mut dyn Out) {
         self.keys_held = 0; // the panic let every key go
+        self.quiet_rack_tails(o);
         // Send tails too: silent now, stopped at the next `end_tails`.
         let at = Instant::now();
         for (x, until) in &mut self.bus_tails {
@@ -1354,9 +1434,33 @@ impl Brain {
     /// Shallow; seen on the unit: about -75 dB out with nothing on the step). Called often.
     pub fn quiet_idle(&mut self, o: &mut dyn Out, now: Instant) {
         let keep = self.playing_mask();
+        // A new sound no step routes yet takes no audio in (the step's own were routed; racks,
+        // chains and FX plugins set theirs as they start).
+        let unset = self.input_unset.take();
+        // A rack's spare is no effect yet: silent, with no input, until it takes the rack's place.
+        let spare = |s: usize| self.rack_spare.iter().flatten().any(|(x, _)| *x == s);
+        let effect = |s: usize| (self.is_rack(s) && !spare(s)) || self.is_insert(s) || self.is_bus_host(s) || self.is_fx_host(s);
+        for s in (0..SLOTS).filter(|&s| unset & (1 << s) != 0 && keep & (1 << s) == 0 && self.used[s] && !effect(s)) {
+            self.note_input(s, None);
+            o.render(ToRender::Input { slot: s as u8, bus: None });
+            if spare(s) {
+                o.render(ToRender::Gain { slot: s as u8, gain: 0.0 });
+                o.render(ToRender::Sends { slot: s as u8, sends: [0.0; SENDS] });
+            }
+        }
+        // A sound's own chain and FX plugins come after it: they stay while it rings (seen
+        // 16 Dec 2026: held notes over a change stopped when their chain was muted).
+        let ringing = |s: usize| self.keys_held & 1 << s != 0 || self.heard_at.get(&s).is_some_and(|t| now.saturating_duration_since(*t) < TIDY_QUIET);
+        let mut after = 0u64;
+        for s in (0..SLOTS).filter(|&s| ringing(s)) {
+            after |= self.stages_mask(s);
+        }
         for s in 0..SLOTS {
             let bit = 1u64 << s;
             if keep & bit != 0 || self.muted & bit != 0 || !self.used[s] || self.is_rack(s) || self.is_bus_host(s) {
+                continue;
+            }
+            if after & bit != 0 {
                 continue;
             }
             if self.keys_held & bit != 0 {
@@ -1515,7 +1619,7 @@ impl Brain {
 
     /// Starts the layer's plugin on a slot of its own.
     fn start_slot(&mut self, l: &Layer, h: &mut dyn Hosts) -> Option<usize> {
-        let Some(s) = self.free_slot() else {
+        let Some(s) = self.slot_for_sound(h) else {
             self.message = format!("No free slot for {}: too many sounds held ready", l.name);
             return None;
         };
@@ -1627,11 +1731,12 @@ impl Brain {
         }
         let out_mask = self.apply_midi(o);
         o.render(ToRender::Current(self.keyed(mask) | out_mask));
-        o.render(ToRender::UsbStrips(self.usb_strips()));
-        self.give_racks(h);
+        self.give_racks(h, o);
         self.give_bus_plugins(h, o);
+        o.render(ToRender::UsbStrips(self.usb_strips())); // after the racks: one may have swapped
         // A step's sounds start from where the wheel, the pedal and its Q-Links are now.
         self.apply_morphs_of(true, h);
+        self.swap_fx(o); // the reverb and delay of the step left ring out with what still holds
         self.render_fx(o);
         self.tell_tempo(h);
         self.tell_clock(o);
@@ -1833,6 +1938,7 @@ impl Brain {
     pub fn tick(&mut self, h: &mut dyn Hosts, now: Instant) {
         self.pump(h);
         self.ready_ahead(h, now);
+        self.ready_racks(h, now);
         if self.power.tick(now) == crate::power::Step::Closed {
             self.changed = true;
         }
@@ -1970,6 +2076,11 @@ impl Brain {
 
     /// Hosts that finished loading since the last look: their page of parameters can be read.
     pub fn poll_hosts(&mut self, h: &mut dyn Hosts) {
+        self.poll_hosts_at(h, Instant::now());
+    }
+
+    /// `poll_hosts` at `now`.
+    pub fn poll_hosts_at(&mut self, h: &mut dyn Hosts, now: Instant) {
         let ready: Vec<usize> = self.device_pending.keys().copied().filter(|&s| h.status(s) == SlotStatus::Ok).collect();
         for s in ready {
             let state = self.device_pending.remove(&s).expect("listed above");
@@ -2021,6 +2132,7 @@ impl Brain {
         for r in unread {
             if h.status(r) == SlotStatus::Ok {
                 self.read_insert_name(r, h);
+                self.check_insert(r, h, now);
                 self.changed = true;
             }
         }

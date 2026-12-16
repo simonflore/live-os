@@ -93,6 +93,9 @@ pub(super) struct RealHosts {
     /// host's whole page table under its memory lock, and one move can ask the same slot many
     /// times: a reading younger than `ANON_FRESH` for the same pid is used again.
     pub(super) anon_cache: RefCell<HashMap<usize, (u32, Instant, u64)>>,
+    /// Each slot's shared region, mapped once it is first read for the stats sheet (what woke
+    /// its host: `SlotShared::woke_events`, `woke_input`).
+    pub(super) regions: RefCell<HashMap<usize, hostlink::Region>>,
 }
 
 /// How long an `anon_mb` reading is used again.
@@ -110,6 +113,17 @@ impl RealHosts {
                 self.adopt.on_set_state_failed(slot);
             }
         }
+    }
+
+    /// Blocks slot `i`'s host ran with MIDI in, and with only audio in (`SlotShared`).
+    fn woke(&self, i: usize) -> Option<(u64, u64)> {
+        let mut regions = self.regions.borrow_mut();
+        if !regions.contains_key(&i) {
+            let r = hostlink::Region::open(&HostManager::slot_file(&self.base, SlotId(i as u32), "shm")).ok()?;
+            regions.insert(i, r);
+        }
+        let s = regions[&i].shared();
+        Some((s.woke_events.load(Ordering::Relaxed), s.woke_input.load(Ordering::Relaxed)))
     }
 
     /// The brain has asked for all it plays now.
@@ -193,6 +207,7 @@ impl Hosts for RealHosts {
                     p99_us: st.p99_us[i].load(Ordering::Relaxed),
                     faults: (pid != 0).then(|| stats::proc_stat(pid).map(|(f, _)| f)).flatten(),
                     rss_mb: if pid != 0 { self.rss_mb(i) } else { None },
+                    woke: if pid != 0 { self.woke(i) } else { None },
                 }
             })
             .collect();

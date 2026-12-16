@@ -248,6 +248,11 @@ fn main() {
             l.fill(0.0);
             r.fill(0.0);
         } else {
+            if !events.is_empty() {
+                region.shared().woke_events.fetch_add(1, Ordering::Relaxed);
+            } else if input_heard {
+                region.shared().woke_input.fetch_add(1, Ordering::Relaxed);
+            }
             if frames == 0 {
                 plugin.process(&events, &mut l, &mut r);
             } else {

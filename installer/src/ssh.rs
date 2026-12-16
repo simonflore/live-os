@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
-use russh::keys::{HashAlg, PublicKey};
+use russh::keys::{HashAlg, PublicKeyOrCertificate};
 use russh::ChannelMsg;
 
 use crate::steps::Remote;
@@ -41,7 +41,12 @@ pub fn append_known_key(text: &str, host: &str, fp: &str) -> String {
 impl client::Handler for Handler {
     type Error = russh::Error;
 
-    async fn check_server_key(&mut self, key: &PublicKey) -> Result<bool, Self::Error> {
+    async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
+        // The MPC answers with a plain host key; a certificate is not something it sends.
+        let PublicKeyOrCertificate::PublicKey { key, .. } = key else {
+            *self.refused.lock().unwrap() = Some(format!("{} answered with a host certificate, not the MPC's own key.", self.host));
+            return Ok(false);
+        };
         let fp = key.fingerprint(HashAlg::Sha256).to_string();
         let text = std::fs::read_to_string(&self.known).unwrap_or_default();
         match known_key(&text, &self.host) {

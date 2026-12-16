@@ -1566,6 +1566,84 @@ fn without_room_for_a_second_device_the_next_song_shares_it() {
     assert_eq!(h.slots.len(), 3);
 }
 
+/// Seen 16 Dec 2026 (owner: "the sound hangs on but changes"): a gapless song that shares its
+/// device with the song beside it for want of memory took the notes held over the change into
+/// the new song's sound. A held device the new step takes with another sound ends its notes
+/// first, as with Gapless off: a short silence, never a sound changing under the fingers.
+#[test]
+fn a_device_shared_for_want_of_memory_ends_its_held_notes_at_the_change() {
+    let d = tmp("gaplesssharedheld");
+    let (mut h, mut o) = (FakeHosts { mem: Some(1700), ..Default::default() }, Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+    b.command(Cmd::SetProgram { index: 1 }, &mut h, &mut o);
+    let first = playing(&o);
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+    b.command(Cmd::SetProgram { index: 2 }, &mut h, &mut o);
+    assert_eq!(playing(&o), first, "shared: too little memory for another");
+    b.command(Cmd::Goto { song: 0, step: 0 }, &mut h, &mut o);
+    b.surface(FromRender::Held(1 << first[0]), &mut h, &mut o);
+    let at = o.render.len();
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    let silenced = o.render[at..].iter().position(|c| *c == ToRender::Silence { slot: first[0] as u8 });
+    let current = o.render[at..].iter().position(|c| matches!(c, ToRender::Current(_)));
+    assert!(silenced.is_some(), "the held notes end: {:?}", &o.render[at..]);
+    assert!(silenced < current, "before the new sound plays");
+    assert_eq!(h.programs[&first[0]], 2);
+}
+
+/// With a device of its own the held notes ring on, untouched.
+#[test]
+fn a_device_of_its_own_keeps_its_held_notes_over_the_change() {
+    let d = tmp("gaplessownheld");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+    b.command(Cmd::SetProgram { index: 1 }, &mut h, &mut o);
+    let first = playing(&o);
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+    b.command(Cmd::SetProgram { index: 2 }, &mut h, &mut o);
+    b.command(Cmd::Goto { song: 0, step: 0 }, &mut h, &mut o);
+    b.surface(FromRender::Held(1 << first[0]), &mut h, &mut o);
+    let at = o.render.len();
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    assert!(!o.render[at..].iter().any(|c| matches!(c, ToRender::Silence { .. })), "{:?}", &o.render[at..]);
+    assert_eq!(h.programs[&first[0]], 1, "the old piano keeps its sound");
+}
+
+/// Seen 16 Dec 2026 (owner): the song after next is readied on a device of the song left
+/// (`ready_ahead`), which only waited for it to be quiet by its meter. A device whose keys or
+/// pedal are still held keeps its sound until they let go, however soft it plays.
+#[test]
+fn a_device_still_held_is_not_readied_for_the_song_after_next() {
+    let d = tmp("gaplessreadyheld");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    for song in 0..3 {
+        b.command(Cmd::Goto { song, step: 0 }, &mut h, &mut o);
+        b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+        b.command(Cmd::SetProgram { index: song as i32 + 1 }, &mut h, &mut o);
+        rest(&mut b, &mut h, &mut o);
+    }
+    b.save_all(&mut h);
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    let first = playing(&o)[0];
+    b.surface(FromRender::Held(1 << first), &mut h, &mut o);
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    b.tick(&mut h, Instant::now());
+    assert_eq!(h.programs[&first], 1, "held: it keeps song 1's sound");
+    b.surface(FromRender::Held(0), &mut h, &mut o);
+    b.tick(&mut h, Instant::now() + Duration::from_secs(1));
+    assert_eq!(h.programs[&first], 3, "let go: song 3's sound, ahead");
+}
+
 /// Seen 13 Dec on Domino: its second copies started one after another while the first were
 /// still loading, each check seeing memory the ones before had not taken yet, and the OOM killer
 /// took a piano. A copy still loading counts with what it will take.
@@ -5058,7 +5136,7 @@ fn every_mixer_strip_meters_its_sound_own_chain_or_not() {
 fn raw_stats(period_us: u32, slots: &[(usize, u32, u32, u64)], core_us: &[(usize, u32)]) -> live::brain::RawStats {
     let mut r = live::brain::RawStats { block: 64, period_us, slots: vec![Default::default(); live::brain::SLOTS], core_us: vec![0; 8], cpu_ticks: Vec::new(), mem: Some((880, 33)) };
     for &(s, cpu, peak, faults) in slots {
-        r.slots[s] = live::brain::RawSlot { cpu: Some(cpu), peak_us: peak, p99_us: peak / 2, faults: Some(faults), rss_mb: Some(480) };
+        r.slots[s] = live::brain::RawSlot { cpu: Some(cpu), peak_us: peak, p99_us: peak / 2, faults: Some(faults), rss_mb: Some(480), woke: None };
     }
     for &(c, us) in core_us {
         r.core_us[c] = us;
@@ -6007,6 +6085,161 @@ fn silenced(o: &Rec, s: usize) -> bool {
     o.render.iter().any(|c| matches!(c, ToRender::Silence { slot } if *slot as usize == s))
 }
 
+/// Two songs whose pianos play only through rack 1 (a stage keyboard's imported reverb), each
+/// with its own units there.
+fn two_songs_through_rack_one(d: &Path) {
+    let sounds = d.join("sounds");
+    for (g, v) in [("s1", 0.1), ("s2", 0.9)] {
+        let mut s = rig::sounds::SongSounds::new(g, &format!("Song {g}"));
+        let mut l = rig::sounds::Layer::new(PIANO);
+        l.racks_only = true;
+        l.rack_sends = vec![1.0];
+        l.state = PluginState { program: if g == "s1" { 1 } else { 2 }, ..Default::default() };
+        let st = s.steps.entry(if g == "s1" { "v" } else { "x" }.into()).or_default();
+        st.layers.push(l);
+        st.fx.racks = vec![PluginState { params: vec![(0, v)], ..Default::default() }];
+        rig::sounds::save(&sounds, &s).unwrap();
+    }
+}
+
+/// Seen 16 Dec 2026 (owner: "the sound hangs on but changes, as if with other FX"): a piano
+/// held over a song change kept sending into rack 1, which took the new song's units at once.
+/// The rack the next song changes has a spare with those units ahead; at the change the spare
+/// becomes the rack and the old host rings out with the held piano on a bus of its own, then
+/// becomes the spare again.
+#[test]
+fn a_rack_rings_out_with_the_notes_held_over_a_song_change() {
+    let d = tmp("racktail");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_racks(&d);
+    two_songs_through_rack_one(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::Goto { song: 0, step: 1 }, &mut h, &mut o); // s1's chorus plays its verse's sounds
+    let piano = playing(&o)[0];
+    let rack = rack_slots(&o).into_iter().find(|&(_, bus)| bus == 2).unwrap().0 as usize;
+    b.tick(&mut h, Instant::now());
+    assert!(!h.slots.iter().any(|(s, p)| *s != rack && p.1.params.first() == Some(&(0, 0.9))), "no spare while the move settles");
+    b.tick(&mut h, Instant::now() + Duration::from_secs(5)); // once the move has settled
+    let spare = *h.slots.iter().find(|(s, p)| **s != rack && p.1.params.first() == Some(&(0, 0.9))).expect("a spare rack with song 2's units").0;
+    b.surface(FromRender::Held(1 << piano), &mut h, &mut o);
+    let n = h.set_states.iter().filter(|&&s| s == rack).count();
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    assert_eq!(h.set_states.iter().filter(|&&s| s == rack).count(), n, "the old rack keeps its units");
+    assert_eq!(last_input(&o, spare as u8), Some(Some(2)), "the spare plays send 3 now");
+    let tail = last_input(&o, rack as u8).unwrap().expect("the old rack takes a bus of its own");
+    assert_ne!(tail, 2);
+    let sends = last_sends(&o, piano).unwrap();
+    assert_eq!((sends[2], sends[tail as usize]), (0.0, 1.0), "the held piano sends into it");
+    assert_eq!(last_gain(&o, rack), Some(1.0), "the tail returns straight into the mix");
+    assert_eq!(last_sends(&o, rack), Some([0.0; live::brain::SENDS]), "into no other effect");
+    b.quiet_idle(&mut o, Instant::now());
+    assert_ne!(last_gain(&o, rack), Some(0.0), "not muted while it rings");
+    // Let go: quiet for BUS_TAIL, then it is the spare again, off every bus.
+    b.surface(FromRender::Held(0), &mut h, &mut o);
+    let t0 = Instant::now();
+    b.end_tails(&mut h, &mut o, t0);
+    assert_eq!(last_input(&o, rack as u8), Some(Some(tail)), "still ringing out");
+    b.end_tails(&mut h, &mut o, t0 + live::brain::BUS_TAIL + Duration::from_secs(1));
+    assert_eq!(last_input(&o, rack as u8), Some(None), "done: no input");
+    assert!(h.slots.contains_key(&rack), "kept as the spare");
+    assert_eq!(last_sends(&o, piano), Some([0.0; live::brain::SENDS]), "the piano sends there no more");
+    // Back to song 1 with a key held: the rack swaps again, nothing loads on the one playing.
+    b.surface(FromRender::Held(1 << playing(&o)[0]), &mut h, &mut o);
+    b.tick(&mut h, Instant::now() + Duration::from_secs(5)); // once the move has settled
+    let n = h.set_states.iter().filter(|&&s| s == spare).count();
+    b.command(Cmd::Goto { song: 0, step: 1 }, &mut h, &mut o);
+    assert_eq!(h.set_states.iter().filter(|&&s| s == spare).count(), n, "song 2's rack rings out as it is");
+    assert_eq!(last_input(&o, rack as u8), Some(Some(2)), "the first host is rack 1 again");
+}
+
+/// Two songs whose pianos send to the step's reverb, each step with its own reverb.
+fn two_songs_with_their_own_reverb(d: &Path) {
+    let sounds = d.join("sounds");
+    for (g, decay) in [("s1", 0.2), ("s2", 0.9)] {
+        let mut s = rig::sounds::SongSounds::new(g, &format!("Song {g}"));
+        let mut l = rig::sounds::Layer::new("Piano");
+        l.sends = [0.5, 0.0];
+        l.state = PluginState { program: if g == "s1" { 1 } else { 2 }, ..Default::default() }; // not one shared slot
+        let st = s.steps.entry(if g == "s1" { "v" } else { "x" }.into()).or_default();
+        st.layers.push(l);
+        st.fx.reverb = true;
+        st.fx.units.reverb_decay = decay;
+        rig::sounds::save(&sounds, &s).unwrap();
+    }
+}
+
+/// Seen 16 Dec 2026 (owner: "the reverb and delay have to be fixed too"): a sound held over a
+/// change went on through the new step's reverb. The reverb playing rings out as it was, with
+/// the held sound sent to it on a bus of its own; a spare one takes the new step.
+#[test]
+fn the_reverb_rings_out_with_the_notes_held_over_a_change() {
+    let d = tmp("fxtail");
+    two_songs_with_their_own_reverb(&d);
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::Goto { song: 0, step: 1 }, &mut h, &mut o);
+    let piano = o.last_current().unwrap().trailing_zeros() as usize;
+    b.surface(FromRender::Held(1 << piano), &mut h, &mut o);
+    let at = o.render.len();
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    let after = &o.render[at..];
+    let tail = after.iter().position(|c| matches!(c, ToRender::FxTail { swap: true, .. })).expect("the reverb rings out");
+    let fx = after.iter().position(|c| matches!(c, ToRender::Fx { .. })).unwrap();
+    assert!(tail < fx, "before the new step's reverb is set");
+    let Some(ToRender::FxTail { reverb_bus: Some(bus), delay_bus: None, .. }) = after.get(tail).cloned() else { panic!("{:?}", after[tail]) };
+    let sends = last_sends(&o, piano).unwrap();
+    assert_eq!((sends[0], sends[bus as usize]), (0.0, 0.5), "the held piano sends to the old reverb only");
+    // An own chain added while it rings takes another bus.
+    let at = o.render.len();
+    b.command(Cmd::Insert, &mut h, &mut o);
+    let chain = o.render[at..].iter().find_map(|c| match c { ToRender::Input { bus: Some(x), .. } if *x as usize >= 4 => Some(*x), _ => None });
+    assert!(chain.is_some_and(|c| c != bus), "{chain:?} vs {bus}");
+    // Let go, quiet for BUS_TAIL: the tail is off and the piano sends nowhere.
+    b.surface(FromRender::Held(0), &mut h, &mut o);
+    let t0 = Instant::now();
+    b.end_tails(&mut h, &mut o, t0);
+    b.end_tails(&mut h, &mut o, t0 + live::brain::BUS_TAIL + Duration::from_secs(1));
+    assert!(o.render.contains(&ToRender::FxTail { swap: false, reverb_bus: None, delay_bus: None }), "the tail ends");
+    assert_eq!(last_sends(&o, piano), Some([0.0; live::brain::SENDS]));
+}
+
+/// Nothing held: the reverb still rings out as it was (its tail keeps its decay); no sound
+/// is sent to it.
+#[test]
+fn the_reverb_left_rings_out_as_it_was_with_nothing_held() {
+    let d = tmp("fxtailfree");
+    two_songs_with_their_own_reverb(&d);
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::Goto { song: 0, step: 1 }, &mut h, &mut o);
+    let at = o.render.len();
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    assert!(o.render[at..].contains(&ToRender::FxTail { swap: true, reverb_bus: None, delay_bus: None }), "{:?}", &o.render[at..]);
+    // The same reverb on both sides: nothing to swap.
+    let at = o.render.len();
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    assert!(!o.render[at..].iter().any(|c| matches!(c, ToRender::FxTail { .. })));
+}
+
+/// Nothing held or ringing over the change: the rack takes the new units in place as before.
+#[test]
+fn a_rack_with_nothing_ringing_into_it_takes_the_new_units_in_place() {
+    let d = tmp("racktailnone");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_racks(&d);
+    two_songs_through_rack_one(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::Goto { song: 0, step: 1 }, &mut h, &mut o);
+    let rack = rack_slots(&o).into_iter().find(|&(_, bus)| bus == 2).unwrap().0 as usize;
+    b.tick(&mut h, Instant::now());
+    o.render.clear();
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    assert!(h.set_states.contains(&rack), "given song 2's units");
+    assert_eq!(last_input(&o, rack as u8), None, "still on send 3");
+}
+
 #[test]
 fn a_send_effect_plugin_the_next_step_does_not_use_rings_out_its_tail() {
     // Ours (2026-12-14): send 3/4's effect plugins are not cut at a step change. One the
@@ -6284,4 +6517,179 @@ fn a_cut_mark_goes_when_its_song_is_let_go() {
     b.command(Cmd::Goto { song: 3, step: 0 }, &mut h, &mut o); // songs 1 and 2 are let go
     let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
     assert!(!v.not_gapless.contains(&1), "no mark left on a song let go: {:?}", v.not_gapless);
+}
+
+/// Seen 16 Dec 2026: with Maniac playing, Fix You's organs (loaded ahead, no notes) ran at 7 to
+/// 10% CPU instead of 1%. A slot keeps the audio input the engine was last told; one that was a
+/// sound's own chain and then took a sound loaded ahead still took that chain's bus, so the
+/// audio of a chain playing now woke a host that should idle. A slot taking a new sound starts
+/// with no audio in until its routing says otherwise.
+#[test]
+fn a_chain_slot_taken_by_a_sound_loaded_ahead_hears_no_chain() {
+    let d = tmp("staleinput");
+    let four = || Set { entries: { let mut e = set().entries; e.push(Entry::Song(song("s4", &[("z", "Intro", 40)]))); e }, ..set() };
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    write_devices(&d);
+    let plug = d.join("plugins").join(WHOLE);
+    std::fs::create_dir_all(&plug).unwrap();
+    std::fs::write(plug.join("stage.so"), b"").unwrap();
+    std::fs::create_dir_all(d.join("sounds")).unwrap();
+    rig::sounds::Global { racks: Vec::new(), ..Default::default() }.save(&d.join("sounds")).unwrap();
+    let mut b = brain_of(&d, four());
+    b.start(&mut h, &mut o);
+    // Song 4 first: two sounds, saved, let go once the set is back at song 1.
+    b.command(Cmd::Goto { song: 3, step: 0 }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Organ".into() }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Synth".into() }, &mut h, &mut o);
+    b.command(Cmd::Goto { song: 0, step: 0 }, &mut h, &mut o);
+    // Song 1: a sound with its own chain.
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::Insert, &mut h, &mut o);
+    let chains: Vec<(u8, u8)> = rack_slots(&o);
+    assert_eq!(chains.len(), 1, "one chain: {chains:?}");
+    let (r, _) = chains[0];
+    // Song 3: song 1 is let go (its chain's slot is free), song 4 is loaded ahead.
+    b.command(Cmd::Goto { song: 2, step: 0 }, &mut h, &mut o);
+    b.tick(&mut h, Instant::now());
+    b.quiet_idle(&mut o, Instant::now());
+    let ahead: Vec<usize> = h.slots.iter().filter(|(_, (p, _))| p.ends_with("Organ") || p.ends_with("Synth")).map(|(&s, _)| s).collect();
+    assert_eq!(ahead.len(), 2, "song 4 loaded ahead: {:?}", h.slots.keys());
+    assert!(ahead.contains(&(r as usize)), "the chain's slot went to a sound of song 4 (slots {ahead:?}, chain {r})");
+    for s in ahead {
+        assert_eq!(last_input(&o, s as u8).flatten(), None, "slot {s}, loaded ahead, takes no bus");
+    }
+}
+
+/// Seen 16 Dec 2026 (Domino to Insomnia, three times): Insomnia's own chains came up on slots
+/// that had just been second pianos, and stayed without units: no name on the screen and no
+/// sound through them for over a minute. A chain whose units are not what it was given is read
+/// again, and given its sound again after `CHAIN_RECHECK`.
+#[test]
+fn a_chain_that_comes_up_without_its_units_is_given_them_again() {
+    let d = tmp("chainwatch");
+    let sounds = d.join("sounds");
+    let mut s = rig::sounds::SongSounds::new("s1", "Song s1");
+    let mut l = rig::sounds::Layer::new("Piano");
+    let mut chain = rig::fxunits::clean_state();
+    chain.params[0].1 = rig::fxunits::type_value(rig::fxunits::by_name("Mod2 Phaser Type I").unwrap());
+    l.insert = Some(chain);
+    s.steps.entry("v".into()).or_default().layers.push(l);
+    rig::sounds::save(&sounds, &s).unwrap();
+    let (mut h, mut o) = (FakeHosts { slow_start: true, ..Default::default() }, Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    let (r, _) = rack_slots(&o)[0];
+    let r = r as usize;
+    // The chain's host comes up, but plays none of its units.
+    h.loading.clear();
+    h.params.get_mut(&r).unwrap().iter_mut().step_by(rig::sounds::RACK_PER_UNIT).for_each(|v| *v = 0.0);
+    let t0 = Instant::now();
+    b.poll_hosts_at(&mut h, t0);
+    assert!(!h.set_states.contains(&r), "not given again at once: it may still be loading");
+    b.poll_hosts_at(&mut h, t0 + Duration::from_secs(6));
+    assert!(h.set_states.contains(&r), "given its units again");
+    assert!(h.params[&r][0] > 0.0, "it plays the Phaser now");
+    b.poll_hosts_at(&mut h, t0 + Duration::from_secs(7));
+    let n = h.set_states.len();
+    b.poll_hosts_at(&mut h, t0 + Duration::from_secs(20));
+    assert_eq!(h.set_states.len(), n, "once it plays them, left alone");
+}
+
+/// What keeps a host from idling, on the stats sheet: the bus it takes in, and the blocks of the
+/// last minute it ran for MIDI and for audio in alone (16 Dec 2026, the organs loaded ahead).
+#[test]
+fn the_engine_stats_sheet_shows_each_hosts_input_and_what_woke_it() {
+    let d = tmp("engine-stats-woke");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::Insert, &mut h, &mut o);
+    let (r, bus) = rack_slots(&o)[0];
+    let r = r as usize;
+    b.command(Cmd::EngineStats { open: true }, &mut h, &mut o);
+    let t0 = Instant::now();
+    let mut raw = raw_stats(1451, &[(r, 0, 100, 0)], &[]);
+    raw.slots[r].woke = Some((10, 100));
+    h.stats = Some(raw.clone());
+    b.stats_tick(&h, t0);
+    raw.slots[r].woke = Some((10, 400));
+    h.stats = Some(raw);
+    b.stats_tick(&h, t0 + Duration::from_secs(2));
+    let st = b.take_view(&h, &[], 0.0, 0.0, true).unwrap().engine_stats.unwrap();
+    let x = st.hosts.iter().find(|x| x.slot as usize == r).expect("the chain's host");
+    assert_eq!(x.input, Some(bus), "it takes its chain's bus");
+    assert_eq!((x.woke_midi_minute, x.woke_input_minute), (0, 300), "woken by audio in alone");
+}
+
+/// Seen 16 Dec 2026 (owner, Fix You to the next song, keys held without the pedal): the notes
+/// stopped at the change. The synth plays through its own chain, and only the sound's own slot
+/// counted as held: the chain left the step unheard, so the next `quiet_idle` muted it, and the
+/// held notes with it. A chain (and FX plugins) after a held or ringing sound stays in the mix.
+#[test]
+fn a_held_sound_keeps_its_own_chain_over_a_song_change() {
+    let d = tmp("left-held-chain");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Synth".into() }, &mut h, &mut o);
+    let synth = o.last_current().unwrap().trailing_zeros() as usize;
+    b.command(Cmd::Insert, &mut h, &mut o);
+    let chains = rack_slots(&o);
+    assert_eq!(chains.len(), 1, "one chain: {chains:?}");
+    let chain = chains[0].0;
+    assert_eq!(last_gain(&o, chain as usize), Some(1.0), "the chain is heard");
+    b.surface(FromRender::Held(1 << synth), &mut h, &mut o);
+    b.command(Cmd::Goto { song: 2, step: 0 }, &mut h, &mut o);
+    let t0 = Instant::now();
+    b.quiet_idle(&mut o, t0);
+    assert_eq!(last_gain(&o, chain as usize), Some(1.0), "held: its chain is heard");
+    b.quiet_idle(&mut o, t0 + live::brain::TIDY_QUIET * 3);
+    assert_eq!(last_gain(&o, chain as usize), Some(1.0), "held for long: still heard");
+    b.surface(FromRender::Held(0), &mut h, &mut o);
+    b.quiet_idle(&mut o, t0 + live::brain::TIDY_QUIET * 3 + Duration::from_secs(2));
+    assert_eq!(last_gain(&o, chain as usize), Some(1.0), "let go: its tail rings out through the chain");
+    b.quiet_idle(&mut o, t0 + live::brain::TIDY_QUIET * 4 + Duration::from_secs(3));
+    assert_eq!(last_gain(&o, chain as usize), Some(0.0), "then it goes quiet");
+}
+
+/// The same with nothing held: a sound left at a change rings out through its chain for
+/// `TIDY_QUIET`, like a sound without one.
+#[test]
+fn a_sound_left_rings_out_through_its_own_chain() {
+    let d = tmp("left-chain");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Synth".into() }, &mut h, &mut o);
+    b.command(Cmd::Insert, &mut h, &mut o);
+    let chain = rack_slots(&o)[0].0 as usize;
+    b.command(Cmd::Goto { song: 2, step: 0 }, &mut h, &mut o);
+    b.quiet_idle(&mut o, Instant::now() + Duration::from_secs(2));
+    assert_eq!(last_gain(&o, chain), Some(1.0), "its tail rings out through the chain");
+}
+
+/// The same on a device (Fix You's synths are devices with chains of their own).
+#[test]
+fn a_held_device_keeps_its_own_chain_over_a_song_change() {
+    let d = tmp("left-held-device-chain");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+    let piano = playing(&o)[0];
+    b.command(Cmd::Insert, &mut h, &mut o);
+    let chain = *rack_slots(&o).last().unwrap();
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+    b.command(Cmd::Goto { song: 0, step: 0 }, &mut h, &mut o);
+    b.surface(FromRender::Held(1 << piano), &mut h, &mut o);
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    b.tick(&mut h, Instant::now());
+    b.quiet_idle(&mut o, Instant::now() + live::brain::TIDY_QUIET * 2);
+    assert!(h.slots.contains_key(&(chain.0 as usize)), "the chain still runs");
+    assert_eq!(last_gain(&o, chain.0 as usize), Some(1.0), "held: its chain is heard");
+    assert_eq!(last_input(&o, chain.0).flatten(), Some(chain.1), "and still takes the piano's bus");
 }

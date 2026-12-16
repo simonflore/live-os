@@ -48,7 +48,7 @@ export component KeyCap inherits Rectangle {
     }
 }
 
-// A key with a word on it. Active, its lamp lights in `accent`; the word stays printed ink.
+// A key with a word on it. Active, its top LED bar lights in `accent`; the word stays printed ink.
 export component Button inherits Key {
     in property <string> label;
     in property <bool> active;
@@ -58,11 +58,11 @@ export component Button inherits Key {
     on: root.active;
     tone: root.accent;
     Text {
-        y: root.active && root.height >= 52px ? 3px : 0px;
+        y: root.active ? 2px : 0px;
         text: root.label;
         font-family: Type.face;
         font-size: Type.sz(root.size * 1px);
-        font-weight: 600;
+        font-weight: 700;
         color: root.enabled ? Palette.ink : Palette.over;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -92,7 +92,7 @@ export component MidiField inherits Rectangle {
         clicked => { root.grab(); }
     }
     QBadge { x: 10px; y: 10px; number: root.number; tone: root.focused ? Palette.edit : Palette.label; }
-    Label { x: 50px; y: 12px; text: root.name; }
+    Label { x: 52px; y: 12px; text: root.name; }
     Readout {
         x: 12px;
         y: 38px;
@@ -113,37 +113,37 @@ export component MidiField inherits Rectangle {
     }
 }
 
-// A key with an icon, and a small printed label under it like the hardware's (leave `label`
-// empty for none). Active, its lamp lights in `accent`.
+// A flat anodized key with a custom hardware icon and a crisp printed legend under it (leave
+// `label` empty for icon-only). Active, its top 3px LED bar lights in `accent`.
 export component IconButton inherits Key {
     in property <string> icon;
     in property <string> label;
     in property <bool> active;
     in property <color> accent: Palette.nav;
-    in property <color> tint: Palette.ink;
-    in property <length> icon-size: 22px;
-    height: 44px;
+    in property <color> tint: root.active ? Palette.ink : Palette.ink2;
+    in property <length> icon-size: 21px;
+    height: 56px;
     on: root.active;
     tone: root.accent;
     Icon {
         x: (parent.width - self.width) / 2;
-        y: root.label == "" ? (parent.height - self.height) / 2 : (parent.height - self.height - 12px) / 2 + 2px;
+        y: root.label == "" ? (parent.height - self.height) / 2 + (root.active ? 1px : 0px) : (parent.height - self.height - 15px) / 2 + 2px;
         width: root.icon-size;
         height: root.icon-size;
         name: root.icon;
         tint: !root.enabled ? Palette.over : root.tint;
     }
     if root.label != "": Text {
-        y: parent.height - 19px;
+        y: parent.height - 18px;
         width: parent.width;
         horizontal-alignment: center;
         text: root.label;
         font-family: Type.face;
-        font-size: Type.sz(13px);
-        font-weight: 600;
-        letter-spacing: 1.2px;
+        font-size: Type.sz(12px);
+        font-weight: 700;
+        letter-spacing: 0.9px;
         overflow: elide;
-        color: !root.enabled ? Palette.over : Palette.ink2;
+        color: !root.enabled ? Palette.over : (root.active ? Palette.ink : Palette.ink2);
     }
 }
 
@@ -269,24 +269,26 @@ export component Light inherits Rectangle {
     }
 }
 
-// A level meter: segments from the bottom, green, then amber, then red.
+// A level meter: opaque segmented LEDs (green -> amber -> red), zero alpha-wash cost.
 export component Meter inherits Rectangle {
     in property <float> level;
     in property <int> segments: 12;
+    in property <bool> horizontal: false;
     background: Palette.well;
     border-radius: 2px;
     for i in root.segments: Rectangle {
-        x: 1px;
-        width: parent.width - 2px;
-        height: (parent.height - 2px) / root.segments - 1px;
-        y: parent.height - 1px - (i + 1) * ((parent.height - 2px) / root.segments);
+        property <bool> lit: root.level * root.segments > i;
+        x: root.horizontal ? 1px + i * ((parent.width - 2px) / root.segments) : 1px;
+        y: root.horizontal ? 1px : parent.height - 1px - (i + 1) * ((parent.height - 2px) / root.segments);
+        width: root.horizontal ? max(2px, (parent.width - 2px) / root.segments - 2px) : parent.width - 2px;
+        height: root.horizontal ? parent.height - 2px : max(1px, (parent.height - 2px) / root.segments - 1px);
         border-radius: 1px;
-        background: i >= root.segments - 1 ? Palette.red : (i >= root.segments - 3 ? Palette.orange : Palette.green);
-        opacity: root.level * root.segments > i ? 1.0 : 0.10;
+        background: !self.lit ? Palette.seg-off : (i >= root.segments - 1 ? Palette.red : (i >= root.segments - 3 ? Palette.orange : Palette.green));
     }
 }
 
-// A Q-Link on screen: an LED ring like the hardware's, the value in the middle, the name under it.
+// A Q-Link on screen (Concept A v2): a crisp thick geometric 270-degree arc gauge with an
+// indicator dot, large center value, bold parameter label, and stage-safe 56px hardware keys.
 export component Knob inherits Rectangle {
     in property <KnobItem> item;
     in property <color> tint;
@@ -302,17 +304,31 @@ export component Knob inherits Rectangle {
     // A double tap on the dial: its parameter back to its zero, when it has one.
     callback reset();
     property <duration> last-tap: -10s;
-    property <length> r: 58px;
-    property <length> cx: self.width / 2;
-    property <length> cy: 94px;
+    // On a short card (the Sound page with the pedal board open) the dial gives way, so the name
+    // stays clear of the - / + keys.
+    property <length> keys-y: root.plain ? root.height - 64px : root.height - 126px;
+    property <length> label-y: root.plain ? 156px : min(172px, root.keys-y - 30px);
+    property <length> dial: root.plain ? 124px : min(138px, root.label-y - root.dial-y - 6px);
+    property <length> dial-y: root.plain ? 24px : 26px;
+    property <float> val: clamp(root.item.value, 0, 1);
+    property <angle> end-a: 135deg + root.val * 270deg;
     border-radius: Shape.key;
+    clip: true;
     background: Palette.card;
     border-width: root.focused ? 2px : 1px;
     border-color: root.focused ? Palette.edit : (root.item.touched ? root.tint : Palette.rule);
     animate border-color { duration: 120ms; }
+    // Top focus/touch LED bar.
+    if root.focused || root.item.touched: Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: 3px;
+        background: root.focused ? Palette.edit : root.tint;
+    }
     if root.item.name != "": TouchArea {
-        y: 34px;
-        height: 160px;
+        y: 26px;
+        height: root.plain ? 164px : 176px;
         // Two taps within 400 ms, as Pressable's (theme.slint).
         clicked => {
             root.select();
@@ -329,60 +345,109 @@ export component Knob inherits Rectangle {
         y: 10px;
         number: root.number;
         on: root.item.name != "";
-        tone: root.item.touched || root.focused ? root.tint : Palette.label;
+        tone: root.focused ? Palette.edit : root.tint;
     }
-    for i in 27: Rectangle {
-        property <angle> a: 135deg + i * 10.3846deg;
-        property <bool> lit: root.item.name != "" && root.item.value * 26 + 0.5 >= i;
-        x: root.cx + root.r * cos(self.a) - self.width / 2;
-        y: root.cy + root.r * sin(self.a) - self.height / 2;
-        width: self.lit ? 8px : 6px;
-        height: self.width;
-        border-radius: self.width / 2;
-        background: self.lit ? root.tint : Palette.lamp-off;
+    // Geometric 270-degree arc gauge: background track + active sweep arc + crisp indicator tip.
+    Rectangle {
+        x: (parent.width - root.dial) / 2;
+        y: root.dial-y;
+        width: root.dial;
+        height: root.dial;
+        // Background 270-degree track (135deg -> 405deg, radius 52 around center 64,64).
+        Path {
+            width: parent.width;
+            height: parent.height;
+            viewbox-x: 0;
+            viewbox-y: 0;
+            viewbox-width: 128;
+            viewbox-height: 128;
+            stroke: Palette.rule;
+            stroke-width: 7px;
+            fill: transparent;
+            MoveTo { x: 27.23; y: 100.77; }
+            ArcTo {
+                x: 100.77;
+                y: 100.77;
+                radius-x: 52;
+                radius-y: 52;
+                large-arc: true;
+                sweep: true;
+            }
+        }
+        // Active value sweep arc.
+        if root.item.name != "" && root.val > 0.008: Path {
+            width: parent.width;
+            height: parent.height;
+            viewbox-x: 0;
+            viewbox-y: 0;
+            viewbox-width: 128;
+            viewbox-height: 128;
+            stroke: root.tint;
+            stroke-width: 7px;
+            fill: transparent;
+            MoveTo { x: 27.23; y: 100.77; }
+            ArcTo {
+                x: 64 + 52 * cos(root.end-a);
+                y: 64 + 52 * sin(root.end-a);
+                radius-x: 52;
+                radius-y: 52;
+                large-arc: root.val > 0.6667;
+                sweep: true;
+            }
+        }
+        // Crisp indicator dot at the active arc tip.
+        if root.item.name != "": Rectangle {
+            property <float> tx: (64 + 52 * cos(root.end-a)) / 128;
+            property <float> ty: (64 + 52 * sin(root.end-a)) / 128;
+            width: 12px;
+            height: 12px;
+            border-radius: 6px;
+            x: parent.width * self.tx - self.width / 2;
+            y: parent.height * self.ty - self.height / 2;
+            background: Palette.ink;
+            border-width: 2px;
+            border-color: root.tint;
+        }
     }
     Mono {
-        x: 18px;
-        y: root.cy - 22px;
-        width: parent.width - 36px;
+        x: 14px;
+        y: root.dial-y + root.dial / 2 - 22px;
+        width: parent.width - 28px;
         height: 44px;
         horizontal-alignment: center;
         vertical-alignment: center;
         text: root.item.name == "" ? "–" : root.item.display;
-        font-size: Type.sz(21px);
+        font-size: Type.sz(25px);
         overflow: elide;
     }
     Text {
         x: 10px;
-        y: 170px;
+        y: root.label-y;
         width: parent.width - 20px;
         horizontal-alignment: center;
         text: root.item.name;
         font-size: Type.sz(18px);
-        font-weight: 600;
-        color: Palette.text2;
+        font-weight: 700;
+        color: Palette.ink;
         overflow: elide;
     }
     // Turn from the screen: the left half down, the right half up.
-    // Inset from the card's edge, so a selected card keeps its whole outline.
     for d[j] in [-1, 1]: Key {
-        x: j == 0 ? 6px : parent.width / 2 + 3px;
-        y: 198px;
-        width: parent.width / 2 - 9px;
+        x: j == 0 ? 8px : parent.width / 2 + 3px;
+        y: root.keys-y;
+        width: parent.width / 2 - 11px;
         height: 56px;
         enabled: root.item.name != "";
-        Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: d < 0 ? "−" : "+"; font-size: Type.sz(28px); color: parent.enabled ? Palette.ink : Palette.over; }
+        Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: d < 0 ? "−" : "+"; font-size: Type.sz(28px); font-weight: 700; color: parent.enabled ? Palette.ink : Palette.over; }
         clicked => { root.select(); root.turn(d * 10); }
     }
-    // Under them, full-size (2026-12-08: the corner chips were too tiny): on the sound's
-    // quick page (the four it opens on), and pinned to the Perform page (SHIFT + touch on the
-    // Q-Link does the same).
+    // Under them, full-size (>= 56px): on the sound's quick page, and pinned to Perform.
     for t[j] in [{ icon: "quick", label: "QUICK", on: root.item.quick, c: Palette.edit }, { icon: "pin", label: "PERFORM", on: root.item.pinned, c: Palette.amber }]: Key {
         visible: !root.plain;
-        x: j == 0 ? 6px : parent.width / 2 + 3px;
-        y: 260px;
-        width: parent.width / 2 - 9px;
-        height: 58px;
+        x: j == 0 ? 8px : parent.width / 2 + 3px;
+        y: parent.height - 64px;
+        width: parent.width / 2 - 11px;
+        height: 56px;
         enabled: root.item.name != "";
         on: t.on;
         lamp: true;
@@ -392,29 +457,28 @@ export component Knob inherits Rectangle {
         }
         Icon {
             x: (parent.width - self.width) / 2;
-            y: 14px;
+            y: 10px;
             width: 20px;
             height: 20px;
-            stroke: 2.2px;
             name: t.icon;
-            tint: !parent.enabled ? Palette.past : (t.on ? Palette.ink : Palette.text2);
+            tint: !parent.enabled ? Palette.over : (t.on ? t.c : Palette.ink2);
         }
         Text {
-            y: parent.height - 20px;
+            y: parent.height - 18px;
             width: parent.width;
             horizontal-alignment: center;
             text: t.label;
             font-family: Type.face;
-            font-size: Type.sz(13px);
-            font-weight: 600;
-            letter-spacing: 1.2px;
-            color: !parent.enabled ? Palette.past : (t.on ? Palette.ink : Palette.text2);
+            font-size: Type.sz(12px);
+            font-weight: 700;
+            letter-spacing: 0.9px;
+            color: !parent.enabled ? Palette.over : (t.on ? Palette.ink : Palette.ink2);
         }
     }
 }
 
-// A Perform page Q-Link: the parameter pinned to it on this step. Tap the left half to turn it
-// down, the right half up.
+// A Perform page Q-Link (Concept A v2): docked flush edge-to-edge hardware cell. Tap left/right
+// halves to nudge, or use physical Q1-Q4. Stage-safe 56px Morph / End / Keep hardware keys.
 export component PerformTile inherits Rectangle {
     in property <KnobItem> item;
     in property <int> number;
@@ -427,17 +491,21 @@ export component PerformTile inherits Rectangle {
     callback morph-end();
     property <bool> free: root.item.name == "";
     property <bool> morphing: root.item.source != "";
-    // The chips on the value line, right-aligned: [learn end] [morph] [keep]. Stage-sized
-    // (2026-12-09 review: 34x22 was 4 mm on the panel).
-    property <length> chip-h: 40px;
-    property <length> chip-w: 48px;
-    property <length> morph-w: root.morphing ? 84px : root.chip-w;
-    property <length> chips-w: root.free ? 0 : root.chip-w + 6px + root.morph-w + (root.morphing ? 6px + root.chip-w : 0);
-    border-radius: Shape.key;
-    background: Palette.card;
-    border-width: root.focused ? 2px : 1px;
-    border-color: root.focused ? Palette.edit : (root.item.touched ? Palette.amber : Palette.rule);
-    animate border-color { duration: 120ms; }
+    // Stage-safe 56px right-aligned hardware keys: [END] [MORPH/SRC] [KEEP].
+    property <length> chip-h: 56px;
+    property <length> chip-w: 56px;
+    property <length> morph-w: 56px;
+    property <length> chips-w: root.free ? 0 : root.chip-w + 4px + root.morph-w + (root.morphing ? 4px + root.chip-w : 0);
+    clip: true;
+    background: root.focused ? Palette.key-on : Palette.bar;
+    // Top LED bar when focused or touched.
+    if root.focused || root.item.touched: Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: 3px;
+        background: root.focused ? Palette.edit : Palette.now;
+    }
     // The halves turn it down and up; under the chips, so they keep their own taps.
     if !root.free: TouchArea {
         x: 0;
@@ -454,60 +522,71 @@ export component PerformTile inherits Rectangle {
         }
     }
     QBadge {
-        x: 10px;
+        x: 12px;
         y: 10px;
         number: root.number;
         on: !root.free;
+        tone: root.focused ? Palette.edit : Palette.amber-ink;
     }
-    // The whole name: it has the tile's width to itself.
+    // Parameter name across the full top row.
     Text {
-        x: 46px;
-        y: 8px;
-        width: parent.width - 58px;
+        x: 54px;
+        y: 9px;
+        width: parent.width - 66px;
         text: root.free ? "–" : root.item.name;
-        font-size: Type.sz(18px);
-        font-weight: 600;
-        color: root.free ? Palette.muted : Palette.text;
+        font-size: Type.sz(17px);
+        font-weight: 700;
+        color: root.free ? Palette.muted : Palette.ink;
         overflow: elide;
     }
     Mono {
         x: 12px;
         y: 38px;
-        width: parent.width - 30px - root.chips-w;
+        width: parent.width - 26px - root.chips-w;
         height: root.chip-h;
         vertical-alignment: center;
         text: root.free ? "" : root.item.display;
-        font-size: Type.sz(24px);
+        font-size: Type.sz(22px);
         overflow: elide;
     }
-    // The value as a bar along the bottom.
+    // Full-bleed 5px value bar along the bottom edge.
     Rectangle {
-        x: 12px;
-        y: parent.height - 10px;
-        width: parent.width - 24px;
-        height: 4px;
-        border-radius: 2px;
-        background: Palette.border;
+        x: 0px;
+        y: parent.height - 5px;
+        width: parent.width;
+        height: 5px;
+        background: Palette.rule;
         Rectangle {
             x: 0;
             width: root.free ? 0 : parent.width * clamp(root.item.value, 0, 1);
             height: parent.height;
-            border-radius: 2px;
-            background: Palette.amber;
+            background: root.focused ? Palette.edit : Palette.now;
         }
     }
     // Morph end: where the source at full brings the targets; learn it from their values now.
     if !root.free && root.morphing: Key {
-        x: parent.width - 12px - root.chips-w;
+        x: parent.width - 10px - root.chips-w;
         y: 38px;
         width: root.chip-w;
         height: root.chip-h;
+        tone: Palette.edit;
         clicked => { root.morph-end(); }
-        Icon { x: (parent.width - 20px) / 2; y: (parent.height - 20px) / 2 - 3px; width: 20px; height: 20px; name: "learn"; stroke: 2px; tint: Palette.edit; }
+        Icon { x: (parent.width - 20px) / 2; y: 9px; width: 20px; height: 20px; name: "learn"; tint: Palette.edit; }
+        Text {
+            y: parent.height - 18px;
+            width: parent.width;
+            horizontal-alignment: center;
+            text: "END";
+            font-family: Type.face;
+            font-size: Type.sz(12px);
+            font-weight: 700;
+            letter-spacing: 0.6px;
+            color: Palette.edit;
+        }
     }
     // Morph: this Q-Link also follows the wheel, aftertouch or the pedal. Tap to cycle.
     if !root.free: Key {
-        x: parent.width - 18px - root.chip-w - root.morph-w;
+        x: parent.width - 14px - root.chip-w - root.morph-w;
         y: 38px;
         width: root.morph-w;
         height: root.chip-h;
@@ -516,29 +595,28 @@ export component PerformTile inherits Rectangle {
         tone: Palette.edit;
         clicked => { root.morph(); }
         Icon {
-            x: root.morphing ? 10px : (parent.width - 20px) / 2;
-            y: (parent.height - 20px) / 2 - 3px;
+            x: (parent.width - 20px) / 2;
+            y: root.morphing ? 9px : (parent.height - 20px) / 2;
             width: 20px;
             height: 20px;
             name: "morph";
-            stroke: 2.2px;
-            tint: root.morphing ? Palette.ink : Palette.text2;
+            tint: root.morphing ? Palette.edit : Palette.ink2;
         }
         if root.morphing: Text {
-            x: 36px;
-            width: parent.width - 40px;
-            height: parent.height - 6px;
+            y: parent.height - 18px;
+            width: parent.width;
+            horizontal-alignment: center;
             text: root.item.source == "aftertouch" ? "AT" : (root.item.source == "wheel" ? "WHL" : "PED");
             font-family: Type.face;
-            font-size: Type.sz(16px);
+            font-size: Type.sz(12px);
             font-weight: 700;
+            letter-spacing: 0.6px;
             color: Palette.ink;
-            vertical-alignment: center;
         }
     }
     // Keep value: this Q-Link carries its value into the next step of the song.
     if !root.free: Key {
-        x: parent.width - 12px - root.chip-w;
+        x: parent.width - 10px - root.chip-w;
         y: 38px;
         width: root.chip-w;
         height: root.chip-h;
@@ -547,13 +625,12 @@ export component PerformTile inherits Rectangle {
         tone: Palette.amber;
         clicked => { root.keep(); }
         Icon {
-            x: (parent.width - 20px) / 2;
-            y: (parent.height - 20px) / 2 - 3px;
-            width: 20px;
-            height: 20px;
+            x: (parent.width - 21px) / 2;
+            y: (parent.height - 21px) / 2 + (root.item.pinned ? 1px : 0px);
+            width: 21px;
+            height: 21px;
             name: "keep";
-            stroke: 2.2px;
-            tint: root.item.pinned ? Palette.ink : Palette.text2;
+            tint: root.item.pinned ? Palette.amber : Palette.ink2;
         }
     }
 }
@@ -657,6 +734,9 @@ export component Keys inherits Rectangle {
         border-radius: min(Shape.key, root.ww / 6);
         background: self.held ? Palette.now : (self.on && !root.plain ? root.tint.mix(Palette.white-key, 0.55) : Palette.white-key);
         opacity: self.on || self.held ? 1 : 0.35;
+        // On the light look a white key is the colour of the page: a printed edge draws it.
+        border-width: Palette.light && !self.held ? 1px : 0px;
+        border-color: Palette.key-edge;
         if root.big && Math.mod(root.lo-note + i, 12) == 0 && root.ww >= 18px: Text {
             y: parent.height - self.height - 6px;
             width: parent.width;
@@ -759,20 +839,21 @@ export component RowView inherits Pressable {
     enabled: root.item.kind == 0;
     height: root.large ? 60px : 50px;
     border-radius: Shape.key;
-    background: root.item.current ? Palette.amber-soft : (root.item.kind == 0 ? Palette.card : transparent);
+    clip: true;
+    background: root.item.current ? Palette.key-on : (root.item.kind == 0 ? Palette.card : transparent);
     border-width: root.item.kind == 0 ? 1px : 0px;
     border-color: root.item.current ? Palette.amber : Palette.border;
     clicked => { root.picked(root.item.song); }
     if root.item.current: Rectangle {
         x: 0;
         y: 0;
-        width: 4px;
+        width: 6px;
         height: parent.height;
         background: Palette.amber;
     }
 
     if root.item.kind == 0: Mono {
-        x: 12px;
+        x: 14px;
         width: 34px;
         height: parent.height;
         vertical-alignment: center;
@@ -781,8 +862,8 @@ export component RowView inherits Pressable {
         color: root.item.current ? Palette.amber-ink : Palette.muted;
     }
     if root.item.kind == 0: Text {
-        x: 50px;
-        width: parent.width - 50px - (root.large ? 340px : 96px);
+        x: 52px;
+        width: parent.width - 52px - (root.large ? 340px : 96px);
         height: parent.height;
         vertical-alignment: center;
         text: root.item.title;
@@ -793,7 +874,7 @@ export component RowView inherits Pressable {
     }
     // The song's shape at a glance: one segment per step, in its kind's colour.
     if root.item.kind == 0 && root.large: Rectangle {
-        x: 50px;
+        x: 52px;
         y: parent.height - 9px;
         width: min(root.item.kinds.length * 22px, 330px);
         height: 3px;
@@ -810,7 +891,7 @@ export component RowView inherits Pressable {
         y: (parent.height - 26px) / 2;
         width: 180px;
         height: 26px;
-        border-radius: 4px;
+        border-radius: Shape.key;
         border-width: 1px;
         border-color: Palette.button-border;
         Label {
@@ -870,7 +951,8 @@ export component RowView inherits Pressable {
     }
 }
 
-// One sound of the step in the layer list.
+// One sound of the step in the layer list (Concept A v2): flush 86px tall row with 7px left
+// colour spine, bold engine name, preset + octave/morph badges, mini keybed, and live vertical meter.
 export component LayerRow inherits Pressable {
     in property <LayerItem> item;
     in property <int> key-count: 37;
@@ -880,49 +962,53 @@ export component LayerRow inherits Pressable {
     // Its grip (the number column; app.slint handles the drag over the list): lit while it is
     // being moved (free slots, docs/simple-mode.md).
     in property <bool> lifted;
-    height: 74px;
-    border-radius: Shape.key;
-    background: root.item.selected ? Palette.card2 : Palette.card;
-    border-width: 1px;
-    border-color: root.item.selected ? root.item.color : Palette.border;
+    height: 86px;
+    clip: true;
+    background: root.item.selected ? Palette.key-on : Palette.card;
     Rectangle {
         x: 0;
-        width: 6px;
+        y: parent.height - 1px;
+        width: parent.width;
+        height: 1px;
+        background: Palette.rule;
+    }
+    Rectangle {
+        x: 0;
+        width: 7px;
         height: parent.height;
-        border-radius: 3px;
         background: root.item.mute ? Palette.past : root.item.color;
     }
     Mono {
         x: 16px;
-        y: 10px;
+        y: 12px;
         text: root.number;
         font-size: Type.sz(17px);
-        color: root.item.color;
+        color: Palette.tone-ink(root.item.color);
     }
     Text {
         x: 40px;
-        y: 8px;
-        width: parent.width - 120px;
+        y: 10px;
+        width: parent.width - 122px;
         text: root.item.name;
-        font-size: Type.sz(20px);
-        font-weight: 700;
-        color: root.item.mute ? Palette.muted : Palette.text;
+        font-size: Type.sz(21px);
+        font-weight: 800;
+        color: root.item.mute ? Palette.muted : Palette.ink;
         overflow: elide;
     }
     Text {
         x: 40px;
-        y: 32px;
-        width: parent.width - 120px;
+        y: 36px;
+        width: parent.width - 122px;
         text: root.item.failed ? "stopped: the plugin failed" : (root.item.loading ? "loading…" : root.item.preset);
         font-size: Type.sz(15px);
-        color: root.item.failed ? Palette.red : Palette.text2;
+        color: root.item.failed ? Palette.red : Palette.ink2;
         overflow: elide;
     }
     Keys {
         x: 40px;
-        y: 52px;
-        width: parent.width - 120px;
-        height: 16px;
+        y: 60px;
+        width: parent.width - 122px;
+        height: 18px;
         from: root.item.zone-from;
         to: root.item.zone-to;
         count: root.key-count;
@@ -931,19 +1017,19 @@ export component LayerRow inherits Pressable {
         tint: root.item.color;
     }
     Mono {
-        x: parent.width - 76px;
-        y: 10px;
-        width: 50px;
+        x: parent.width - 80px;
+        y: 12px;
+        width: 52px;
         horizontal-alignment: right;
         text: root.item.mute ? "MUTE" : root.item.level;
         font-size: Type.sz(14px);
-        font-weight: 400;
-        color: root.item.mute ? Palette.red : Palette.text2;
+        font-weight: 700;
+        color: root.item.mute ? Palette.red : Palette.ink2;
     }
     Mono {
-        x: parent.width - 76px;
-        y: 30px;
-        width: 50px;
+        x: parent.width - 80px;
+        y: 34px;
+        width: 52px;
         horizontal-alignment: right;
         text: root.item.transpose;
         font-size: Type.sz(14px);
@@ -952,28 +1038,28 @@ export component LayerRow inherits Pressable {
     }
     // What its morphs follow: the wheel, the pedal, aftertouch or a Q-Link.
     if root.item.morphs != "": Mono {
-        x: parent.width - 80px;
-        y: 50px;
-        width: 54px;
+        x: parent.width - 84px;
+        y: 58px;
+        width: 56px;
         horizontal-alignment: right;
         text: root.item.morphs;
-        font-size: Type.sz(11px);
+        font-size: Type.sz(12px);
         font-weight: 700;
         color: Palette.edit;
     }
     // The grip: three lines under the number.
     for g in 3: Rectangle {
         x: 15px;
-        y: 38px + g * 6px;
+        y: 44px + g * 6px;
         width: 14px;
         height: 2px;
         background: root.lifted ? Palette.edit : Palette.rule;
     }
     Meter {
-        x: parent.width - 18px;
-        y: 8px;
-        width: 8px;
-        height: parent.height - 16px;
+        x: parent.width - 20px;
+        y: 10px;
+        width: 10px;
+        height: parent.height - 20px;
         level: root.item.meter;
         segments: 10;
     }
@@ -993,11 +1079,13 @@ export component SendFader inherits Rectangle {
     callback set(float);
     callback select();
     border-radius: Shape.key;
+    clip: true;
     background: Palette.card;
     border-width: root.focused ? 2px : 1px;
     border-color: root.focused ? root.tint : (root.value > 0 ? root.tint.transparentize(50%) : Palette.border);
     TouchArea { clicked => { root.select(); } }
-    Icon { x: 16px; y: 16px; width: 28px; height: 28px; stroke: 2.4px; name: root.icon; tint: root.live ? root.tint : Palette.muted; }
+    Rectangle { x: 0; y: 0; width: parent.width; height: 3px; background: root.live ? root.tint : Palette.lamp-off; }
+    Icon { x: 16px; y: 18px; width: 28px; height: 28px; name: root.icon; tint: root.live ? root.tint : Palette.muted; }
     Text { x: 16px; y: 54px; text: root.name; font-size: Type.sz(20px); font-weight: 800; color: Palette.text; }
     Mono { x: 16px; y: 86px; text: root.value == 0 ? "off" : round(root.value * 100) + "%"; font-size: Type.sz(32px); color: root.value > 0 ? root.tint : Palette.text2; }
     Rectangle { x: 16px; y: root.height - 40px; width: 10px; height: 10px; border-radius: 5px; background: root.live ? root.tint : Palette.border; }
@@ -1021,7 +1109,7 @@ export component SendFader inherits Rectangle {
             y: (parent.height - 12px) * (1 - root.value);
             width: parent.width + 10px;
             height: 12px;
-            border-radius: 4px;
+            border-radius: Shape.key;
             background: Palette.text;
         }
         TouchArea {
@@ -1040,8 +1128,8 @@ export component SendFader inherits Rectangle {
     }
 }
 
-// A setting of one of the step's FX returns: its value, big − and + buttons, and a tap on the
-// value hands it to the big wheel.
+// A setting of one of the step's FX returns: recessed OLED value well, stage-safe 58px − and + keys,
+// and a tap on the value hands it to the big wheel.
 export component FxRow inherits Rectangle {
     in property <string> name;
     in property <string> value;
@@ -1049,40 +1137,40 @@ export component FxRow inherits Rectangle {
     in property <bool> focused;
     callback step(float);
     callback select();
-    height: 92px;
+    height: 86px;
     Label { x: 0; y: 0; text: root.name; }
     Pressable {
         x: 0;
-        y: 20px;
-        width: root.width - 140px;
-        height: 64px;
+        y: 22px;
+        width: root.width - 132px;
+        height: 58px;
         border-radius: Shape.key;
-        background: Palette.well;
-        border-width: root.focused ? 2px : 0;
-        border-color: root.tint;
+        background: Palette.oled-well;
+        border-width: root.focused ? 2px : 1px;
+        border-color: root.focused ? root.tint : Palette.key-edge;
         clicked => { root.select(); }
-        Mono { x: 12px; height: parent.height; vertical-alignment: center; text: root.value; font-size: Type.sz(26px); color: Palette.text; }
+        Mono { x: 12px; height: parent.height; vertical-alignment: center; text: root.value; font-size: Type.sz(24px); color: Palette.oled-ink; }
     }
-    Button { x: root.width - 132px; y: 20px; width: 62px; height: 64px; label: "−"; size: 24; clicked => { root.step(-1); } }
-    Button { x: root.width - 62px; y: 20px; width: 62px; height: 64px; label: "+"; size: 24; clicked => { root.step(1); } }
+    Button { x: root.width - 124px; y: 22px; width: 58px; height: 58px; label: "−"; size: 26; clicked => { root.step(-1); } }
+    Button { x: root.width - 58px; y: 22px; width: 58px; height: 58px; label: "+"; size: 26; clicked => { root.step(1); } }
 }
 
 // A song whose change is not gapless (Gapless off, or no memory for its own device copies): held
-// notes end at the change. Ours, 2026-12-13 (the player asked to see it on the song's tile). Help on Perform
-// and Play explains it.
+// notes end at the change. Ours, 2026-12-16: NO TAIL reads clearly on stage without confusion.
 export component NotGapless inherits Rectangle {
-    height: t.preferred-height + 4px;
-    width: t.preferred-width + 10px;
+    height: t.preferred-height + 6px;
+    width: t.preferred-width + 12px;
     border-radius: Shape.key;
+    background: Palette.well;
     border-width: 1px;
-    border-color: Palette.amber-ink;
+    border-color: Palette.look;
     t := Text {
-        text: "CUT";
+        text: "NO TAIL";
         font-family: Type.face;
         font-size: Type.sz(12px);
         font-weight: 700;
-        letter-spacing: 1px;
-        color: Palette.amber-ink;
+        letter-spacing: 0.8px;
+        color: Palette.look;
         vertical-alignment: center;
         horizontal-alignment: center;
     }

@@ -21,7 +21,7 @@ try: Press pad 3.
 ## Songs and chords
 area: @perform-songs
 hands: NEXT SEQ
-[SONGS]: the set's songs, tap one to go there. The last tile, ADD A SONG, puts a song right after the one playing: name a new one, leave it empty for a Jam, or pick one [From the library]. A medley gets its own line under its name. [CHORDS]: this song's chord chart, the part playing marked. CUT on a tile: held notes end at the change to that song (its Gapless is off, or no memory for its own device copy).
+[SONGS]: the set's songs, tap one to go there. The last tile, ADD A SONG, puts a song right after the one playing: name a new one, leave it empty for a Jam, or pick one [From the library]. A medley gets its own line under its name. [CHORDS]: this song's chord chart, the part playing marked. NO TAIL on a tile: held notes end at the change to that song (its Gapless is off, or no memory for its own device copy).
 
 ## Splits
 area: @perform-splits

@@ -19,4 +19,4 @@ sha2 = "0.10"
 flate2 = "1"
 tar = { version = "0.4", default-features = false }
 # The feed's signature: ed25519, the public key in src/key.rs.
-ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }

@@ -21,7 +21,7 @@ impl Brain {
             self.used[s] = true;
             self.assign(h, s, &rack, &state);
             h.remember(s, &state);
-            o.render(ToRender::Input { slot: s as u8, bus: Some((FX_UNITS + r) as u8) });
+            self.set_input(s, Some((FX_UNITS + r) as u8), o);
             self.rack_slot.push(s);
             self.rack_given.push(state);
         }
@@ -30,7 +30,7 @@ impl Brain {
 
     /// Slot `s` runs an FX rack.
     pub(super) fn is_rack(&self, s: usize) -> bool {
-        self.rack_slot.contains(&s)
+        self.rack_slot.contains(&s) || self.is_rack_extra(s)
     }
 
     /// What each rack's units are, read from their Type parameters.
@@ -75,7 +75,7 @@ impl Brain {
             return;
         }
         let taken = self.chain_buses_taken();
-        let (Some(r), Some(bus)) = (self.free_slot(), CHAIN_BUSES.clone().find(|b| !taken.contains(b))) else {
+        let (Some(r), Some(bus)) = (self.slot_for_sound(h), CHAIN_BUSES.clone().find(|b| !taken.contains(b))) else {
             self.message = "No room for another sound's own effects".into();
             return;
         };
@@ -86,11 +86,44 @@ impl Brain {
         self.used[r] = true;
         self.assign(h, r, &rack, state);
         h.remember(r, state);
-        o.render(ToRender::Input { slot: r as u8, bus: Some(bus as u8) });
+        self.set_input(r, Some(bus as u8), o);
         self.inserts.insert(s, (r, bus));
         self.insert_given.insert(r, state.clone());
         self.insert_names.insert(r, String::new());
+        self.insert_at.insert(r, Instant::now());
         self.unit_kinds.remove(&r);
+    }
+
+    /// Chain `r`'s units as read (`read_insert_name`) against those it was given: not them, it is
+    /// read again at the next poll, and given its sound again once `CHAIN_RECHECK` has gone by
+    /// (a host still loading answers with the plugin's defaults for a moment). Seen 16 Dec 2026
+    /// (Domino to Insomnia): chains that came up on slots just let go by second pianos stayed
+    /// without units and silent for over a minute. Only a chain given as parameters can be told.
+    pub(super) fn check_insert(&mut self, r: usize, h: &mut dyn Hosts, now: Instant) {
+        let Some(given) = self.insert_given.get(&r).filter(|g| g.chunk.is_none() && !g.params.is_empty()) else { return };
+        let mut values = vec![0.0; sounds::RACK_UNITS * sounds::RACK_PER_UNIT];
+        for &(i, v) in &given.params {
+            if let Some(x) = values.get_mut(i as usize) {
+                *x = v;
+            }
+        }
+        let want = fxunits::unit_types(&values);
+        if self.unit_kinds.get(&r).is_some_and(|k| *k == want) {
+            self.insert_at.remove(&r);
+            return;
+        }
+        let seen = self.unit_kinds.remove(&r); // read again at the next poll
+        let since = *self.insert_at.entry(r).or_insert(now);
+        if now.saturating_duration_since(since) < CHAIN_RECHECK {
+            return;
+        }
+        let given = given.clone();
+        eprintln!("lived brain: slot {r}: its chain plays units {seen:?}, not {want:?}: given them again");
+        h.remember(r, &given);
+        if h.call(r, Req::SetState { state: given }) == Some(Resp::Ok) {
+            self.read_insert_name(r, h);
+        }
+        self.insert_at.insert(r, now);
     }
 
     /// What a chain's units are, read from their Type parameters.
@@ -115,16 +148,9 @@ impl Brain {
 
     /// The FX units as they are set, the delay timed to this song's tempo.
     pub(super) fn render_fx(&self, o: &mut dyn Out) {
-        let sf = self.step_fx();
-        let f = &sf.units;
-        let tempo = self.followed_bpm().or_else(|| self.tapped_bpm()).or(self.song().and_then(|s| s.tempo));
-        o.render(ToRender::Fx {
-            reverb_gain: if sf.reverb { db_to_gain(f.reverb_db) } else { 0.0 },
-            reverb_decay: f.reverb_decay,
-            delay_gain: if sf.delay { db_to_gain(f.delay_db) } else { 0.0 },
-            delay_ms: f.delay_note.ms(tempo),
-            delay_feedback: f.delay_feedback,
-        });
+        let v = self.fx_values();
+        self.fx_sent.set(Some(v));
+        o.render(ToRender::Fx { reverb_gain: v[0], reverb_decay: v[1], delay_gain: v[2], delay_ms: v[3], delay_feedback: v[4] });
     }
 
     /// The current step's shared FX (the step whose sounds play here); clean when it has none.
@@ -141,13 +167,18 @@ impl Brain {
     }
 
     /// The racks get the current step's units, where they hold others.
-    pub(super) fn give_racks(&mut self, h: &mut dyn Hosts) {
+    /// At a move, a rack that sounds which left still ring into takes its spare instead, and
+    /// rings out with them (`swap_rack`).
+    pub(super) fn give_racks(&mut self, h: &mut dyn Hosts, o: &mut dyn Out) {
         let fx = self.step_fx();
         let mut changed = false;
         for (r, &s) in self.rack_slot.clone().iter().enumerate() {
-            let mut want = fx.racks.get(r).filter(|st| !st.params.is_empty() || st.chunk.is_some()).cloned().unwrap_or_else(fxunits::clean_state);
-            fxunits::with_clocks(&mut want);
+            let want = Self::rack_want(&fx, r);
             if self.rack_given.get(r) != Some(&want) {
+                if !self.leaving.is_empty() && self.swap_rack(r, &want, h, o) {
+                    changed = true;
+                    continue;
+                }
                 h.remember(s, &want); // first: a host restarted mid-call comes back with this sound
                 if h.call(s, Req::SetState { state: want.clone() }) == Some(Resp::Ok) {
                     if let Some(g) = self.rack_given.get_mut(r) {

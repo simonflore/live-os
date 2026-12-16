@@ -19,7 +19,10 @@ fi
 systemctl stop mpc-live-net.timer 2>/dev/null || true
 # Also when Live OS had already ended (a failed start, a crashed supervisor): the MPC app comes back.
 systemctl is-active -q acvs 2>/dev/null || systemctl start acvs
-rm -rf "/storage/VST2 Plugins/Live OS - VST - Basic Keys"
+rm -rf "/storage/VST2 Plugins/Live OS - VST - Basic Keys" "/storage/VST2 Plugins/Live OS - VST - Live FX"
+# The mode menu tile (Akai's Launchers); the Launchers folder goes too if nothing else is in it.
+rm -rf /storage/Launchers/live-os
+rmdir /storage/Launchers 2>/dev/null || true
 if [ "$all" = 1 ]; then
     rm -rf "$ROOT"
     echo "removed $ROOT"

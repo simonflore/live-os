@@ -1003,6 +1003,7 @@ fn main() {
             worst_minute_pct: worst,
             rss_mb: Some(mb),
             faults_minute: 0,
+            ..Default::default()
         };
         let mut v = ui::sound::demo_view();
         v.late = 1134;
@@ -1302,14 +1303,22 @@ fn main() {
             .collect();
         let st = std::rc::Rc::new(store);
         let thumbs = std::rc::Rc::new(thumbs);
-        for (name, open, tab) in [("store", None, ui::store::Tab::Discover), ("store-details", Some(first.clone()), ui::store::Tab::Discover), ("store-stage", None, ui::store::Tab::Stage)] {
+        for (name, open, tab, query) in [
+            ("store", None, ui::store::Tab::Discover, ""),
+            ("store-details", Some(first.clone()), ui::store::Tab::Discover, ""),
+            ("store-stage", None, ui::store::Tab::Stage, ""),
+            ("store-search", None, ui::store::Tab::Discover, "reverb"),
+        ] {
             let (st2, th) = (st.clone(), thumbs.clone());
             let snap = ui::render_extra(&Stage::new(set.clone(), source.clone(), Position { song: 0, step: 0 }), Page::Sound, move |app| {
                 let images = th.iter().map(|(k, t)| (k.clone(), slint::Image::from_rgba8(slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&t.rgba, t.w, t.h)))).collect();
                 let mut s = ui::store::Store { entries: st2.entries.clone(), installed: st2.installed.clone(), ..Default::default() };
                 s.open_details(open.clone());
                 s.set_tab(tab);
+                s.set_query(query);
+                s.free = Some(77_200_000_000);
                 app.set_store_open(true);
+                app.set_store_search_open(!query.is_empty());
                 ui::apply_store(app, &s, &images);
             })
             .expect("render");

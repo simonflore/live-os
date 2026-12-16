@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Gigmeister
 # Cross-builds what a release package holds for the MPC (aarch64, glibc 2.34 floor) with cargo-zigbuild:
-# engined, lived, livectl, vsthost, superd, mpc-ui and Basic Keys. Nothing else in the workspace.
+# engined, lived, livectl, vsthost, superd, mpc-ui, Basic Keys and Live FX. Nothing else in the workspace.
 # zig: `zig` on PATH, else $ZIG_PY (a python with the ziglang package), else `python3 -m ziglang`
 # (pip install ziglang). mpc-ui needs only glibc: libudev, libinput and libxkbcommon are dlopened.
 # Output: target/aarch64-unknown-linux-gnu/release/
@@ -29,7 +29,7 @@ ROOT="$(pwd -P)"
 CARGO_HOME_DIR="$(cd "${CARGO_HOME:-$HOME/.cargo}" && pwd -P)"
 REMAP="--remap-path-prefix=$ROOT=/build/live-os --remap-path-prefix=$CARGO_HOME_DIR=/build/cargo"
 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="$REMAP" \
-cargo zigbuild --locked --release -p engine -p live -p vsthost -p supervisor -p basic-keys --target "$TARGET.2.34"
+cargo zigbuild --locked --release -p engine -p live -p vsthost -p supervisor -p basic-keys -p live-fx --target "$TARGET.2.34"
 
 # The input and xkbcommon crates still pass -linput / -lxkbcommon / -ludev to the linker; every symbol
 # is defined in the binary (dlopen shims), so empty stub libraries satisfy it and --as-needed drops them.

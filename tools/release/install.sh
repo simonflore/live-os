@@ -71,12 +71,21 @@ install_dir() {
 }
 cp "$HERE/uninstall.sh" "$HERE/VERSION" "$LIVE/"
 install_dir "$HERE/plugins/Basic Keys" "$LIVE/plugins/Basic Keys"
+[ ! -d "$HERE/plugins/Live FX" ] || install_dir "$HERE/plugins/Live FX" "$LIVE/plugins/Live FX"
+# The Live OS tile for Akai's Launchers (MPC OS 3.11 and later): the MPC app looks in Launchers in the root
+# of the internal drive. It shows once Preferences > Enhancements is on (docs/INSTALL.md).
+if [ -d "$HERE/Launchers/live-os" ]; then
+    mkdir -p /storage/Launchers
+    install_dir "$HERE/Launchers/live-os" /storage/Launchers/live-os
+fi
 # live.conf: the example the first time; an edited one stays.
 [ -f "$LIVE/live.conf" ] || cp "$LIVE/live.conf.example" "$LIVE/live.conf"
-# Basic Keys as an instrument to pick, next to the plugins installed for the stock app.
+# Basic Keys as an instrument to pick, and Live FX as the FX rack (rig::devices::DEFAULT_RACK), next to
+# the plugins installed for the stock app.
 if [ "$add_plugin" = 1 ]; then
     mkdir -p "/storage/VST2 Plugins"
     install_dir "$HERE/plugins/Basic Keys" "/storage/VST2 Plugins/Live OS - VST - Basic Keys"
+    [ ! -d "$HERE/plugins/Live FX" ] || install_dir "$HERE/plugins/Live FX" "/storage/VST2 Plugins/Live OS - VST - Live FX"
 fi
 "$LIVE/bin/superd" "$LIVE/live.conf" --check
 # Said now rather than at the first start: on an MPC OS Live OS was not tested on, it will not start.

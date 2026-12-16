@@ -224,6 +224,9 @@ pub struct SettingsEdit {
     pub eq_high_db: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limiter: Option<bool>,
+    /// The output boost before the EQ and limiter, dB: 0, 6 or 12 (others go to the step under).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boost_db: Option<f32>,
     /// The line in, in the mix, dB -40..=12.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line_db: Option<f32>,

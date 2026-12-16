@@ -450,11 +450,23 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
     let mut usb_rs = Resampler::new(SAMPLE_RATE);
     let (mut usb_l, mut usb_r) = (vec![0.0f32; block], vec![0.0f32; block]);
     let mut limiter = engine::limiter::Limiter::new(SAMPLE_RATE as f32);
+    let mut boost = engine::volume::Boost::new();
     let mut eq = engine::eq::Eq::new(SAMPLE_RATE as f32);
     // The FX units, their returns (gains) and the buffers their wet sound is built in.
     let mut reverb = engine::reverb::Reverb::new(SAMPLE_RATE as f32);
     let mut delay = engine::delay::Delay::new(SAMPLE_RATE as f32);
     let (mut reverb_gain, mut delay_gain) = (0.0f32, 0.0f32);
+    // A step's reverb and delay ringing out with the notes held over a change (`ToRender::FxTail`):
+    // the units as they were, their returns, and the buses the held sounds send to them on.
+    let mut reverb_tail = engine::reverb::Reverb::new(SAMPLE_RATE as f32);
+    let mut delay_tail = engine::delay::Delay::new(SAMPLE_RATE as f32);
+    let (mut reverb_tail_gain, mut delay_tail_gain) = (0.0f32, 0.0f32);
+    let (mut reverb_tail_bus, mut delay_tail_bus): (Option<usize>, Option<usize>) = (None, None);
+    let (mut tail_in_l, mut tail_in_r) = (vec![0.0f32; block], vec![0.0f32; block]);
+    // The units swapped in take the new step's settings with nothing of an older tail in them.
+    let mut fx_fresh = false;
+    // The tail units going off: their returns fade over a few blocks, no click.
+    let mut tail_off = false;
     let (mut shift, mut menu, mut stop_btn) = (false, false, false);
     let mut combos = live::combos::Combos::new(SAMPLE_RATE);
     let mut exit_code = 0u8;
@@ -686,11 +698,32 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
                 ToRender::LineGain(g) => line_gain = g,
                 ToRender::LineDirect(on) => line_direct = on,
                 ToRender::Limiter(on) => limiter.on = on,
+                ToRender::Boost(db) => boost.set_db(db),
                 ToRender::Eq(db) => eq.set(db),
                 ToRender::Fx { reverb_gain: rg, reverb_decay, delay_gain: dg, delay_ms, delay_feedback } => {
                     reverb.set(reverb_decay);
                     delay.set(delay_ms, delay_feedback);
                     (reverb_gain, delay_gain) = (rg, dg);
+                    if std::mem::take(&mut fx_fresh) {
+                        delay.snap();
+                    }
+                }
+                ToRender::FxTail { swap, reverb_bus, delay_bus } => {
+                    if swap {
+                        // The units playing ring out as they are; the spare ones take the step.
+                        std::mem::swap(&mut reverb, &mut reverb_tail);
+                        std::mem::swap(&mut delay, &mut delay_tail);
+                        (reverb_tail_gain, delay_tail_gain) = (reverb_gain, delay_gain);
+                        // Nothing of an older tail in the units the step takes (also if the
+                        // `Fx` after is lost); their delay time snaps when it comes.
+                        reverb.clear();
+                        delay.clear();
+                        fx_fresh = true;
+                        tail_off = false;
+                    } else if reverb_bus.is_none() && delay_bus.is_none() {
+                        tail_off = true; // rung out: off
+                    }
+                    (reverb_tail_bus, delay_tail_bus) = (reverb_bus.map(usize::from), delay_bus.map(usize::from));
                 }
                 ToRender::Sends { slot, sends } => {
                     for (bus, g) in sends.into_iter().enumerate() {
@@ -1132,6 +1165,19 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
             dry_r.copy_from_slice(&r);
             let (bl, br) = engine.fx_bus(0);
             reverb.process(bl, br, reverb_gain, &mut l, &mut r);
+            // The sounds held over a change, on the reverb they had (their bus took no master
+            // gain, unlike the units' own).
+            if tail_off {
+                // About 40 ms to silence at 64-frame blocks.
+                for g in [&mut reverb_tail_gain, &mut delay_tail_gain] {
+                    *g = if *g < 1e-4 { 0.0 } else { *g * 0.75 };
+                }
+                tail_off = reverb_tail_gain > 0.0 || delay_tail_gain > 0.0;
+            }
+            if reverb_tail_gain > 0.0 {
+                tail_input(&engine, reverb_tail_bus, &mut tail_in_l, &mut tail_in_r);
+                reverb_tail.process(&tail_in_l, &tail_in_r, reverb_tail_gain, &mut l, &mut r);
+            }
             Meters::hold(&meters.fx[0], ret_peak(&l, &r, &dry_l, &dry_r));
             for f in 0..block {
                 rev_l[f] = l[f] - dry_l[f];
@@ -1141,12 +1187,18 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
             dry_r.copy_from_slice(&r);
             let (bl, br) = engine.fx_bus(1);
             delay.process(bl, br, delay_gain, &mut l, &mut r);
+            if delay_tail_gain > 0.0 {
+                tail_input(&engine, delay_tail_bus, &mut tail_in_l, &mut tail_in_r);
+                delay_tail.process(&tail_in_l, &tail_in_r, delay_tail_gain, &mut l, &mut r);
+            }
             Meters::hold(&meters.fx[1], ret_peak(&l, &r, &dry_l, &dry_r));
             for f in 0..block {
                 dly_l[f] = l[f] - dry_l[f];
                 dly_r[f] = r[f] - dry_r[f];
             }
         }
+        // The output boost (Settings), before the meter so MIX shows what the limiter gets.
+        boost.process(&mut l, &mut r);
         let mut peak = 0.0f32;
         for f in 0..block {
             peak = peak.max(l[f].abs()).max(r[f].abs());
@@ -1539,5 +1591,26 @@ mod reopen_tests {
     fn midi_gone_exit_code_is_preserved_by_final_code() {
         assert_eq!(final_code(EXIT_MIDI_GONE, false, false), EXIT_MIDI_GONE);
         assert_eq!(final_code(EXIT_MIDI_GONE, true, false), EXIT_MIDI_GONE);
+    }
+}
+
+/// A tail unit's input: bus `bus` at the master volume (an FX unit's own bus has it already),
+/// or silence. No allocation.
+fn tail_input(engine: &engine::Engine, bus: Option<usize>, l: &mut [f32], r: &mut [f32]) {
+    match bus {
+        Some(b) => {
+            let (bl, br) = engine.fx_bus(b);
+            let g = engine.volume();
+            for (o, x) in l.iter_mut().zip(bl) {
+                *o = x * g;
+            }
+            for (o, x) in r.iter_mut().zip(br) {
+                *o = x * g;
+            }
+        }
+        None => {
+            l.fill(0.0);
+            r.fill(0.0);
+        }
     }
 }

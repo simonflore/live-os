@@ -1058,6 +1058,9 @@ pub struct Global {
     pub line_db: f32,
     #[serde(default = "yes")]
     pub limiter: bool,
+    /// The output boost before the master EQ and limiter, dB: 0, 6 or 12. Ours (2026-12-16).
+    #[serde(default)]
+    pub boost_db: f32,
     /// Pedals and foot controllers learned from DIN, Bluetooth or USB.
     #[serde(default, deserialize_with = "crate::midi::known")]
     pub pedals: Vec<crate::pedals::Binding>,
@@ -1398,7 +1401,7 @@ fn yes() -> bool {
 
 impl Default for Global {
     fn default() -> Global {
-        Global { line_db: 0.0, limiter: true, pedals: Vec::new(), eq: [0.0; 3], devices: None, fx: Fx::default(), racks: default_racks(), rack_kept: Vec::new(), expression_cc: 11, light: false, text_size: 0, scenes: false, clock_out: true, autosave: true, save_mode: None, aux_device: aux_device(), aux_channel: aux_channel(), voice_in: VoiceIn::Auto, midi_roles: Vec::new(), follow_pc: false, patches: Vec::new(), simple: false, notes_songs: Vec::new(), sequencer: false, hide_help: false, keybed_aux: false, pads_on: None, pads: PadPerform::default(), footswitch_reversed: false, chord_detect: false, tempo_source: TempoSource::Line }
+        Global { line_db: 0.0, limiter: true, boost_db: 0.0, pedals: Vec::new(), eq: [0.0; 3], devices: None, fx: Fx::default(), racks: default_racks(), rack_kept: Vec::new(), expression_cc: 11, light: false, text_size: 0, scenes: false, clock_out: true, autosave: true, save_mode: None, aux_device: aux_device(), aux_channel: aux_channel(), voice_in: VoiceIn::Auto, midi_roles: Vec::new(), follow_pc: false, patches: Vec::new(), simple: false, notes_songs: Vec::new(), sequencer: false, hide_help: false, keybed_aux: false, pads_on: None, pads: PadPerform::default(), footswitch_reversed: false, chord_detect: false, tempo_source: TempoSource::Line }
     }
 }
 

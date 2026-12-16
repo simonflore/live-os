@@ -67,7 +67,7 @@ impl Brain {
             // The ones this step does not use ring out: no new input (their own bus, which no
             // stage feeds now), their routing and return level as they were.
             for x in gone {
-                o.render(ToRender::Input { slot: x.slot as u8, bus: Some(x.bus as u8) });
+                self.set_input(x.slot, Some(x.bus as u8), o);
                 self.bus_tails.push((x, until));
             }
         }
@@ -83,6 +83,7 @@ impl Brain {
 
     /// Stops the shared sends' FX plugin hosts whose tails have rung out (`BUS_TAIL`). Called often.
     pub fn end_tails(&mut self, h: &mut dyn Hosts, o: &mut dyn Out, now: Instant) {
+        self.end_rack_tails(h, o, now);
         if self.bus_tails.iter().all(|(_, until)| now < *until) {
             return;
         }
@@ -107,7 +108,7 @@ impl Brain {
         let send = (FX_UNITS + r) as u8;
         let plugins = self.bus_chain(r);
         for x in self.bus_hosts.get(r).into_iter().flatten().flatten().filter(|x| !plugins.iter().any(|&(f, _)| f == x.slot)) {
-            o.render(ToRender::Input { slot: x.slot as u8, bus: Some(x.bus as u8) });
+            self.set_input(x.slot, Some(x.bus as u8), o);
             o.render(ToRender::Gain { slot: x.slot as u8, gain: 0.0 });
             o.render(ToRender::Sends { slot: x.slot as u8, sends: [0.0; SENDS] });
         }
@@ -116,7 +117,7 @@ impl Brain {
         for (i, &(slot, bus)) in plugins.iter().enumerate() {
             // The first plugin takes the send itself when there is no rack before it.
             let input = if i == 0 && rack.is_none() { send } else { bus as u8 };
-            o.render(ToRender::Input { slot: slot as u8, bus: Some(input) });
+            self.set_input(slot, Some(input), o);
             stages.push(slot);
         }
         for (i, &slot) in stages.iter().enumerate() {

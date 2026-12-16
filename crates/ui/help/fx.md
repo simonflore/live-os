@@ -11,7 +11,7 @@ Its return level, its time as a note value that follows the song's tempo (the ms
 
 ## Send 3 and Send 4
 area: 644 164 612 556
-Each is a chain of effects, like a sound's board: effect plugins (a hall, a tape delay, an amp...), and units of the FX rack plugin where that is installed. Tap a pedal to set it, Add an effect for another, [OPEN BOARD] for the whole chain. Return sets how loud it comes back.
+Each is a chain of effects, like a sound's board: effect plugins (a hall, a tape delay, an amp...), and units of the FX rack (Live FX comes with Live OS). Tap a pedal to set it, Add an effect for another, [OPEN BOARD] for the whole chain. Return sets how loud it comes back.
 try: Tap Add an effect on Send 3 and pick a reverb.
 
 ## Whole song

@@ -4,8 +4,9 @@
 //! single-layer, while Live OS does the layering (`sounds::Global::devices`). Which plugins are
 //! devices, and the FX rack plugin, come from `devices.json` beside the songs' sounds folder
 //! (`/storage/mpc-live-os/devices.json`), not from the code. Ours (2026-12-09): without the file
-//! there are no devices and no FX racks; every plugin is then an ordinary instrument and the
-//! built-in reverb and delay are the FX.
+//! there are no devices; every plugin is then an ordinary instrument. Ours (2026-12-15): a table
+//! that names no rack gets Live FX (`DEFAULT_RACK`, `plugins/live-fx`), the rack Live OS ships,
+//! when it is installed; without any rack plugin the built-in reverb and delay are the FX.
 //!
 //! ```json
 //! {
@@ -30,6 +31,9 @@ use serde::{Deserialize, Serialize};
 
 /// The file's name, beside the songs' sounds folder.
 pub const DEVICES_FILE: &str = "devices.json";
+
+/// The rack Live OS ships (`plugins/live-fx`), in the folder its installer puts it in.
+pub const DEFAULT_RACK: (&str, &str) = ("Live FX", "Live OS - VST - Live FX");
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeviceTable {
@@ -72,10 +76,18 @@ impl DeviceTable {
     pub fn load(root: &Path) -> Result<DeviceTable, String> {
         let p = root.join(DEVICES_FILE);
         match std::fs::read_to_string(&p) {
-            Ok(t) => serde_json::from_str(&t).map_err(|e| format!("{}: {e}", p.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DeviceTable::default()),
+            Ok(t) => serde_json::from_str::<DeviceTable>(&t).map(DeviceTable::with_default_rack).map_err(|e| format!("{}: {e}", p.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DeviceTable::default().with_default_rack()),
             Err(e) => Err(format!("{}: {e}", p.display())),
         }
+    }
+
+    /// This table, with Live FX as its rack when it names none.
+    pub fn with_default_rack(mut self) -> DeviceTable {
+        if self.rack.is_none() {
+            self.rack = Some(DeviceDef { name: DEFAULT_RACK.0.into(), kind: "fx".into(), folder: DEFAULT_RACK.1.into(), shared: None, panel: None });
+        }
+        self
     }
 
     /// The device called `name`.
@@ -140,6 +152,9 @@ impl DeviceTable {
         let can = |d: &DeviceDef| has(&d.folder) || d.shared.as_ref().is_some_and(|s| has(&s.folder));
         let skip = |f: &String| {
             self.hidden.contains(f)
+                // Live FX is a rack, never an instrument or an effect plugin of its own, also
+                // where a table names another rack.
+                || f == DEFAULT_RACK.1
                 || self.devices.iter().chain(self.rack.iter()).any(|d| d.folder == *f || d.shared.as_ref().is_some_and(|s| s.folder == *f))
         };
         let mut out: Vec<String> = folders.iter().filter(|f| !skip(f)).cloned().collect();
@@ -173,11 +188,25 @@ mod tests {
     #[test]
     fn no_file_no_devices_and_a_bad_file_is_an_error() {
         let d = tmp("load");
-        assert_eq!(DeviceTable::load(&d).unwrap(), DeviceTable::default());
+        let t = DeviceTable::load(&d).unwrap();
+        assert!(t.devices.is_empty() && t.hidden.is_empty());
+        assert_eq!(t.rack_name(), Some("Live FX"), "the rack Live OS ships");
         std::fs::write(d.join(DEVICES_FILE), "{ not json").unwrap();
         assert!(DeviceTable::load(&d).is_err());
         std::fs::write(d.join(DEVICES_FILE), serde_json::to_string(&table()).unwrap()).unwrap();
-        assert_eq!(DeviceTable::load(&d).unwrap(), table());
+        assert_eq!(DeviceTable::load(&d).unwrap(), table(), "a table's own rack stays");
+    }
+
+    #[test]
+    fn live_fx_is_the_rack_only_once_installed_and_is_never_offered_as_an_instrument() {
+        let d = tmp("default-rack");
+        let t = DeviceTable { devices: Vec::new(), rack: None, hidden: Vec::new() }.with_default_rack();
+        assert!(!t.installed(&d, "Live FX"));
+        std::fs::create_dir_all(d.join(DEFAULT_RACK.1)).unwrap();
+        assert!(t.installed(&d, "Live FX"));
+        assert_eq!(t.host(&d, "Live FX").0, d.join(DEFAULT_RACK.1));
+        assert_eq!(t.offer(vec![DEFAULT_RACK.1.into(), "Synth".into()]), vec!["Synth".to_string()]);
+        assert_eq!(table().offer(vec![DEFAULT_RACK.1.into()]), Vec::<String>::new(), "also beside another rack");
     }
 
     #[test]

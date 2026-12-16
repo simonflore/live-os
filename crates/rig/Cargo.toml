@@ -14,4 +14,4 @@ setlist = { path = "../setlist" }
 # The plugin installer (catalog.rs): the catalog over HTTPS, the package's checksum and its zip.
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
 sha2 = "0.10"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }

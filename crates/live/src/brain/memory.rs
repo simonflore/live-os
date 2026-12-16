@@ -188,6 +188,7 @@ impl Brain {
         for s in gone {
             if let Some((r, _)) = self.inserts.remove(&s) {
                 self.insert_given.remove(&r);
+                self.insert_at.remove(&r);
                 self.insert_names.remove(&r);
             self.unit_kinds.remove(&r);
                 self.release_slot(r, h, &mut stopped);
@@ -203,6 +204,7 @@ impl Brain {
         }
         if let Some((r, _)) = self.inserts.remove(&s) {
             self.insert_given.remove(&r);
+            self.insert_at.remove(&r);
             self.insert_names.remove(&r);
             self.unit_kinds.remove(&r);
             self.release_slot(r, h, stopped);
@@ -260,6 +262,7 @@ impl Brain {
             self.release_host(r, h);
             self.used[r] = false;
             self.insert_given.remove(&r);
+            self.insert_at.remove(&r);
             self.insert_names.remove(&r);
             self.unit_kinds.remove(&r);
         }
@@ -332,6 +335,7 @@ impl Brain {
             for (x, _) in std::mem::take(&mut self.bus_tails) {
                 self.stop_fx_host(x.slot, h, None);
             }
+            self.drop_rack_spares(h);
         }
         let warm: Vec<String> = [self.pos.song.checked_sub(1), Some(self.pos.song + 1)]
             .into_iter()
@@ -350,6 +354,14 @@ impl Brain {
             self.went_short = true;
         }
         self.avail_mb(h).is_none_or(|mb| mb >= need)
+    }
+
+    /// A slot for a sound or its effects: a free one, else one a rack's spare gives up.
+    pub(super) fn slot_for_sound(&mut self, h: &mut dyn Hosts) -> Option<usize> {
+        if self.free_slot().is_none() {
+            self.drop_rack_spares(h);
+        }
+        self.free_slot()
     }
 
     /// The first slot nothing uses, past `NO_SLOT`'s reach.
@@ -371,9 +383,10 @@ impl Brain {
         let playing = self.playing_mask();
         let now = Instant::now(); // a tail still ringing from the song before is heard
         for s in (0..SLOTS).filter(|&s| self.used[s] || self.is_device(s)) {
-            let score = if here.contains(&s) || playing & 1 << s != 0 || self.sounding(s, now) || self.is_rack(s) || self.is_insert(s) || self.is_fx_host(s) {
+            let spare = self.rack_spare.iter().flatten().any(|(x, _)| *x == s);
+            let score = if !spare && (here.contains(&s) || playing & 1 << s != 0 || self.sounding(s, now) || self.is_rack(s) || self.is_insert(s) || self.is_fx_host(s)) {
                 OOM_PLAYING
-            } else if next.contains(&s) {
+            } else if next.contains(&s) || spare {
                 OOM_NEXT
             } else {
                 OOM_OUT_OF_PLAY

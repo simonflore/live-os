@@ -18,6 +18,37 @@ pub enum Filter {
     Effects,
 }
 
+/// The order of the list (not For stage, which keeps its own). Ours (2026-12-16), as Open MPC's
+/// Plugin Manager sorts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Sort {
+    /// Most downloaded first (the catalog's order).
+    #[default]
+    Popular,
+    /// Most recently updated first.
+    Updated,
+    /// A to Z.
+    Name,
+}
+
+impl Sort {
+    pub fn next(self) -> Sort {
+        match self {
+            Sort::Popular => Sort::Updated,
+            Sort::Updated => Sort::Name,
+            Sort::Name => Sort::Popular,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Sort::Popular => "Popular",
+            Sort::Updated => "Updated",
+            Sort::Name => "A to Z",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tab {
     #[default]
@@ -53,8 +84,14 @@ pub struct Store {
     /// The plugin whose details are open, and whether Remove asked "sure?".
     pub open: Option<String>,
     pub confirm_remove: bool,
-    /// Install all: the plugins still to install after the one busy now, in order.
+    /// Install all, Update all, or Install tapped while another was busy: the plugins still to
+    /// install after the one busy now, in order.
     pub queue: Vec<String>,
+    /// Words the list must hold (name, maker, kind or summary); "" shows all.
+    pub query: String,
+    pub sort: Sort,
+    /// Free space where plugins go, in bytes (None: not known).
+    pub free: Option<u64>,
 }
 
 /// How a card shows a plugin.
@@ -66,6 +103,8 @@ pub enum State {
     Failed,
     Update,
     Removing,
+    /// Waiting behind the plugin being worked on now.
+    Queued,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -98,6 +137,18 @@ pub struct Details {
 pub fn mb_text(bytes: u64) -> String {
     let mb = bytes as f64 / 1e6;
     if mb < 1.0 { format!("{:.1} MB", mb.max(0.1)) } else { format!("{mb:.0} MB") }
+}
+
+/// Free space for the status line: "77.2 GB free", "850 MB free".
+pub fn free_text(bytes: u64) -> String {
+    let gb = bytes as f64 / 1e9;
+    if gb >= 1.0 { format!("{gb:.1} GB free") } else { format!("{:.0} MB free", bytes as f64 / 1e6) }
+}
+
+/// Whether `e` holds every word of `query` in its name, maker, kind or summary (any case).
+pub fn matches(e: &Entry, query: &str) -> bool {
+    let hay = format!("{} {} {} {}", e.name, e.author, e.kind, e.summary).to_lowercase();
+    query.split_whitespace().all(|w| hay.contains(&w.to_lowercase()))
 }
 
 pub fn cpu_label(cpu: &str) -> &'static str {
@@ -171,12 +222,62 @@ impl Store {
                 Tab::Updates => self.has_update(e),
                 Tab::Stage => catalog::RECOMMENDED.contains(&e.id.as_str()),
             })
+            .filter(|e| matches(e, &self.query))
             .collect::<Vec<_>>();
-        // For stage: in the list's order (pianos first, then synths, then effects).
-        if self.tab == Tab::Stage {
-            v.sort_by_key(|e| catalog::RECOMMENDED.iter().position(|id| *id == e.id));
+        match (self.tab, self.sort) {
+            // For stage: in the list's order (pianos first, then synths, then effects).
+            (Tab::Stage, _) => v.sort_by_key(|e| catalog::RECOMMENDED.iter().position(|id| *id == e.id)),
+            // The catalog comes most downloaded first.
+            (_, Sort::Popular) => {}
+            // ISO dates sort as text; a plugin with no date goes last.
+            (_, Sort::Updated) => v.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))),
+            (_, Sort::Name) => v.sort_by_key(|e| e.name.to_lowercase()),
         }
         v
+    }
+
+    /// The installed plugins with a newer version in the catalog.
+    pub fn update_ids(&self) -> Vec<String> {
+        self.entries.iter().filter(|e| self.has_update(e)).map(|e| e.id.clone()).collect()
+    }
+
+    /// Update all: like Install all, for every plugin with an update.
+    pub fn update_all(&mut self) -> Option<String> {
+        let ids = self.update_ids();
+        self.enqueue(ids)
+    }
+
+    /// Install tapped while another plugin is being worked on: it waits its turn. Returns the id to
+    /// start now when nothing is busy.
+    pub fn get_or_queue(&mut self, id: &str) -> Option<String> {
+        self.enqueue(vec![id.to_string()])
+    }
+
+    /// Queues `ids` (none twice, not the busy one) and returns the first to start now, when
+    /// nothing is being worked on.
+    fn enqueue(&mut self, mut ids: Vec<String>) -> Option<String> {
+        ids.retain(|id| self.busy.as_ref().is_none_or(|(b, _)| b != id) && !self.queue.contains(id));
+        ids.dedup();
+        if ids.is_empty() {
+            return None;
+        }
+        if self.busy.is_some() {
+            self.queue.extend(ids);
+            return None;
+        }
+        let first = ids.remove(0);
+        self.queue.extend(ids);
+        Some(first)
+    }
+
+    pub fn set_query(&mut self, q: &str) {
+        self.query = q.to_string();
+        self.page = 0;
+    }
+
+    pub fn set_sort(&mut self, s: Sort) {
+        self.sort = s;
+        self.page = 0;
     }
 
     /// The recommended plugins this MPC can get that aren't installed (or have an update).
@@ -192,19 +293,8 @@ impl Store {
     /// Install all: queues every missing recommended plugin and returns the first, to start now
     /// (none while another plugin is being worked on: they all wait behind it).
     pub fn install_all(&mut self) -> Option<String> {
-        let mut missing = self.stage_missing();
-        missing.retain(|id| self.busy.as_ref().is_none_or(|(b, _)| b != id) && !self.queue.contains(id));
-        if missing.is_empty() {
-            return None;
-        }
-        // Another plugin is working: all of them wait behind it.
-        if self.busy.is_some() {
-            self.queue.extend(missing);
-            return None;
-        }
-        let first = missing.remove(0);
-        self.queue.extend(missing);
-        Some(first)
+        let missing = self.stage_missing();
+        self.enqueue(missing)
     }
 
     /// The next queued install, once the one before has finished.
@@ -240,6 +330,7 @@ impl Store {
         match &self.busy {
             Some((id, Job::Install)) if *id == e.id => State::Installing,
             Some((id, Job::Remove)) if *id == e.id => State::Removing,
+            _ if self.queue.contains(&e.id) => State::Queued,
             _ if self.has_update(e) => State::Update,
             _ if self.installed.contains_key(&e.id) => State::Installed,
             _ if self.failed.contains_key(&e.id) => State::Failed,
@@ -386,5 +477,61 @@ mod tests {
         s.busy = None;
         assert!(s.stage_missing().is_empty());
         assert_eq!(s.install_all(), None);
+    }
+
+    #[test]
+    fn search_and_sort_narrow_and_order_the_list() {
+        let mut a = e("alpha", "instrument");
+        a.updated = "2026-12-01".into();
+        a.summary = "A warm piano".into();
+        let mut b = e("bravo", "effect");
+        b.updated = "2026-12-15".into();
+        b.author = "gmorb".into();
+        let c = e("charlie", "effect");
+        // The catalog's own order: most downloaded first.
+        let mut st = Store { entries: vec![c.clone(), a.clone(), b.clone()], ..Default::default() };
+        let ids = |st: &Store| st.shown().iter().map(|e| e.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&st), ["charlie", "alpha", "bravo"]);
+        st.set_sort(Sort::Updated);
+        assert_eq!(ids(&st), ["bravo", "alpha", "charlie"], "newest first, no date last");
+        st.set_sort(Sort::Name);
+        assert_eq!(ids(&st), ["alpha", "bravo", "charlie"]);
+        st.set_query("PIANO");
+        assert_eq!(ids(&st), ["alpha"], "the summary counts, in any case");
+        st.set_query("gmorb effect");
+        assert_eq!(ids(&st), ["bravo"], "every word must be there");
+        st.set_query("  ");
+        assert_eq!(ids(&st).len(), 3);
+        st.page = 1;
+        st.set_query("x");
+        assert_eq!(st.page, 0, "a new search starts at the first page");
+        assert_eq!(Sort::Popular.next().next().next(), Sort::Popular);
+    }
+
+    #[test]
+    fn install_while_busy_queues_and_update_all_queues_every_update() {
+        let mut st = Store { entries: vec![e("a", "effect"), e("b", "effect"), e("c", "effect")], ..Default::default() };
+        assert_eq!(st.get_or_queue("a").as_deref(), Some("a"), "nothing busy: it starts now");
+        st.busy = Some(("a".into(), Job::Install));
+        assert_eq!(st.get_or_queue("b"), None);
+        assert_eq!(st.get_or_queue("b"), None, "not twice");
+        assert_eq!(st.get_or_queue("a"), None, "not the busy one");
+        assert_eq!(st.queue, ["b"]);
+        assert_eq!(st.state(&st.entries[1]), State::Queued);
+        assert_eq!(st.next_queued().as_deref(), Some("b"));
+
+        st.busy = None;
+        st.installed.insert("a".into(), "0.9".into());
+        st.installed.insert("c".into(), "0.5".into());
+        st.installed.insert("b".into(), "1.0".into());
+        assert_eq!(st.update_ids(), ["a", "c"]);
+        assert_eq!(st.update_all().as_deref(), Some("a"));
+        assert_eq!(st.queue, ["c"]);
+    }
+
+    #[test]
+    fn free_space_reads_in_gb_or_mb() {
+        assert_eq!(free_text(77_200_000_000), "77.2 GB free");
+        assert_eq!(free_text(850_000_000), "850 MB free");
     }
 }

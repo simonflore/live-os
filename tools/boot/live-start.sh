@@ -52,6 +52,10 @@ if [ -n "$net" ]; then
     echo "safety net: stock app back in $net min"
 fi
 systemctl stop acvs
+# Open MPC's Plugin Manager (plugin or app) serves its web page on port 8790 from a unit of its own,
+# which outlives the MPC app; Live OS's store and sample drop use the same port. The MPC app starts it
+# again when it comes back. Ours (16 Dec 2026), from Open MPC's notes; not seen on a unit.
+systemctl stop openmpc-pm-daemon 2>/dev/null || true
 # The stock app's plugin picture cache: raw images it writes to tmpfs (RAM) as it starts and keeps
 # open in nothing once stopped. Seen 14 Dec 2026: 208 files, 504 MB of the 4 GB, all written in
 # 14 s while the stock app booted. Gone, Live OS has that memory; the stock app makes them again

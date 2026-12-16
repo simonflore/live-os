@@ -231,9 +231,9 @@ fn medley_last(set: &Set, i: usize) -> usize {
 }
 
 /// Song tiles per line on Perform, and the line pitch and medley header height in px.
-pub const GRID_COLS: usize = 4;
-pub const GRID_PITCH: f32 = 70.0;
-pub const GRID_HEADER: f32 = 24.0;
+pub const GRID_COLS: usize = 2;
+pub const GRID_PITCH: f32 = 92.0;
+pub const GRID_HEADER: f32 = 26.0;
 
 /// A medley's mark over its tiles on one line: from column `col` over `cols` tiles.
 #[derive(Debug, Clone, PartialEq)]
@@ -507,8 +507,8 @@ mod tests {
         assert_eq!(g.bands.len(), 1);
         let b = &g.bands[0];
         assert_eq!((b.col, b.cols, b.y, b.name.as_str(), b.current), (0, 2, p, "80s Medley", true));
-        assert_eq!(g.add, (2, 2.0 * p + h));
-        assert_eq!(g.height, 3.0 * p + h);
+        assert_eq!(g.add, (0, 3.0 * p + h));
+        assert_eq!(g.height, 4.0 * p + h);
         assert_eq!(g.current_y, p);
     }
 
@@ -524,13 +524,19 @@ mod tests {
         }
         let g = song_grid(&songs_of(&set, Position::start()));
         let (p, h) = (GRID_PITCH, GRID_HEADER);
-        assert_eq!(g.tiles[1..].to_vec(), vec![(0, p + h), (1, p + h), (2, p + h), (3, p + h), (0, 2.0 * p + 2.0 * h)]);
-        assert_eq!(g.bands.iter().map(|b| (b.col, b.cols, b.name.as_str(), b.current)).collect::<Vec<_>>(), [(0, 4, "Big", false), (0, 1, "", false)]);
-        assert_eq!(g.add, (0, 3.0 * p + 2.0 * h), "ADD A SONG starts its own line after a medley");
+        assert_eq!(
+            g.tiles[1..].to_vec(),
+            vec![(0, p + h), (1, p + h), (0, 2.0 * p + 2.0 * h), (1, 2.0 * p + 2.0 * h), (0, 3.0 * p + 3.0 * h)]
+        );
+        assert_eq!(
+            g.bands.iter().map(|b| (b.col, b.cols, b.name.as_str(), b.current)).collect::<Vec<_>>(),
+            [(0, 2, "Big", false), (0, 2, "", false), (0, 1, "", false)]
+        );
+        assert_eq!(g.add, (0, 4.0 * p + 3.0 * h), "ADD A SONG starts its own line after a medley");
     }
 
     #[test]
-    fn a_set_without_medleys_keeps_four_songs_a_line() {
+    fn a_set_without_medleys_keeps_two_songs_a_line() {
         let mut set = demo_set();
         for e in &mut set.entries {
             if let Entry::Song(s) = e {
@@ -539,8 +545,8 @@ mod tests {
         }
         let g = song_grid(&songs_of(&set, Position::start()));
         assert!(g.bands.is_empty());
-        assert_eq!(g.tiles.iter().map(|t| t.0).collect::<Vec<_>>(), [0, 1, 2, 3, 0, 1]);
-        assert_eq!(g.add, (2, GRID_PITCH));
+        assert_eq!(g.tiles.iter().map(|t| t.0).collect::<Vec<_>>(), [0, 1, 0, 1, 0, 1]);
+        assert_eq!(g.add, (0, 3.0 * GRID_PITCH));
     }
 
     #[test]

@@ -89,7 +89,7 @@ mod tests {
 
     #[test]
     fn a_host_that_missed_blocks_this_minute_says_how_many_and_warns() {
-        let h = HostStat { slot: 0, name: "Piano device".into(), cpu: Some(4), playing: true, late: 1134, late_minute: 12, peak_pct: 130, p99_pct: 40, worst_minute_pct: 210, rss_mb: Some(480), faults_minute: 0 };
+        let h = HostStat { slot: 0, name: "Piano device".into(), cpu: Some(4), playing: true, late: 1134, late_minute: 12, peak_pct: 130, p99_pct: 40, worst_minute_pct: 210, rss_mb: Some(480), faults_minute: 0, ..Default::default() };
         let l = host_line(&h);
         assert_eq!((l.core.as_str(), l.now.as_str(), l.worst.as_str(), l.p99.as_str()), ("CPU 4", "130%", "210%", "40%"));
         assert_eq!((l.late.as_str(), l.late_warn), ("12 · 1134 total", true));

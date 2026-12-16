@@ -13,7 +13,7 @@ One row per sound (AUX: your aux keyboard plays it). Tap a row, or touch a Q-Lin
 
 ## Next song
 area: 940 150 316 104
-What comes after this song, so you can get ready. CUT: the change to it is not gapless, so held notes end there (its Gapless is off, or there is no memory for its own copy of a piano, organ or synth device).
+What comes after this song, so you can get ready. NO TAIL: the change to it is not gapless, so held notes end there (its Gapless is off, or there is no memory for its own copy of a piano, organ or synth device).
 
 ## Your hands
 area: 940 262 316 390

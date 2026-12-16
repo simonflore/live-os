@@ -76,19 +76,21 @@ fn title_key_and_tempo_draw_in_the_top_bar() {
 
 #[test]
 fn the_current_step_is_amber_and_moves_with_next() {
-    // Strip cells: 24 + i * 1232/6 wide, at y 72+92 .. 72+128 (under the slim band, 2026-12-12).
-    let cell = |i: u32| (24 + i * 1232 / 6 + 4, 24 + (i + 1) * 1232 / 6 - 10);
-    let amber_in = |snap: &Snapshot, i: u32| {
+    // Concept A v2 flush 56 px step rail (x: 0..1280, y: 72+72..72+126): active step lifts to
+    // elevated slate (Palette.key-on #222733) with a 5 px bottom bar in its step-kind colour.
+    const KEY_ON_RGB: [u8; 3] = [0x22, 0x27, 0x33];
+    let cell = |i: u32| (i * 1280 / 6 + 6, (i + 1) * 1280 / 6 - 6);
+    let lit_in = |snap: &Snapshot, i: u32| {
         let (x0, x1) = cell(i);
-        count(snap, AMBER_RGB, x0, 72 + 96, x1, 72 + 124)
+        count(snap, KEY_ON_RGB, x0, 148, x1, 188)
     };
     let mut st = stage(Position::start());
     let a = render(&st, Page::Perform).unwrap();
     assert!(st.next());
     let b = render(&st, Page::Perform).unwrap();
     save(&b, "perform-step2.ppm");
-    assert!(amber_in(&a, 0) > 2000 && amber_in(&a, 1) < 200, "step 1 lit first");
-    assert!(amber_in(&b, 1) > 2000 && amber_in(&b, 0) < 200, "step 2 lit after Next");
+    assert!(lit_in(&a, 0) > 2000 && lit_in(&a, 1) < 200, "step 1 lit first");
+    assert!(lit_in(&b, 1) > 2000 && lit_in(&b, 0) < 200, "step 2 lit after Next");
 }
 
 /// The demo song 1 with only its "Default" step, as a song with no parts in the setlist app arrives.
@@ -105,20 +107,17 @@ fn one_step_song() -> Stage {
 
 #[test]
 fn a_song_with_one_step_gives_the_step_band_back_to_the_songs() {
-    // Ours, 2026-12-12: a song with only its Default step ate a lot of screen. The band is now
-    // half as high (60 px) with no step name; a song with one step (or none) shows only Next over
-    // the right column, no strip: its songs start at y 58, a song with steps has its band, strip
-    // and songs at y 190. Where the band and strip would be, a one-step song draws nothing amber.
-    let tile_edge = |s: &Snapshot, y: u32| count(s, AMBER_RGB, 24, 72 + y + 20, 28, 72 + y + 40);
+    // Concept A v2 flush grid: a multi-step song has a 128 px banner + step rail (tiles start at
+    // y = 72 + 128 + 56 + 12 = 268); a one-step song reclaims all 128 px so tiles start at y = 140.
+    let tile_edge = |s: &Snapshot, y: u32| count(s, AMBER_RGB, 16, y + 20, 22, y + 50);
     let many = render(&stage(Position::start()), Page::Perform).unwrap();
-    // Song 5 has no steps at all; its tile is on the third line, under the medley's line and name.
-    for (name, st, line) in [("one", one_step_song(), 0), ("none", stage(Position { song: 4, step: 0 }), 164)] {
+    // Song 5 has no steps at all; in the 2-column grid it sits at gy = 2 * 92 + 26 = 210.
+    for (name, st, gy) in [("one", one_step_song(), 0u32), ("none", stage(Position { song: 4, step: 0 }), 210u32)] {
         let one = render(&st, Page::Perform).unwrap();
         save(&one, &format!("perform-{name}-step.ppm"));
-        assert!(tile_edge(&one, 58 + line) > 40 && tile_edge(&one, 190 + line) == 0, "{name}: songs at y 58");
-        assert!(count(&one, AMBER_RGB, 256, 72 + 18, 936, 72 + 128) < 50, "{name}: no now, no strip");
+        assert!(tile_edge(&one, 140 + gy) > 100 && tile_edge(&one, 268 + gy) == 0, "{name}: songs at y 140 + {gy}");
     }
-    assert!(tile_edge(&many, 190) > 40, "steps: songs at y 190");
+    assert!(tile_edge(&many, 268) > 100, "steps: songs at y 268");
 }
 
 #[test]
@@ -126,7 +125,7 @@ fn chords_draw_in_their_area_and_a_song_without_a_chart_says_so() {
     // Chords sit behind the CHORDS tab; Perform opens on the songs.
     let chords = |pos| ui::render_extra(&stage(pos), Page::Perform, |app| app.set_perform_chords(true)).unwrap();
     let with = chords(Position::start());
-    let area = |s: &Snapshot| bright(s, ui::CHORD_X, ui::CHORD_Y, ui::CHORD_X + 900, ui::CHORD_Y + 400);
+    let area = |s: &Snapshot| bright(s, ui::CHORD_X, ui::CHORD_Y, ui::CHORD_X + 728, ui::CHORD_Y + 462);
     let song5 = chords(Position { song: 4, step: 0 });
     assert!(area(&with) > 3000, "chords {}", area(&with));
     assert!(area(&song5) < area(&with) / 4, "no chart: only a short line");
@@ -194,11 +193,10 @@ fn a_resync_keeps_the_player_on_the_same_song() {
 
 #[test]
 fn a_touched_button_lights_up_and_shrinks() {
-    // The Next box (landscape x 948..1256, y 90..150: the page starts under the 72 px top bar, the band is 60 px since
-    // 2026-12-12); a press shows on it and nowhere else.
+    // The Next box sits flush at landscape x 1008..1280, y 72..144; a press shows on it and nowhere else.
     let st = stage(Position::start());
     let idle = render(&st, Page::Perform).unwrap();
-    let held = render_pressed(&st, Page::Perform, 1126.0, 120.0).unwrap();
+    let held = render_pressed(&st, Page::Perform, 1144.0, 108.0).unwrap();
     save(&held, "perform-pressed.ppm");
     let differ = |x0: u32, y0: u32, x1: u32, y1: u32| {
         let mut n = 0;
@@ -212,8 +210,8 @@ fn a_touched_button_lights_up_and_shrinks() {
         }
         n
     };
-    assert!(differ(952, 94, 1252, 146) > 2500, "the Next box did not change while pressed");
-    assert_eq!(differ(24, 300, 900, 700), 0, "the press changed the chords area");
+    assert!(differ(1012, 76, 1276, 140) > 2500, "the Next box did not change while pressed");
+    assert_eq!(differ(16, 266, 744, 700), 0, "the press changed the chords area");
 }
 
 
@@ -223,14 +221,14 @@ fn the_sound_page_shows_each_sound_in_its_pad_colour() {
     st.sound = Some(ui::sound::demo_view());
     let snap = render(&st, Page::Sound).unwrap();
     save(&snap, "sound.ppm");
-    let c = |i: usize| count(&snap, ui::sound::layer_rgb(i), 24, 72 + 40, 404, 72 + 300);
+    let c = |i: usize| count(&snap, ui::sound::layer_rgb(i), 0, 72 + 44, 370, 72 + 308);
     assert!(c(0) > 300 && c(1) > 300 && c(2) > 300, "layer colours {} {} {}", c(0), c(1), c(2));
-    // The selected sound's section colour lights its knob rings.
+    // The selected sound's section colour lights its geometric knob arcs.
     let ring = ui::sound::pad_to_screen([0, 90, 127]);
-    assert!(count(&snap, ring, 444, 72 + 290, 1256, 72 + 526) > 400);
+    assert!(count(&snap, ring, 388, 72 + 268, 1264, 72 + 596) > 400);
     // Without an engine the page says so and draws no sounds.
     let bare = render(&stage(Position { song: 0, step: 1 }), Page::Sound).unwrap();
-    assert!(count(&bare, ui::sound::layer_rgb(0), 24, 72 + 40, 404, 72 + 300) < 20);
+    assert!(count(&bare, ui::sound::layer_rgb(0), 0, 72 + 44, 370, 72 + 308) < 20);
 }
 
 
@@ -269,9 +267,8 @@ fn the_mixer_button_at_the_footers_right_end_pulls_up_the_mixer_sheet() {
         }
     }
     assert!(differ > 100_000, "the sheet did not come up ({differ} pixels changed)");
-    // Each strip on the sheet carries its sound's pad colour along its top.
-    // The sheet stops above the footer (the page keys stay reachable), so it starts at 76 px.
-    assert!(count(&up, ui::sound::layer_rgb(2), 228, 134, 324, 150) > 200);
+    // Flush console channels start at x = 0, y = 72 + 56 = 128, ~153 px wide for 6 strips; strip 2 is x 306..460.
+    assert!(count(&up, ui::sound::layer_rgb(2), 306, 128, 460, 144) > 200);
 }
 
 #[test]
@@ -309,24 +306,22 @@ fn the_light_look_turns_the_screen_light_and_keeps_now_amber() {
     st.sound = Some(v);
     let snap = render(&st, Page::Perform).unwrap();
     save(&snap, "perform-light.ppm");
-    // The page behind the chords is light, the step that is now still amber: its band's lit edge
-    // (design system, 2026-12-09: now is an amber edge and amber digits, not an amber block).
-    let bg = snap.pixels[(450 * snap.width + 400) as usize];
+    // The page surface is light (#f4f3ef), while the active song's 6 px spine stays vivid amber.
+    let bg = snap.pixels[(400 * snap.width + 8) as usize];
     assert!(bg.iter().all(|c| *c > 200), "background {bg:?}");
-    assert!(count(&snap, AMBER_RGB, 256, 90, 262, 210) > 400);
+    assert!(count(&snap, AMBER_RGB, 16, 268, 22, 350) > 400);
 }
 
 #[test]
 fn perform_opens_on_the_songs_with_the_current_one_lit() {
     let snap = render(&stage(Position { song: 3, step: 2 }), Page::Perform).unwrap();
     save(&snap, "perform-songs.ppm");
-    // Tiles 227 px apart from (24, 72 + 190), placed by the grid: song 4 is the medley's second.
+    // 2-column grid from (16, 72 + 128 + 56 + 12 = 268), 368 px column pitch, 360x82 tiles.
     let grid = grid_of(&stage(Position { song: 3, step: 2 }));
     let tile = |i: usize| {
-        let (col, y) = (grid.tiles[i].0 as u32 * 227 + 24, grid.tiles[i].1 as u32 + 262);
-        count(&snap, AMBER_RGB, col, y, col + 219, y + 62)
+        let (col, y) = (grid.tiles[i].0 as u32 * 368 + 16, grid.tiles[i].1 as u32 + 268);
+        count(&snap, AMBER_RGB, col, y, col + 360, y + 82)
     };
-    // The current song's tile has the amber edge (design system, 2026-12-09), the others none.
     assert!(tile(3) > 400, "the current song's tile is lit amber: {}", tile(3));
     assert!(tile(0) < 50 && tile(4) < 50);
 }
@@ -343,16 +338,16 @@ fn the_sound_page_scrolls_to_a_seventh_or_eighth_sound() {
     v.selected = 7;
     st.sound = Some(v);
     let snap = render(&st, Page::Sound).unwrap();
-    let c = |i: usize| count(&snap, ui::sound::layer_rgb(i), 24, 72 + 40, 404, 72 + 552);
+    let c = |i: usize| count(&snap, ui::sound::layer_rgb(i), 0, 72 + 44, 370, 72 + 536);
     assert!(c(7) > 300, "the eighth sound is in view ({})", c(7));
 }
 
 #[test]
 fn the_sounds_card_on_perform_opens_the_sound_page() {
-    // Ours (2026-12-08): tapping the sounds card opened the mixer; MIXER does that now.
+    // Concept A v2: SOUNDS NOW sits at the top of the right pane (x 762..1280, y 200..428).
     let mut st = stage(Position { song: 0, step: 1 });
     st.sound = Some(ui::sound::demo_view());
-    let tapped = ui::render_tapped(&st, Page::Perform, 1100.0, 600.0).unwrap();
+    let tapped = ui::render_tapped(&st, Page::Perform, 1020.0, 300.0).unwrap();
     let sound = render(&st, Page::Sound).unwrap();
     let differ = tapped.pixels.iter().zip(&sound.pixels).filter(|(a, b)| a != b).count();
     assert!(differ < tapped.pixels.len() / 100, "{differ} pixels differ from the Sound page");
@@ -432,8 +427,8 @@ fn the_last_song_tile_adds_a_song() {
     let add = grid_of(&st).add;
     let snap = render(&st, Page::Perform).unwrap();
     save(&snap, "perform-add-song.ppm");
-    // The tile's centre: the grid starts at (24, 72 + 190), tiles 227 px apart, placed by the grid.
-    let (x, y) = (24 + add.0 as u32 * 227 + 110, 72 + 190 + add.1 as u32 + 31);
+    // The tile's centre in the 2-column grid: starts at (16, 268), 368 px col pitch, 360x82 tiles.
+    let (x, y) = (16 + add.0 as u32 * 368 + 180, 268 + add.1 as u32 + 41);
     let opened = Rc::new(RefCell::new(None::<i32>));
     let rec = opened.clone();
     ui::render_tapped_extra(&st, Page::Perform, x as f32, y as f32, move |app| {
@@ -495,17 +490,17 @@ fn a_medley_gets_its_own_line_under_its_name_and_its_songs_beside_the_steps() {
     let snap = render(&st, Page::Perform).unwrap();
     save(&snap, "perform-medley.ppm");
     let band = &grid_of(&st).bands[0];
-    let y = 262 + band.y as u32;
-    // The rule under the name, amber because a medley song plays.
-    assert!(count(&snap, AMBER_RGB, 24, y + 18, 24 + 2 * 227 - 8, y + 20) > 400, "the medley's rule is lit");
+    let y = 268 + band.y as u32;
+    // The 2 px rule under the name, amber because a medley song plays.
+    assert!(count(&snap, AMBER_RGB, 16, y + 20, 16 + 2 * 368 - 8, y + 22) > 400, "the medley's rule is lit");
     // Not playing: the same rule is grey.
     let off = render(&stage(Position::start()), Page::Perform).unwrap();
-    assert!(count(&off, AMBER_RGB, 24, y + 18, 24 + 2 * 227 - 8, y + 20) < 20, "the rule is grey when no medley song plays");
-    // A tap on the strip's first cell (Neon Tide, before the steps) goes to that song.
+    assert!(count(&off, AMBER_RGB, 16, y + 20, 16 + 2 * 368 - 8, y + 22) < 20, "the rule is grey when no medley song plays");
+    // A tap on the flush step rail's first cell (Neon Tide, x 0..196, y 144..198) goes to that song.
     use std::{cell::RefCell, rc::Rc};
     let picked = Rc::new(RefCell::new(None::<i32>));
     let rec = picked.clone();
-    ui::render_tapped_extra(&st, Page::Perform, 100.0, 72.0 + 92.0 + 18.0, move |app| {
+    ui::render_tapped_extra(&st, Page::Perform, 100.0, 171.0, move |app| {
         let rec = rec.clone();
         app.on_pick(move |i| *rec.borrow_mut() = Some(i));
     })
@@ -523,4 +518,27 @@ fn edge_swipes_rest_while_the_morphs_or_pads_window_is_up() {
         render_then(&stage(Position::start()), Page::Sound, open, move |a, _| f.set(a.get_edges_free())).unwrap();
         assert!(!free.get(), "window {i}: the edges swipe while it is up");
     }
+}
+
+#[test]
+fn on_the_light_look_a_gold_chorus_band_prints_dark_ink() {
+    // Seen 2026-12-16: white type on the light look's gold Chorus band was hard to read.
+    let mut st = stage(Position { song: 2, step: 1 });
+    let mut v = ui::sound::demo_view();
+    v.light = true;
+    st.sound = Some(v);
+    let snap = render(&st, Page::Perform).unwrap();
+    let dark = |x0: u32, y0: u32, x1: u32, y1: u32| {
+        let mut n = 0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if snap.pixels[(y * snap.width + x) as usize].iter().all(|c| *c < 60) {
+                    n += 1;
+                }
+            }
+        }
+        n
+    };
+    // "CHORUS" sits at x 294.., y 80..116 on the band.
+    assert!(dark(290, 80, 500, 116) > 300, "dark ink on the band: {}", dark(290, 80, 500, 116));
 }

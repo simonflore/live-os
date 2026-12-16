@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Gigmeister
 # Builds the tester package: dist/live-os-<version>-aarch64.tar.gz with the binaries, the start and stop
-# scripts, live.conf.example, Basic Keys, install.sh, uninstall.sh, INSTALL.md, LICENSE, THIRD-PARTY.md,
+# scripts, live.conf.example, Basic Keys, Live FX, the Launchers tile, install.sh, uninstall.sh, INSTALL.md, LICENSE, THIRD-PARTY.md,
 # THIRD-PARTY-LICENSES.txt, SOURCE.md (where the matching source is) and SHA256SUMS. Nothing personal
 # goes in: no extensions, no device table, no private plugins. Builds only; it publishes nothing.
 # usage: tools/release/package.sh [VERSION]      (default: the date and the commit)
@@ -17,11 +17,15 @@ OUT="dist/$NAME"
 
 [ "${SKIP_BUILD:-}" = 1 ] || LIVEOS_COMMIT="$COMMIT" tools/release/build.sh
 rm -rf "$OUT" "dist/$NAME.tar.gz"
-mkdir -p "$OUT/bin" "$OUT/live" "$OUT/plugins/Basic Keys/VST"
+mkdir -p "$OUT/bin" "$OUT/live" "$OUT/plugins/Basic Keys/VST" "$OUT/plugins/Live FX/VST"
 for b in engined lived livectl mpc-ui vsthost superd; do cp "$REL/$b" "$OUT/bin/"; done
 cp tools/boot/live-start.sh tools/boot/live-stop.sh tools/boot/live-update.sh tools/boot/live.conf.example tools/boot/stock-check.sh tools/boot/stock-firmware "$OUT/live/"
 cp plugins/basic-keys/plugin.json "$OUT/plugins/Basic Keys/"
 cp "$REL/libbasic_keys.so" "$OUT/plugins/Basic Keys/VST/basic-keys-arm64.so"
+cp plugins/live-fx/plugin.json "$OUT/plugins/Live FX/"
+cp "$REL/liblive_fx.so" "$OUT/plugins/Live FX/VST/live-fx-arm64.so"
+mkdir -p "$OUT/Launchers"
+cp -R tools/launchers/live-os "$OUT/Launchers/live-os"
 cp tools/release/install.sh tools/release/uninstall.sh docs/INSTALL.md LICENSE THIRD-PARTY.md "$OUT/"
 tools/release/third-party.sh "$OUT/THIRD-PARTY-LICENSES.txt"
 echo "$VER" > "$OUT/VERSION"

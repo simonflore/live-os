@@ -30,7 +30,7 @@ SETTLE="${LIVEOS_UPDATE_SETTLE:-90}"
 LIVE="$ROOT/live"
 U="$ROOT/update"
 PREV="$U/previous"
-# What a version is, besides bin/: these files of live/ and the Basic Keys plugin.
+# What a version is, besides bin/: these files of live/ and the plugins Live OS ships (Basic Keys, Live FX).
 FILES="live-start.sh live-stop.sh live-update.sh live.conf.example uninstall.sh VERSION"
 from=none
 to=none
@@ -96,13 +96,14 @@ copy_version() {
         cp "$src/$f" "$dst/.$f.new" || return 1
         mv "$dst/.$f.new" "$dst/$f" || return 1
     done
-    if [ -d "$src/plugins/Basic Keys" ]; then
+    for p in "Basic Keys" "Live FX"; do
+        [ -d "$src/plugins/$p" ] || continue
         mkdir -p "$dst/plugins" || return 1
-        rm -rf "$dst/plugins/.Basic Keys.new"
-        cp -R "$src/plugins/Basic Keys" "$dst/plugins/.Basic Keys.new" || return 1
-        rm -rf "$dst/plugins/Basic Keys"
-        mv "$dst/plugins/.Basic Keys.new" "$dst/plugins/Basic Keys" || return 1
-    fi
+        rm -rf "$dst/plugins/.$p.new"
+        cp -R "$src/plugins/$p" "$dst/plugins/.$p.new" || return 1
+        rm -rf "$dst/plugins/$p"
+        mv "$dst/plugins/.$p.new" "$dst/plugins/$p" || return 1
+    done
 }
 
 keep_previous() {
@@ -112,8 +113,8 @@ keep_previous() {
     mv "$PREV.new" "$PREV"
 }
 
-# The stock app's copy of Basic Keys (install.sh puts it there unless --no-plugin).
-VST="$(dirname "$ROOT")/VST2 Plugins/Live OS - VST - Basic Keys"
+# The stock app's copies of the plugins Live OS ships (install.sh puts them there unless --no-plugin).
+VST2="$(dirname "$ROOT")/VST2 Plugins"
 
 put_back() {
     [ -f "$PREV/VERSION" ] && [ -d "$PREV/bin" ] || return 1
@@ -123,11 +124,14 @@ put_back() {
         [ -f "$b" ] || continue
         [ -f "$PREV/bin/$(basename "$b")" ] || rm -f "$b"
     done
-    if [ -d "$VST" ] && [ -d "$PREV/plugins/Basic Keys" ]; then
-        rm -rf "$VST.new"
-        cp -R "$PREV/plugins/Basic Keys" "$VST.new" && rm -rf "$VST" && mv "$VST.new" "$VST" \
-            || log "could not put back $VST"
-    fi
+    for p in "Basic Keys" "Live FX"; do
+        VST="$VST2/Live OS - VST - $p"
+        if [ -d "$VST" ] && [ -d "$PREV/plugins/$p" ]; then
+            rm -rf "$VST.new"
+            cp -R "$PREV/plugins/$p" "$VST.new" && rm -rf "$VST" && mv "$VST.new" "$VST" \
+                || log "could not put back $VST"
+        fi
+    done
     return 0
 }
 

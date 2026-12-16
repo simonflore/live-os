@@ -64,7 +64,7 @@ export component PedalTile inherits Rectangle {
             height: 18px;
             vertical-alignment: center;
             text: root.pedal.unit >= 0 ? "RACK" : "PLUGIN";
-            font-size: Type.sz(11px);
+            font-size: Type.sz(12px);
             overflow: elide;
         }
         Text {
@@ -81,12 +81,12 @@ export component PedalTile inherits Rectangle {
             color: root.pedal.on ? Palette.ink : Palette.over;
         }
     }
-    // The footswitch row.
+    // The footswitch row: active ON lights green, bypassed sinks.
     Pressable {
         y: parent.height - 34px;
         width: parent.width;
         height: 34px;
-        background: transparent;
+        background: root.pedal.on ? Palette.ok.mix(Palette.card, 0.14) : transparent;
         clicked => { root.stomp(); }
         Rectangle { x: 0; y: 0; width: parent.width; height: 1px; background: Palette.key-edge; }
         Rectangle {
@@ -103,7 +103,8 @@ export component PedalTile inherits Rectangle {
             height: parent.height;
             vertical-alignment: center;
             text: root.pedal.on ? "ON" : "BYPASSED";
-            font-size: Type.sz(11px);
+            font-size: Type.sz(12px);
+            color: root.pedal.on ? Palette.ok : Palette.over;
             overflow: elide;
         }
     }

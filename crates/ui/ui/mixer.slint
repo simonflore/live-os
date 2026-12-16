@@ -42,7 +42,7 @@ export struct StripItem {
     solo: bool,
 }
 
-// A meter as a column of LEDs: green, amber from -9 dBFS, red from 0 dBFS (the top 6 dB are over).
+// A meter as a column of opaque LEDs: green, amber from -9 dBFS, red from 0 dBFS (top 6 dB over).
 export component LedMeter inherits Rectangle {
     in property <float> level;
     in property <float> hold;
@@ -60,19 +60,18 @@ export component LedMeter inherits Rectangle {
         property <bool> mark: !root.down && root.hold > 0.01 && floor(root.hold * root.segments - 0.0001) == i;
         x: 1px;
         width: parent.width - 2px;
-        height: root.seg - 1px;
+        height: max(1px, root.seg - 1px);
         y: parent.height - 1px - (i + 1) * root.seg;
         border-radius: 1px;
-        background: root.down ? root.down-color : (self.db > 0 ? Palette.red : (self.db > -9 ? Palette.orange : Palette.green));
-        opacity: self.lit || self.mark ? 1.0 : 0.09;
+        background: !(self.lit || self.mark) ? Palette.seg-off : (root.down ? root.down-color : (self.db > 0 ? Palette.red : (self.db > -9 ? Palette.orange : Palette.green)));
     }
 }
 
 // A clip light: dark, then red with CLIP while lit.
 component ClipLight inherits Rectangle {
     in property <bool> lit;
-    height: 14px;
-    border-radius: 3px;
+    height: 16px;
+    border-radius: Shape.key;
     background: root.lit ? Palette.red : Palette.act-off;
     border-width: 1px;
     border-color: root.lit ? Palette.red : Palette.act-off-edge;
@@ -83,16 +82,16 @@ component ClipLight inherits Rectangle {
         vertical-alignment: center;
         text: "CLIP";
         font-family: Type.face;
-        font-size: Type.sz(10px);
+        font-size: Type.sz(11px);
         font-weight: 700;
-        letter-spacing: 1.5px;
+        letter-spacing: 1.4px;
         color: root.lit ? Palette.on-act : Palette.act-off-ink;
     }
 }
 
-// Ours (2026-12-08, from the Apple exercise): meter and fader are one capsule. The LEDs inside are
-// the level (red above 0 dBFS), the bright line across is the fader, the thin mark the peak hold.
-// Drag anywhere on it: each 0.5 dB step sends its change once. A clip lights the capsule's rim.
+// Ours (2026-12-16, Concept A v2): meter and fader are one opaque hardware capsule. Accurate
+// green -> amber (-9 dB) -> red (0 dB) dBFS LED ladder with peak hold, the fader's 0 dB ticks beside it,
+// and crisp white fader handle. Drag anywhere in 0.5 dB steps; double-tap returns to 0 dB.
 component Capsule inherits Rectangle {
     in property <float> level;
     in property <float> hold;
@@ -113,45 +112,44 @@ component Capsule inherits Rectangle {
     property <float> sent;
     border-radius: Shape.key;
     background: Palette.well;
-    border-width: 2px;
-    border-color: root.clipped ? Palette.red : (ta.pressed ? root.tint : Palette.hairline);
-    drop-shadow-blur: root.clipped ? 16px : 0px;
-    drop-shadow-color: Palette.red.transparentize(40%);
-    // The fader's share of the capsule, faintly filled from the bottom.
-    Rectangle {
-        x: 4px;
-        width: parent.width - 8px;
-        y: root.pad + (1 - root.pos) * root.track;
-        height: root.pos * root.track + root.pad - 4px;
-        border-radius: Shape.key;
-        background: Palette.faint;
-    }
+    border-width: 1px;
+    border-color: root.clipped ? Palette.red : (ta.pressed ? root.tint : Palette.rule);
+    // Opaque dBFS LED ladder: green, amber > -9 dBFS, red > 0 dBFS; muted/dimmed strips go slate.
     for i in root.segments: Rectangle {
         property <float> db: -60 + 66 * (i + 1) / root.segments;
         property <bool> lit: root.level * root.segments > i;
         property <bool> mark: root.hold > 0.01 && floor(root.hold * root.segments - 0.0001) == i;
-        x: 10px;
-        width: parent.width - 20px;
-        height: root.seg - 2px;
+        x: 6px;
+        width: parent.width - 12px;
+        height: max(2px, root.seg - 2px);
         y: parent.height - root.pad - (i + 1) * root.seg + 1px;
-        border-radius: 2px;
-        background: self.db > 0 ? Palette.red : (root.dim ? Palette.muted : root.tint);
-        opacity: self.lit ? 0.92 : (self.mark ? 0.7 : 0.06);
+        border-radius: 1px;
+        background: !(self.lit || self.mark) ? Palette.seg-off : (root.dim ? Palette.muted : (self.db > 0 ? Palette.red : (self.db > -9 ? Palette.orange : Palette.green)));
     }
-    // The fader: a bright line with a nub at each side.
+    // The fader's 0 dB (unity) mark: two ticks in the margins beside the ladder, on the fader's
+    // scale. Not a line across the ladder, which reads in dBFS and would put "0 dB" at about
+    // -9 dBFS (review 2026-12-16).
+    for side in 2: Rectangle {
+        visible: root.lo-db <= 0 && root.hi-db >= 0 && root.hi-db > root.lo-db;
+        x: side == 0 ? 0px : parent.width - 5px;
+        width: 5px;
+        y: root.pad + (1 - (0 - root.lo-db) / max(0.001, root.hi-db - root.lo-db)) * root.track;
+        height: 2px;
+        background: Palette.ink2;
+    }
+    // The fader handle: crisp horizontal bar.
     Rectangle {
         x: 2px;
         width: parent.width - 4px;
         y: root.pad + (1 - root.pos) * root.track - 3px;
         height: 6px;
-        border-radius: 3px;
+        border-radius: 2px;
         background: root.dim ? Palette.muted : Palette.ink;
-        drop-shadow-blur: 0px;
     }
     if root.clipped: Rectangle {
-        x: (parent.width - 44px) / 2;
-        y: 10px;
-        width: 44px;
+        x: (parent.width - 46px) / 2;
+        y: 8px;
+        width: 46px;
         height: 18px;
         border-radius: Shape.key;
         background: Palette.red;
@@ -163,7 +161,7 @@ component Capsule inherits Rectangle {
             text: "CLIP";
             font-family: Type.face;
             font-size: Type.sz(11px);
-            font-weight: 700;
+            font-weight: 800;
             letter-spacing: 1px;
             color: Palette.on-act;
         }
@@ -212,7 +210,8 @@ component SendBar inherits Rectangle {
         vertical-alignment: center;
         text: root.letter;
         font-family: Type.face;
-        font-size: Type.sz(11px);
+        font-size: Type.sz(12px);
+        font-weight: 700;
         color: Palette.muted;
     }
     Rectangle {
@@ -220,47 +219,55 @@ component SendBar inherits Rectangle {
         y: 3px;
         width: parent.width - 14px;
         height: 6px;
-        border-radius: 3px;
+        border-radius: 2px;
         background: Palette.well;
         Rectangle {
             x: 0;
             width: parent.width * root.val;
             height: parent.height;
-            border-radius: 3px;
+            border-radius: 2px;
             background: root.tint;
         }
     }
 }
 
-// A strip's toggle: a full-width row, in its colour when on.
+// A flat anodized strip toggle with crisp 3px top LED bar when lit.
 component StripButton inherits Pressable {
     in property <string> text;
     in property <string> icon;
     in property <bool> on;
     in property <color> tint;
-    height: 44px;
+    height: 56px;
     border-radius: Shape.key;
-    // A key: on, its face lifts and its edge lights in the strip's colour; the legend stays ink.
+    clip: true;
     background: root.on ? Palette.key-on : Palette.key;
-    border-width: root.on ? 2px : 1px;
+    border-width: 1px;
     border-color: root.on ? root.tint : Palette.key-edge;
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: 3px;
+        background: root.on ? root.tint : Palette.lamp-off;
+    }
     if root.icon != "": Icon {
         x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
-        width: 20px;
-        height: 20px;
+        y: (parent.height - self.height) / 2 + 1px;
+        width: 22px;
+        height: 22px;
         name: root.icon;
-        tint: root.on ? Palette.ink : Palette.text2;
+        tint: root.on ? root.tint : Palette.ink2;
     }
     if root.icon == "": Text {
+        y: 1px;
         width: parent.width;
         height: parent.height;
         horizontal-alignment: center;
         vertical-alignment: center;
         text: root.text;
-        font-size: Type.sz(17px);
-        font-weight: 700;
-        color: root.on ? Palette.ink : Palette.muted;
+        font-size: Type.sz(16px);
+        font-weight: 800;
+        color: root.on ? root.tint : Palette.ink2;
     }
 }
 
@@ -269,6 +276,8 @@ component StripView inherits Rectangle {
     in property <int> number;
     // The big wheel turns its level: touching the capsule selects it (2026-12-08).
     in property <bool> focused;
+    // Another sound on the desk is soloed: dim this channel's meter and face.
+    in property <bool> solo-dim;
     callback select();
     callback nudge(float);
     callback mute();
@@ -276,55 +285,69 @@ component StripView inherits Rectangle {
     callback solo();
     // A double tap on its name: open the sound's plugin (2026-12-08).
     callback open();
-    // Scenes are on (Settings): the strip shows its II button beside the mute.
+    // Scenes are on (Settings): the strip shows its II button above Solo & Mute.
     in property <bool> scenes;
     // Dragging its name moves the sound left or right (free slots, docs/simple-mode.md).
     in property <bool> lifted;
     callback drag-to(length);
     callback dropped(length);
-    border-radius: Shape.key;
-    background: Palette.card;
-    border-width: root.focused || root.lifted ? 2px : 1px;
-    border-color: root.focused || root.lifted ? Palette.edit : Palette.border;
+    property <bool> muted-or-dim: root.item.mute || root.solo-dim;
+    property <bool> side-by-side: self.width >= 108px;
+    clip: true;
+    background: root.focused || root.lifted ? Palette.key-on : (root.item.kind == 0 ? Palette.card : Palette.surface);
+    // Right flush divider rule between console channels.
+    Rectangle {
+        x: parent.width - 1px;
+        y: 0;
+        width: 1px;
+        height: parent.height;
+        background: Palette.rule;
+    }
+    if root.focused || root.lifted: Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        border-width: 2px;
+        border-color: Palette.edit;
+    }
     // The strip's colour along its top, like a scribble strip's tape.
     Rectangle {
         x: 0;
         y: 0;
         width: parent.width;
         height: 4px;
-        border-radius: 2px;
-        background: root.item.mute ? root.item.color.transparentize(70%) : root.item.color;
+        background: root.muted-or-dim ? root.item.color.transparentize(70%) : root.item.color;
     }
     if root.item.kind == 0: Mono {
         x: 8px;
         y: 10px;
         text: root.number;
-        font-size: Type.sz(15px);
-        color: root.item.color;
+        font-size: Type.sz(16px);
+        color: Palette.tone-ink(root.item.color);
     }
     if root.item.kind != 0: Icon {
-        x: 7px;
+        x: 8px;
         y: 10px;
-        width: 15px;
-        height: 15px;
-        stroke: 2.2px;
+        width: 16px;
+        height: 16px;
         name: root.item.kind == 1 ? "wave" : "fx";
         tint: root.item.color;
     }
     Text {
-        x: 23px;
-        y: 10px;
-        width: parent.width - 27px;
+        x: 26px;
+        y: 9px;
+        width: parent.width - 32px;
         text: root.item.name;
-        font-size: Type.sz(14px);
-        font-weight: 700;
-        color: root.item.mute ? Palette.muted : Palette.text;
+        font-size: Type.sz(15px);
+        font-weight: 800;
+        color: root.muted-or-dim ? Palette.muted : Palette.ink;
         overflow: elide;
     }
     Text {
         x: 8px;
         y: 30px;
-        width: parent.width - 14px;
+        width: parent.width - 16px;
         text: root.item.loading ? "loading…" : (root.item.failed ? "stopped" : root.item.detail);
         font-size: Type.sz(13px);
         color: root.item.failed ? Palette.red : Palette.muted;
@@ -334,7 +357,7 @@ component StripView inherits Rectangle {
         x: 0;
         y: 0;
         width: parent.width;
-        height: 50px;
+        height: 54px;
         moved => { root.drag-to(self.mouse-x - self.pressed-x); }
         pointer-event(e) => {
             if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) {
@@ -352,11 +375,13 @@ component StripView inherits Rectangle {
         }
     }
     property <duration> last-tap: -10s;
+    // Tall hardware fader + opaque dBFS LED capsule.
+    property <length> cap-h: root.item.kind == 0 ? (root.scenes ? 302px : 344px) : 448px;
     Capsule {
         x: 8px;
-        y: 52px;
+        y: 54px;
         width: parent.width - 16px;
-        height: 300px;
+        height: root.cap-h;
         level: root.item.meter;
         hold: root.item.hold;
         clipped: root.item.clip;
@@ -365,18 +390,20 @@ component StripView inherits Rectangle {
         lo-db: root.item.lo-db;
         hi-db: root.item.hi-db;
         tint: root.item.color;
-        dim: root.item.mute;
+        dim: root.muted-or-dim;
         nudge(d) => { root.nudge(d); }
         touched => { root.select(); }
     }
-    // The level; a tap brings it back to 0 dB.
+    // Recessed OLED level readout; a tap resets to 0 dB.
     Pressable {
-        x: 6px;
-        y: 360px;
-        width: parent.width - 12px;
-        height: 32px;
-        border-radius: 4px;
-        background: Palette.well;
+        x: 8px;
+        y: 54px + root.cap-h + 8px;
+        width: parent.width - 16px;
+        height: 36px;
+        border-radius: Shape.key;
+        background: Palette.oled-well;
+        border-width: 1px;
+        border-color: Palette.key-edge;
         Mono {
             width: parent.width;
             height: parent.height;
@@ -384,7 +411,7 @@ component StripView inherits Rectangle {
             vertical-alignment: center;
             text: root.item.level-text;
             font-size: Type.sz(17px);
-            color: root.item.level-db == 0 ? Palette.text2 : Palette.text;
+            color: root.item.level-db == 0 ? Palette.oled-ink2 : Palette.oled-ink;
         }
         clicked => {
             if (root.item.level-db != 0) {
@@ -392,74 +419,77 @@ component StripView inherits Rectangle {
             }
         }
     }
-    // Its sends only when this sound uses them (2026-12-08: not at all times), in the FX
-    // page's colours: reverb, delay, Send 3, Send 4.
+    // Used sends packed cleanly under the dB readout.
     property <[float]> sends: [root.item.send-r, root.item.send-d, root.item.send-3, root.item.send-4];
     property <[int]> used: [root.item.send-r > 0 ? 1 : 0, root.item.send-d > 0 ? 1 : 0, root.item.send-3 > 0 ? 1 : 0, root.item.send-4 > 0 ? 1 : 0];
     for v[k] in root.sends: SendBar {
-        // One row each, used ones packed from the top.
         property <int> line: k == 0 ? 0 : k == 1 ? root.used[0] : k == 2 ? root.used[0] + root.used[1] : root.used[0] + root.used[1] + root.used[2];
         visible: root.item.kind == 0 && v > 0;
         x: 8px;
-        y: 402px + self.line * 18px;
+        y: 54px + root.cap-h + 50px + self.line * 15px;
         width: parent.width - 16px;
         letter: k == 0 ? "R" : k == 1 ? "D" : k == 2 ? "3" : "4";
         val: v;
         tint: k == 0 ? Palette.fx-reverb : k == 1 ? Palette.fx-delay : k == 2 ? Palette.fx-rack1 : Palette.fx-rack2;
     }
-    // Stacked, one per row (2026-12-08: two side by side was too much): II when scenes
-    // are on, solo, mute at the bottom.
+    // Stage-safe 56px console buttons: Scene (when on), then side-by-side Solo & Mute (or stacked when narrow).
     if root.item.kind == 0 && root.scenes: StripButton {
-        x: 6px;
-        width: parent.width - 12px;
-        y: parent.height - 144px;
-        // Which scenes it plays on, I+II, I or II: a tap moves on (2026-12-08).
-        text: root.item.in-i && root.item.in-ii ? "I+II" : (root.item.in-ii ? "II" : (root.item.in-i ? "I" : "—"));
+        x: 8px;
+        width: parent.width - 16px;
+        y: parent.height - (root.side-by-side ? 122px : 162px);
+        height: root.side-by-side ? 52px : 46px;
+        text: root.item.in-i && root.item.in-ii ? "I + II" : (root.item.in-ii ? "SCENE II" : (root.item.in-i ? "SCENE I" : "—"));
         on: !(root.item.in-i && root.item.in-ii);
         tint: Palette.amber;
         clicked => { root.scene(); }
     }
     if root.item.kind == 0: StripButton {
-        x: 6px;
-        width: parent.width - 12px;
-        y: parent.height - 96px;
-        text: "S";
+        x: 8px;
+        width: root.side-by-side ? (parent.width - 22px) / 2 : parent.width - 16px;
+        y: parent.height - (root.side-by-side ? 64px : 110px);
+        height: root.side-by-side ? 56px : 48px;
+        icon: "solo";
         on: root.item.solo;
-        tint: Palette.green;
+        tint: Palette.ok;
         clicked => { root.solo(); }
     }
     if root.item.kind == 0: StripButton {
-        x: 6px;
-        width: parent.width - 12px;
-        y: parent.height - 48px;
+        x: root.side-by-side ? 8px + (parent.width - 22px) / 2 + 6px : 8px;
+        width: root.side-by-side ? (parent.width - 22px) / 2 : parent.width - 16px;
+        y: parent.height - (root.side-by-side ? 64px : 56px);
+        height: root.side-by-side ? 56px : 48px;
         icon: root.item.mute ? "mute" : "speaker";
         on: root.item.mute;
-        tint: Palette.red;
+        tint: Palette.act;
         clicked => { root.mute(); }
     }
 }
 
-// A labelled corner box on the right side.
+// A flush hardware console section in the right master column.
 component Panel inherits Rectangle {
     in property <string> title;
     in property <string> icon;
-    border-radius: Shape.key;
     background: Palette.card;
-    border-width: 1px;
-    border-color: Palette.border;
+    Rectangle {
+        x: 0;
+        y: parent.height - 1px;
+        width: parent.width;
+        height: 1px;
+        background: Palette.rule;
+    }
     Icon {
-        x: 12px;
-        y: 10px;
-        width: 14px;
-        height: 14px;
+        x: 14px;
+        y: 12px;
+        width: 15px;
+        height: 15px;
         stroke: 2.2px;
         name: root.icon;
         tint: Palette.muted;
     }
     Label {
-        x: 32px;
-        y: 10px;
-        height: 14px;
+        x: 36px;
+        y: 12px;
+        height: 15px;
         vertical-alignment: center;
         text: root.title;
     }
@@ -495,37 +525,134 @@ export component MixerPage inherits Rectangle {
     // The value the big wheel turns (see app.slint).
     in property <string> wheel-focus;
     callback focus-wheel(string, string, float);
-    // The empty slots at the end of each group: add a sound to the step, or an FX.
+    // Sub-header actions: add a sound, open FX, or close the console sheet.
     callback add-sound();
     callback add-fx();
+    callback close();
     // A sound's plugin, opened by a double tap on its strip's name.
     callback open-sound(int);
     // The Engine card: opens the engine stats sheet.
     callback open-engine();
 
-    property <length> area: 880px;
-    property <length> gap: 6px;
-    property <length> group-gap: 16px;
-    // One slot more per group: the + at the end of the sounds and of the returns.
-    property <int> slots: root.strips.length + 2;
-    property <length> w: min(96px, (root.area - root.group-gap - (root.slots - 1) * root.gap) / root.slots);
+    background: Palette.surface;
 
-    Label {
-        x: 24px;
-        y: 14px;
-        text: "SOUNDS  ·  " + root.step-name.to-uppercase();
-        color: Palette.muted;
+    // Detect if any sound channel is soloed so non-soloed sound strips dim like a console.
+    property <bool> any-solo: (root.strips.length > 0 && root.strips[0].solo)
+        || (root.strips.length > 1 && root.strips[1].solo)
+        || (root.strips.length > 2 && root.strips[2].solo)
+        || (root.strips.length > 3 && root.strips[3].solo)
+        || (root.strips.length > 4 && root.strips[4].solo)
+        || (root.strips.length > 5 && root.strips[5].solo)
+        || (root.strips.length > 6 && root.strips[6].solo)
+        || (root.strips.length > 7 && root.strips[7].solo);
+
+    // ---- Flush 56px Console Sub-Header (0..1280px)
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: 56px;
+        background: Palette.bar;
+        Rectangle { x: 0; y: 55px; width: parent.width; height: 1px; background: Palette.key-edge; }
+        Icon { x: 16px; y: 17px; width: 22px; height: 22px; name: "mixer"; tint: Palette.now; }
+        Label {
+            x: 48px;
+            y: 0;
+            height: 55px;
+            vertical-alignment: center;
+            text: "CONSOLE MIXER  ·  " + root.step-name.to-uppercase();
+            color: Palette.ink;
+        }
+        // Action keys right-aligned: + SOUND, + FX, DONE.
+        Pressable {
+            x: parent.width - 404px;
+            y: 4px;
+            width: 140px;
+            height: 48px;
+            border-radius: Shape.key;
+            background: Palette.key;
+            border-width: 1px;
+            border-color: Palette.key-edge;
+            clicked => { root.add-sound(); }
+            Icon { x: 14px; y: 14px; width: 20px; height: 20px; name: "plus"; tint: Palette.edit; }
+            Text {
+                x: 40px;
+                width: parent.width - 48px;
+                height: parent.height;
+                vertical-alignment: center;
+                text: "SOUND";
+                font-family: Type.face;
+                font-size: Type.small;
+                font-weight: 800;
+                letter-spacing: 1px;
+                color: Palette.ink;
+            }
+        }
+        Pressable {
+            x: parent.width - 256px;
+            y: 4px;
+            width: 116px;
+            height: 48px;
+            border-radius: Shape.key;
+            background: Palette.key;
+            border-width: 1px;
+            border-color: Palette.key-edge;
+            clicked => { root.add-fx(); }
+            Icon { x: 14px; y: 14px; width: 20px; height: 20px; name: "fx"; tint: Palette.fx-reverb; }
+            Text {
+                x: 40px;
+                width: parent.width - 48px;
+                height: parent.height;
+                vertical-alignment: center;
+                text: "FX";
+                font-family: Type.face;
+                font-size: Type.small;
+                font-weight: 800;
+                letter-spacing: 1px;
+                color: Palette.ink;
+            }
+        }
+        Pressable {
+            x: parent.width - 132px;
+            y: 4px;
+            width: 120px;
+            height: 48px;
+            border-radius: Shape.key;
+            background: Palette.key-on;
+            border-width: 1px;
+            border-color: Palette.key-edge;
+            clicked => { root.close(); }
+            Icon { x: 14px; y: 14px; width: 20px; height: 20px; name: "down"; tint: Palette.ink; }
+            Text {
+                x: 42px;
+                width: parent.width - 48px;
+                height: parent.height;
+                vertical-alignment: center;
+                text: "DONE";
+                font-family: Type.face;
+                font-size: Type.small;
+                font-weight: 800;
+                letter-spacing: 1px;
+                color: Palette.ink;
+            }
+        }
     }
+
+    // ---- Left Flush Channel Desk (0..924px, y: 56..664px)
+    property <length> area: 924px;
+    property <length> group-gap: root.sounds > 0 && root.strips.length > root.sounds ? 4px : 0px;
+    property <length> w: min(168px, (root.area - root.group-gap) / max(1, root.strips.length));
     // A sound's strip being dragged by its name, and the place it would go.
     property <int> drag-from: -1;
     property <int> drag-to: -1;
     for s[i] in root.strips: StripView {
-        x: 24px + (i >= root.sounds ? i + 1 : i) * (root.w + root.gap) + (i >= root.sounds ? root.group-gap : 0);
-        y: 36px;
+        x: i * root.w + (i >= root.sounds ? root.group-gap : 0px);
+        y: 56px;
         width: root.w;
-        height: 588px;
+        height: 608px;
         item: s;
         number: i + 1;
+        solo-dim: root.any-solo && s.kind == 0 && !s.solo;
         property <string> run: s.kind == 0 ? "{\"cmd\":\"layer_level\",\"layer\":" + s.index + ",\"delta_db\":%D}"
             : s.kind == 1 ? "{\"cmd\":\"line_level\",\"delta_db\":%D}"
             : s.index >= 2 ? "{\"cmd\":\"bus_return\",\"bus\":" + (s.index - 2) + ",\"delta_db\":%D}"
@@ -538,7 +665,6 @@ export component MixerPage inherits Rectangle {
             } else if (s.kind == 1) {
                 root.send("{\"cmd\":\"line_level\",\"delta_db\":" + d + "}");
             } else if (s.index >= 2) {
-                // Send 3 and Send 4: their return level.
                 root.send("{\"cmd\":\"bus_return\",\"bus\":" + (s.index - 2) + ",\"delta_db\":" + d + "}");
             } else {
                 root.send("{\"cmd\":\"fx\",\"unit\":" + s.index + ",\"param\":\"level\",\"delta\":" + d + "}");
@@ -553,7 +679,7 @@ export component MixerPage inherits Rectangle {
         drag-to(dx) => {
             if (s.kind == 0 && (dx > 20px || dx < -20px || root.drag-from == i)) {
                 root.drag-from = i;
-                root.drag-to = max(0, min(root.sounds - 1, round(i + dx / (root.w + root.gap))));
+                root.drag-to = max(0, min(root.sounds - 1, round(i + dx / root.w)));
             }
         }
         dropped(dx) => {
@@ -564,204 +690,216 @@ export component MixerPage inherits Rectangle {
             root.drag-to = -1;
         }
     }
+    // Group separator bar between sound channels and line/FX returns.
+    if root.group-gap > 0: Rectangle {
+        x: root.sounds * root.w;
+        y: 56px;
+        width: root.group-gap;
+        height: 608px;
+        background: Palette.key-edge;
+    }
     // Where the dragged strip goes: a line between strips.
     if root.drag-from >= 0 && root.drag-to != root.drag-from: Rectangle {
-        x: 24px + (root.drag-to > root.drag-from ? root.drag-to + 1 : root.drag-to) * (root.w + root.gap) - root.gap / 2 - 2px;
-        y: 30px;
+        x: (root.drag-to > root.drag-from ? root.drag-to + 1 : root.drag-to) * root.w - 2px;
+        y: 56px;
         width: 4px;
-        height: 600px;
-        border-radius: 2px;
+        height: 608px;
         background: Palette.edit;
     }
-    // Empty slots: + adds a sound to this step, or an FX. No words; the icon says it.
-    for slot[k] in [root.sounds, root.slots - 1]: Pressable {
-        x: 24px + slot * (root.w + root.gap) + (k == 1 ? root.group-gap : 0);
-        y: 36px;
-        width: root.w;
-        height: 588px;
-        border-radius: Shape.key;
-        border-width: 1px;
-        border-color: Palette.border;
-        background: Palette.faint;
-        Icon {
-            x: (parent.width - 32px) / 2;
-            y: 120px;
-            width: 32px;
-            height: 32px;
-            name: "plus";
-            tint: Palette.text2;
-        }
-        Icon {
-            x: (parent.width - 24px) / 2;
-            y: 166px;
-            name: k == 0 ? "sound" : "fx";
-            tint: Palette.muted;
-        }
-        clicked => { if (k == 0) { root.add-sound(); } else { root.add-fx(); } }
+
+    // Structural 2px vertical divider before Master column.
+    Rectangle {
+        x: 924px;
+        y: 56px;
+        width: 2px;
+        height: 608px;
+        background: Palette.key-edge;
     }
 
-    // ------------------------------------------------ master
+    // ---- Right Master Column (926..1280px, width 354px, y: 56..664px)
     Panel {
-        x: 924px;
-        y: 36px;
-        width: 332px;
-        height: 290px;
+        x: 926px;
+        y: 56px;
+        width: 354px;
+        height: 294px;
         title: "MAIN OUT";
         icon: "speaker";
-        // MIX: before the limiter; OUT: what leaves; LIM: the limiter's reduction.
-        for m[i] in [
-            { name: "MIX", level: root.mix-meter, hold: root.mix-hold, clip: root.mix-clip },
-            { name: "OUT", level: root.out-meter, hold: root.out-hold, clip: root.out-clip },
-        ]: Rectangle {
-            x: 16px + i * 50px;
-            y: 36px;
-            width: 40px;
-            height: 240px;
-            ClipLight {
-                x: 0;
-                y: 0;
-                width: parent.width;
-                lit: m.clip;
-            }
-            LedMeter {
-                y: 20px;
-                width: parent.width;
-                height: 200px;
-                level: m.level;
-                hold: m.hold;
-            }
-            Label {
-                y: 226px;
-                width: parent.width;
-                horizontal-alignment: center;
-                text: m.name;
-                font-size: Type.sz(12px);
-            }
-        }
+        // Recessed OLED meter bridge bay for MIX / OUT / LIM.
         Rectangle {
-            x: 116px;
+            x: 12px;
             y: 36px;
-            width: 24px;
-            height: 240px;
+            width: 174px;
+            height: 246px;
+            border-radius: Shape.key;
+            background: Palette.oled-well;
+            border-width: 1px;
+            border-color: Palette.key-edge;
+            for m[i] in [
+                { name: "MIX", level: root.mix-meter, hold: root.mix-hold, clip: root.mix-clip },
+                { name: "OUT", level: root.out-meter, hold: root.out-hold, clip: root.out-clip },
+            ]: Rectangle {
+                x: 10px + i * 48px;
+                y: 8px;
+                width: 38px;
+                height: 230px;
+                ClipLight {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    lit: m.clip;
+                }
+                LedMeter {
+                    y: 20px;
+                    width: parent.width;
+                    height: 190px;
+                    level: m.level;
+                    hold: m.hold;
+                }
+                Label {
+                    y: 214px;
+                    width: parent.width;
+                    horizontal-alignment: center;
+                    text: m.name;
+                    font-size: Type.sz(12px);
+                    color: Palette.oled-label;
+                }
+            }
             Rectangle {
-                x: 0;
-                y: 0;
-                width: parent.width;
-                height: 14px;
-                border-radius: 3px;
-                background: root.reduction > 0.08 ? Palette.orange.transparentize(70%) : Palette.well;
+                x: 108px;
+                y: 8px;
+                width: 24px;
+                height: 230px;
+                Rectangle {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: 16px;
+                    border-radius: 2px;
+                    background: root.reduction > 0.08 ? Palette.orange : Palette.oled-rule;
+                }
+                LedMeter {
+                    y: 20px;
+                    width: parent.width;
+                    height: 190px;
+                    segments: 12;
+                    down: true;
+                    level: root.reduction;
+                }
+                Label {
+                    y: 214px;
+                    width: parent.width;
+                    horizontal-alignment: center;
+                    text: "LIM";
+                    font-size: Type.sz(12px);
+                    color: Palette.oled-label;
+                }
             }
-            LedMeter {
-                y: 20px;
-                width: parent.width;
-                height: 200px;
-                segments: 12;
-                down: true;
-                level: root.reduction;
+            for t in [6, 0, -12, -24, -48]: Mono {
+                x: 138px;
+                y: 28px + (1 - (t + 60) / 66) * 190px - 6px;
+                text: t > 0 ? "+" + t : t;
+                font-size: Type.sz(11px);
+                font-weight: 600;
+                color: t == 0 ? Palette.oled-ink2 : Palette.oled-label;
             }
-            Label {
-                y: 226px;
-                width: parent.width;
-                horizontal-alignment: center;
-                text: "LIM";
-                font-size: Type.sz(12px);
-            }
-        }
-        // dB scale beside the meters.
-        for t in [6, 0, -12, -24, -48]: Mono {
-            x: 152px;
-            y: 56px + (1 - (t + 60) / 66) * 200px - 6px;
-            text: t > 0 ? "+" + t : t;
-            font-size: Type.sz(12px);
-            font-weight: 400;
-            color: t == 0 ? Palette.text2 : Palette.muted;
         }
         Label {
-            x: 188px;
-            y: 40px;
+            x: 198px;
+            y: 38px;
             text: "PEAK";
             font-size: Type.sz(12px);
         }
         Mono {
-            x: 188px;
-            y: 56px;
-            width: 132px;
+            x: 198px;
+            y: 54px;
+            width: 144px;
             text: root.peak-text;
-            font-size: Type.sz(32px);
-            color: root.mix-clip ? Palette.red : Palette.text;
+            font-size: Type.sz(34px);
+            color: root.mix-clip ? Palette.red : Palette.ink;
         }
         Label {
-            x: 188px;
+            x: 198px;
             y: 98px;
             text: "dBFS";
             font-size: Type.sz(12px);
         }
         Label {
-            x: 188px;
-            y: 128px;
+            x: 198px;
+            y: 130px;
             text: "LIMITER";
             font-size: Type.sz(12px);
         }
         Mono {
-            x: 188px;
-            y: 144px;
-            width: 132px;
+            x: 198px;
+            y: 146px;
+            width: 144px;
             text: root.limiter-on ? root.reduction-text : "OFF";
             font-size: Type.sz(22px);
-            color: !root.limiter-on ? Palette.red : (root.reduction > 0.08 ? Palette.orange : Palette.text2);
+            color: !root.limiter-on ? Palette.red : (root.reduction > 0.08 ? Palette.orange : Palette.ink2);
         }
         Pressable {
-            x: 188px;
-            y: 214px;
-            width: 128px;
-            height: 56px;
+            x: 198px;
+            y: 222px;
+            width: 142px;
+            height: 58px;
             border-radius: Shape.key;
-            background: root.limiter-on ? Palette.key-on : Palette.key;
+            clip: true;
+            background: root.limiter-on ? Palette.key-on : Palette.act-well;
             border-width: 1px;
-            border-color: root.limiter-on ? Palette.amber : Palette.red;
+            border-color: root.limiter-on ? Palette.amber : Palette.act;
+            Rectangle {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: 3px;
+                background: root.limiter-on ? Palette.amber : Palette.act;
+            }
             Icon {
                 x: 14px;
-                y: (parent.height - self.height) / 2;
-                width: 26px;
-                height: 26px;
+                y: (parent.height - self.height) / 2 + 1px;
+                width: 24px;
+                height: 24px;
                 name: "limiter";
-                tint: root.limiter-on ? Palette.amber : Palette.red;
+                tint: root.limiter-on ? Palette.amber : Palette.act;
             }
             Text {
-                x: 50px;
-                width: parent.width - 56px;
+                x: 48px;
+                y: 1px;
+                width: parent.width - 54px;
                 height: parent.height;
                 vertical-alignment: center;
-                text: root.limiter-on ? "ON" : "OFF";
+                text: root.limiter-on ? "LIM ON" : "LIM OFF";
                 font-family: Type.face;
-                font-size: Type.sz(18px);
-                font-weight: 700;
-                color: root.limiter-on ? Palette.amber-ink : Palette.red;
+                font-size: Type.sz(16px);
+                font-weight: 800;
+                color: root.limiter-on ? Palette.amber-ink : Palette.act;
             }
             clicked => { root.send("{\"cmd\":\"limiter\"}"); }
         }
     }
 
-    // ------------------------------------------------ spectrum
+    // ---- Spectrum
     Panel {
-        x: 924px;
-        y: 334px;
-        width: 332px;
-        height: 178px;
+        x: 926px;
+        y: 350px;
+        width: 354px;
+        height: 184px;
         title: "SPECTRUM  ·  OUT";
         icon: "wave";
         Rectangle {
             property <length> bw: self.width / max(root.spectrum.length, 1);
             x: 12px;
-            y: 34px;
+            y: 36px;
             width: parent.width - 24px;
-            height: 114px;
-            background: Palette.well;
-            border-radius: 3px;
+            height: 118px;
+            background: Palette.oled-well;
+            border-radius: Shape.key;
+            border-width: 1px;
+            border-color: Palette.key-edge;
             for t in [0.25, 0.5, 0.75]: Rectangle {
                 y: parent.height * t;
                 height: 1px;
-                background: Palette.faint;
+                background: Palette.oled-rule;
             }
             for v[i] in root.spectrum: Rectangle {
                 x: i * parent.bw + 1px;
@@ -769,9 +907,7 @@ export component MixerPage inherits Rectangle {
                 width: parent.bw - 2px;
                 height: parent.height * v;
                 border-radius: 1px;
-                // Coloured by how loud the band is: green, amber from -18 dBFS, red from -6.
                 background: v > 0.92 ? Palette.red : (v > 0.77 ? Palette.orange : Palette.green);
-                opacity: 0.85;
             }
         }
         for f[i] in [
@@ -782,7 +918,7 @@ export component MixerPage inherits Rectangle {
             { t: "15k", p: 0.99 },
         ]: Mono {
             x: 12px + (parent.width - 24px) * f.p - 12px;
-            y: 154px;
+            y: 160px;
             width: 28px;
             horizontal-alignment: center;
             text: f.t;
@@ -792,68 +928,69 @@ export component MixerPage inherits Rectangle {
         }
     }
 
-    // ------------------------------------------------ engine
+    // ---- Engine telemetry
     Panel {
-        x: 924px;
-        y: 520px;
-        width: 332px;
-        height: 104px;
+        x: 926px;
+        y: 534px;
+        width: 354px;
+        height: 130px;
         title: "ENGINE";
         icon: "engine";
         TouchArea {
             clicked => { root.open-engine(); }
         }
         for r[i] in [
-            { icon: "load", label: "", value: root.load-pct + "%", warn: root.load-pct >= 70, fill: root.load-pct / 100 },
-            // Late: blocks a plugin missed (a gap in one sound), shown beside the dropouts once there are any.
+            { icon: "load", label: "CPU", value: root.load-pct + "%", warn: root.load-pct >= 70, fill: root.load-pct / 100 },
             { icon: "warn", label: root.late > 0 ? "DROP·LATE" : "DROPS", value: root.late > 0 ? root.dropouts + "·" + root.late : root.dropouts, warn: root.dropout-recent || root.late-recent, fill: -1 },
             { icon: "memory", label: "FREE", value: root.mem-text == "" ? "–" : root.mem-text, warn: root.mem-low, fill: -1 },
         ]: Rectangle {
-            x: 12px + i * 106px;
-            y: 32px;
-            width: 98px;
-            height: 62px;
-            // Printed beside the icon: an icon alone did not say what the number counts.
-            if r.label != "": Text {
-                x: 32px;
+            x: 12px + i * 112px;
+            y: 38px;
+            width: 106px;
+            height: 78px;
+            border-radius: Shape.key;
+            background: Palette.oled-well;
+            border-width: 1px;
+            border-color: r.warn ? Palette.orange : Palette.key-edge;
+            Icon {
+                x: 8px;
+                y: 8px;
+                width: 16px;
+                height: 16px;
+                name: r.icon;
+                tint: r.warn ? Palette.orange : Palette.oled-label;
+            }
+            Text {
+                x: 30px;
                 y: 9px;
                 text: r.label;
                 font-family: Type.face;
                 font-size: Type.sz(12px);
+                font-weight: 700;
                 letter-spacing: 1px;
-                color: r.warn ? Palette.orange : Palette.muted;
-            }
-            border-radius: Shape.key;
-            background: Palette.well;
-            Icon {
-                x: 8px;
-                y: 8px;
-                width: 18px;
-                height: 18px;
-                name: r.icon;
-                tint: r.warn ? Palette.orange : Palette.muted;
+                color: r.warn ? Palette.orange : Palette.oled-label;
             }
             Mono {
                 x: 8px;
-                y: 30px;
+                y: 34px;
                 width: parent.width - 16px;
                 text: r.value;
-                font-size: Type.sz(19px);
-                color: r.warn ? Palette.orange : Palette.text;
+                font-size: Type.sz(21px);
+                color: r.warn ? Palette.orange : Palette.oled-ink;
                 overflow: elide;
             }
             if r.fill >= 0: Rectangle {
-                x: 32px;
-                y: 13px;
-                width: parent.width - 42px;
-                height: 8px;
-                border-radius: 4px;
-                background: Palette.faint;
+                x: 8px;
+                y: parent.height - 10px;
+                width: parent.width - 16px;
+                height: 4px;
+                border-radius: 2px;
+                background: Palette.oled-rule;
                 Rectangle {
                     x: 0;
                     width: parent.width * min(1, r.fill);
                     height: parent.height;
-                    border-radius: 4px;
+                    border-radius: 2px;
                     background: r.warn ? Palette.orange : Palette.green;
                 }
             }

@@ -601,12 +601,13 @@ impl Brain {
         if e == SettingsEdit::default() {
             return Err("Nothing to change".into());
         }
-        super::finite(&[("eq_low_db", e.eq_low_db), ("eq_mid_db", e.eq_mid_db), ("eq_high_db", e.eq_high_db), ("line_db", e.line_db)])?;
+        super::finite(&[("eq_low_db", e.eq_low_db), ("eq_mid_db", e.eq_mid_db), ("eq_high_db", e.eq_high_db), ("line_db", e.line_db), ("boost_db", e.boost_db)])?;
         let inv = SettingsEdit {
             eq_low_db: e.eq_low_db.map(|_| self.eq[0]),
             eq_mid_db: e.eq_mid_db.map(|_| self.eq[1]),
             eq_high_db: e.eq_high_db.map(|_| self.eq[2]),
             limiter: e.limiter.map(|_| self.limiter),
+            boost_db: e.boost_db.map(|_| self.boost_db),
             line_db: e.line_db.map(|_| self.line_db),
             clock_out: e.clock_out.map(|_| self.clock_out),
             scenes: e.scenes.map(|_| self.scenes),
@@ -630,6 +631,10 @@ impl Brain {
         if let Some(on) = e.limiter {
             self.limiter = on;
             o.render(ToRender::Limiter(on));
+        }
+        if let Some(v) = e.boost_db {
+            self.boost_db = engine::volume::boost_step(v);
+            o.render(ToRender::Boost(self.boost_db));
         }
         if let Some(v) = e.line_db {
             self.line_db = v.clamp(-40.0, 12.0);
@@ -659,7 +664,7 @@ impl Brain {
     pub(super) fn settings_json(&self) -> Value {
         json!({
             "eq_low_db": r2(self.eq[0]), "eq_mid_db": r2(self.eq[1]), "eq_high_db": r2(self.eq[2]),
-            "limiter": self.limiter, "line_db": r2(self.line_db), "clock_out": self.clock_out, "scenes": self.scenes,
+            "limiter": self.limiter, "boost_db": self.boost_db, "line_db": r2(self.line_db), "clock_out": self.clock_out, "scenes": self.scenes,
             "chord_detect": self.chord_detect, "heard_key": self.harmony_view().1, "chord": self.harmony_view().2,
             "tempo_source": self.tempo_source.as_str(), "tempo_followed": self.followed_bpm().map(|b| (b * 10.0).round() / 10.0), "follow": self.follow_label(),
             "playing_scene": if self.on_ii() { 2 } else { 1 },

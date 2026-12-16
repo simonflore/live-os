@@ -230,6 +230,8 @@ pub struct Layout {
     pub one_step: bool,
     /// Perform: the Q-Links on stage are shown (the columns stop above them).
     pub perform_knobs: bool,
+    /// Perform: a split board shows (a keyboard plays now); without one SOUNDS NOW takes its room.
+    pub boards: bool,
     /// Mixer: its strips (sounds, line in, FX returns) and how many of them are sounds.
     pub strips: usize,
     pub sounds: usize,
@@ -242,7 +244,7 @@ impl Default for Layout {
     /// The demo set's look: a song with steps, pinned Q-Links, three sounds with the line in
     /// and two FX returns.
     fn default() -> Self {
-        Layout { one_step: false, perform_knobs: true, strips: 6, sounds: 3, library: false, standalone: false }
+        Layout { one_step: false, perform_knobs: true, boards: true, strips: 6, sounds: 3, library: false, standalone: false }
     }
 }
 
@@ -252,6 +254,7 @@ impl Layout {
         Layout {
             one_step: app.get_steps().row_count() <= 1,
             perform_knobs: app.get_show_perform_knobs(),
+            boards: app.get_boards().row_count() > 0,
             strips: app.get_strips().row_count(),
             sounds: app.get_strip_sounds().max(0) as usize,
             library: app.get_library_on(),
@@ -288,18 +291,23 @@ pub const ANCHORS: &[&str] = &[
 /// a place on the screen, None for a part this layout doesn't show (the topic is left out).
 /// The numbers are app.slint's and mixer.slint's own; a change there changes them here.
 pub fn anchor(name: &str, l: &Layout) -> Option<Option<[f32; 4]>> {
-    // Perform (app.slint, the Perform page at y 72): `lift`, `coming-y`, `column-bottom`.
-    let lift = if l.one_step { 192.0 } else { 60.0 };
-    let bottom = if l.perform_knobs { 530.0 } else { 646.0 };
-    let coming_y: f32 = if l.one_step { 162.0 } else { 250.0 - lift };
-    let coming_label = if l.one_step { 138.0 } else { 220.0 - lift } + 72.0;
-    let rows = ((bottom - 180.0 - coming_y) / 56.0).floor().clamp(0.0, 4.0);
-    let sounds_y = coming_y + rows * 56.0 + 8.0 + 72.0;
-    // Mixer (mixer.slint at y 104): one slot more per group, `w` and `gap`, `group-gap`.
-    let slots = (l.strips + 2) as f32;
-    let w = f32::min(96.0, (880.0 - 16.0 - (slots - 1.0) * 6.0) / slots);
-    let sound_slots = (l.sounds + 1) as f32;
-    let return_slots = (l.strips.saturating_sub(l.sounds) + 1) as f32;
+    // Perform (app.slint, y = 72..736): flush 72px banner + 56px step rail = 128px, 760/518 split,
+    // 108px docked Q-Links strip at y = 72 + 556 = 628.
+    let work_y = if l.one_step { 72.0 } else { 72.0 + 128.0 };
+    let work_bottom = if l.perform_knobs { 72.0 + 556.0 } else { 72.0 + 664.0 };
+    let work_h = work_bottom - work_y;
+    let ry = if l.one_step { 72.0 } else { 0.0 };
+    let splits_h = if l.boards { 68.0 } else { 0.0 };
+    let coming_h = if l.perform_knobs { 132.0 } else { 182.0 };
+    let sounds_h = work_h - ry - splits_h - coming_h;
+    let sounds_y = work_y + ry;
+    let splits_y = sounds_y + sounds_h;
+    let coming_y = splits_y + splits_h;
+    // Mixer (mixer.slint at y = 72, sub-header 56px -> channels at y = 128, width 924px).
+    let group_gap = if l.sounds > 0 && l.strips > l.sounds { 4.0 } else { 0.0 };
+    let w = f32::min(168.0, (924.0 - group_gap) / (l.strips.max(1) as f32));
+    let sounds_w = (l.sounds as f32) * w;
+    let returns_w = (l.strips.saturating_sub(l.sounds) as f32) * w;
     // Setlist (app.slint, the keys from the right at y 86): `lib-x`, `save-x`, `new-x`, `jam-x`.
     let save_x = 1172.0 - 92.0 * if l.library { 2.0 } else { 1.0 };
     let new_x = save_x - if l.standalone { 92.0 } else { 0.0 };
@@ -307,28 +315,26 @@ pub fn anchor(name: &str, l: &Layout) -> Option<Option<[f32; 4]>> {
     let at = |x: f32, y: f32, w: f32, h: f32| Some(Some([x, y, w, h]));
     match name {
         "perform-now" if l.one_step => None,
-        "perform-now" => at(256.0, 90.0, 680.0, 60.0),
-        "perform-prev-next" if l.one_step => at(948.0, 90.0, 308.0, 102.0),
-        "perform-prev-next" => at(24.0, 90.0, 1232.0, 60.0),
+        "perform-now" => at(196.0, 72.0, 812.0, 72.0),
+        "perform-prev-next" if l.one_step => at(762.0, 72.0, 518.0, 72.0),
+        "perform-prev-next" => at(0.0, 72.0, 1280.0, 72.0),
         "perform-steps" if l.one_step => None,
-        "perform-steps" => at(24.0, 162.0, 1232.0, 40.0),
-        "perform-songs" => {
-            let y = 282.0 - lift;
-            at(24.0, y, 902.0, bottom + 72.0 - y)
-        }
-        "perform-splits" => at(256.0, 280.0 - lift, 670.0, 38.0),
-        "perform-coming" => at(948.0, coming_label, 308.0, coming_y + 72.0 + rows * 56.0 - coming_label),
-        "perform-sounds" => at(948.0, sounds_y, 308.0, bottom + 72.0 - sounds_y),
-        "perform-qlinks" if l.perform_knobs => at(24.0, 610.0, 1232.0, 116.0),
+        "perform-steps" => at(0.0, 144.0, 1280.0, 56.0),
+        "perform-songs" => at(0.0, work_y, 760.0, work_h),
+        "perform-splits" if l.boards => at(762.0, splits_y, 518.0, splits_h),
+        "perform-splits" => None,
+        "perform-coming" => at(762.0, coming_y, 518.0, coming_h),
+        "perform-sounds" => at(762.0, sounds_y, 518.0, sounds_h),
+        "perform-qlinks" if l.perform_knobs => at(0.0, 628.0, 1280.0, 108.0),
         "perform-qlinks" => Some(None),
-        // The PARTS tab (`PartsTab` at 250 - lift): its row of keys, then the part cards.
-        "parts-bar" => at(24.0, 322.0 - lift, 334.0, 54.0),
-        "parts-variations" => at(364.0, 322.0 - lift, 252.0, 54.0),
-        "parts-start" => at(622.0, 322.0 - lift, 220.0, 54.0),
-        "parts-import" => at(846.0, 322.0 - lift, 78.0, 54.0),
-        "parts-cards" => at(24.0, 384.0 - lift, 900.0, bottom + 72.0 - (384.0 - lift)),
-        "mixer-sounds" => at(24.0, 140.0, sound_slots * (w + 6.0) - 6.0, 588.0),
-        "mixer-returns" => at(24.0 + sound_slots * (w + 6.0) + 16.0, 140.0, return_slots * (w + 6.0) - 6.0, 588.0),
+        // The PARTS tab inside Left Pane (`x: 16, y: work_y + 66, w: 728`).
+        "parts-bar" => at(16.0, work_y + 66.0, 410.0, 60.0),
+        "parts-variations" => at(16.0, work_y + 134.0, 252.0, 60.0),
+        "parts-start" => at(444.0, work_y + 66.0, 208.0, 60.0),
+        "parts-import" => at(668.0, work_y + 66.0, 76.0, 60.0),
+        "parts-cards" => at(16.0, work_y + 202.0, 728.0, work_h - 210.0),
+        "mixer-sounds" => at(0.0, 128.0, sounds_w.max(24.0), 608.0),
+        "mixer-returns" => at(sounds_w + group_gap, 128.0, returns_w.max(24.0), 608.0),
         "setlist-set" => at(24.0, 90.0, jam_x - 40.0, 56.0),
         "setlist-jam" => at(jam_x, 86.0, 84.0, 56.0),
         "setlist-new" => at(new_x, 86.0, 84.0, 56.0),
@@ -485,13 +491,12 @@ mod tests {
             let l = Layout { strips: sounds + 3, sounds, ..Layout::default() };
             let s = anchor("mixer-sounds", &l).flatten().unwrap();
             let r = anchor("mixer-returns", &l).flatten().unwrap();
-            // The sounds and their + slot, a 16 px gap, then the returns and theirs: side by
-            // side, inside the 880 px the strips get.
-            assert!((r[0] - (s[0] + s[2] + 6.0 + 16.0)).abs() < 0.5, "{sounds} sounds: {s:?} {r:?}");
-            assert!(r[0] + r[2] <= 24.0 + 880.0 + 0.5, "{sounds} sounds: {r:?}");
+            // Flush console channels separated by a 4 px group divider inside the 924 px desk.
+            assert!((r[0] - (s[0] + s[2] + 4.0)).abs() < 0.5, "{sounds} sounds: {s:?} {r:?}");
+            assert!(r[0] + r[2] <= 924.0 + 0.5, "{sounds} sounds: {r:?}");
         }
-        // The demo's three sounds: 96 px strips.
-        assert_eq!(anchor("mixer-sounds", &Layout::default()), Some(Some([24.0, 140.0, 402.0, 588.0])));
+        // The demo's six strips (3 sounds + line in + 2 returns): 153.33 px flush channels filling 924 px.
+        assert_eq!(anchor("mixer-sounds", &Layout::default()), Some(Some([0.0, 128.0, 460.0, 608.0])));
     }
 
     #[test]
@@ -500,13 +505,13 @@ mod tests {
         assert_eq!(anchor("perform-now", &one), None);
         assert_eq!(anchor("perform-steps", &one), None);
         let songs = anchor("perform-songs", &one).flatten().unwrap();
-        assert!(songs[1] < 100.0, "{songs:?}");
+        assert_eq!(songs[1], 72.0, "{songs:?}");
         let full = anchor("perform-songs", &Layout::default()).flatten().unwrap();
         assert_eq!(songs[1] + songs[3], full[1] + full[3], "both columns stop above the Q-Links");
-        // Without pinned Q-Links the right column runs down to the footer.
+        // Without pinned Q-Links the right column (ending in Coming up) runs down to the footer.
         let free = Layout { perform_knobs: false, ..Layout::default() };
-        let sounds = anchor("perform-sounds", &free).flatten().unwrap();
-        assert_eq!(sounds[1] + sounds[3], 718.0);
+        let coming = anchor("perform-coming", &free).flatten().unwrap();
+        assert_eq!(coming[1] + coming[3], 736.0);
         assert_eq!(anchor("perform-qlinks", &free), Some(None));
     }
 

@@ -13,7 +13,7 @@ cargo metadata --format-version 1 --locked --filter-platform "$TARGET" > "$OUT.m
 python3 - "$OUT.meta.json" "$OUT" <<'PY'
 import json, os, re, sys
 meta = json.load(open(sys.argv[1]))
-roots = ["live", "engine", "vsthost", "supervisor", "ui", "basic-keys"]
+roots = ["live", "engine", "vsthost", "supervisor", "ui", "basic-keys", "live-fx"]
 pk = {p["id"]: p for p in meta["packages"]}
 nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
 members = set(meta["workspace_members"])

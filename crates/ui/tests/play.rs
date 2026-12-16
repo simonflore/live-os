@@ -64,12 +64,12 @@ fn stage_with_sounds() -> ui::Stage {
 
 #[test]
 fn a_sound_dragged_by_its_grip_on_the_sound_page_moves() {
-    // Row 1's grip (the number column) down past two rows: it goes last.
-    let pts: Vec<(f32, f32)> = (0..=12).map(|i| (43.0, 152.0 + i as f32 * 14.0)).collect();
+    // Row 1's grip (the flush left number column, x 0..38) down past two 86 px rows: it goes last.
+    let pts: Vec<(f32, f32)> = (0..=12).map(|i| (20.0, 152.0 + i as f32 * 16.0)).collect();
     let sent = ui::drag_sends(&stage_with_sounds(), ui::Page::Sound, |_| {}, |_| {}, &pts).unwrap();
     assert!(sent.iter().any(|c| c == r#"{"cmd":"move_layer","from":0,"to":2}"#), "{sent:?}");
     // A tap on the grip still picks the sound and moves nothing.
-    let sent = ui::drag_sends(&stage_with_sounds(), ui::Page::Sound, |_| {}, |_| {}, &[(43.0, 152.0)]).unwrap();
+    let sent = ui::drag_sends(&stage_with_sounds(), ui::Page::Sound, |_| {}, |_| {}, &[(20.0, 152.0)]).unwrap();
     assert!(!sent.iter().any(|c| c.contains("move_layer")), "{sent:?}");
 }
 

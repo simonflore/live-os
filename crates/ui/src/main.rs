@@ -526,28 +526,47 @@ fn ensure_catalog(app: &ui::App) {
 }
 
 /// Opens Get plugins, fetching the catalog the first time (or after a failure).
+/// Free bytes on the drive that holds `dir` (None when it can't be read).
+fn free_bytes(dir: &std::path::Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut v: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a NUL-terminated path and a zeroed statvfs the call fills in.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut v) } != 0 {
+        return None;
+    }
+    Some(v.f_bavail as u64 * v.f_frsize as u64)
+}
+
 fn open_store(app: &ui::App) {
     app.set_store_open(true);
     let dir = plugins_dir();
-    STORE.with(|st| st.borrow_mut().refresh_installed(&dir));
+    STORE.with(|st| {
+        let mut st = st.borrow_mut();
+        st.refresh_installed(&dir);
+        st.free = free_bytes(&dir);
+    });
     ensure_catalog(app);
     show_store(app);
 }
 
 /// Installs or updates one plugin on a worker thread; the engine lists it once it is there.
 fn store_get(app: &ui::App, id: &str) -> Result<(), String> {
-    let entry = STORE.with(|st| {
+    let entry: Result<Option<rig::catalog::Entry>, String> = STORE.with(|st| {
         let mut st = st.borrow_mut();
-        if st.busy.is_some() {
-            return Err("another plugin is being worked on".to_string());
-        }
-        let e = st.entry(id).cloned().ok_or("no such plugin")?;
+        st.entry(id).ok_or("no such plugin")?;
+        // Another plugin is being worked on: this one waits its turn (shown as Queued).
+        let Some(id) = st.get_or_queue(id) else { return Ok(None) };
+        let e = st.entry(&id).cloned().ok_or("no such plugin")?;
         st.busy = Some((e.id.clone(), ui::store::Job::Install));
         st.failed.remove(&e.id);
         st.status = format!("Installing {}…", e.name);
-        Ok(e)
+        Ok(Some(e))
     });
-    let e = entry?;
+    let Some(e) = entry? else {
+        show_store(app);
+        return Ok(());
+    };
     show_store(app);
     let dir = plugins_dir();
     let weak = app.as_weak();
@@ -566,6 +585,7 @@ fn store_get(app: &ui::App, id: &str) -> Result<(), String> {
                     }
                 }
                 st.refresh_installed(&dir);
+                st.free = free_bytes(&dir);
             });
             if got.is_ok() {
                 to_engine(&rig::proto::Cmd::Rescan);
@@ -1194,6 +1214,77 @@ fn run(args: &[String]) -> i32 {
                     }
                 }
                 show_store(&a);
+            }
+        }
+    });
+    app.on_store_update_all({
+        let weak = app.as_weak();
+        move || {
+            if let Some(a) = weak.upgrade() {
+                if let Some(id) = STORE.with(|st| st.borrow_mut().update_all()) {
+                    if let Err(e) = store_get(&a, &id) {
+                        STORE.with(|st| st.borrow_mut().status = e);
+                    }
+                }
+                show_store(&a);
+            }
+        }
+    });
+    app.on_store_next_sort({
+        let weak = app.as_weak();
+        move || {
+            if let Some(a) = weak.upgrade() {
+                STORE.with(|st| {
+                    let mut st = st.borrow_mut();
+                    let next = st.sort.next();
+                    st.set_sort(next);
+                });
+                show_store(&a);
+            }
+        }
+    });
+    // Search: the words as typed on the screen's keyboard; the list follows each key.
+    let search = |f: fn(&mut String)| {
+        move |a: &ui::App| {
+            STORE.with(|st| {
+                let mut st = st.borrow_mut();
+                let mut q = st.query.clone();
+                f(&mut q);
+                st.set_query(&q);
+            });
+            show_store(a);
+        }
+    };
+    app.on_store_type({
+        let weak = app.as_weak();
+        move |t| {
+            if let Some(a) = weak.upgrade() {
+                STORE.with(|st| {
+                    let mut st = st.borrow_mut();
+                    let q = format!("{}{t}", st.query);
+                    st.set_query(&q);
+                });
+                show_store(&a);
+            }
+        }
+    });
+    app.on_store_erase({
+        let weak = app.as_weak();
+        let erase = search(|q| {
+            q.pop();
+        });
+        move || {
+            if let Some(a) = weak.upgrade() {
+                erase(&a);
+            }
+        }
+    });
+    app.on_store_clear({
+        let weak = app.as_weak();
+        let clear = search(|q| q.clear());
+        move || {
+            if let Some(a) = weak.upgrade() {
+                clear(&a);
             }
         }
     });

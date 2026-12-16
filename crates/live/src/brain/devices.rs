@@ -51,6 +51,7 @@ impl Brain {
         self.queue.retain(|q| q.slot != s); // started now, not from the queue
         self.slot_plugin.insert(s, plugin.to_string());
         self.device_base.remove(&s); // a new host: measured again
+        self.input_unset.set(self.input_unset.get() | 1u64 << s); // until routed (`quiet_idle`)
         let (path, env) = self.host_of(plugin);
         h.assign_as(s, &path, state, &env, self.is_light(plugin));
     }
