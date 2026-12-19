@@ -34,6 +34,12 @@ Live OS is made on the MPC Key 37 G2. Other Gen 2 models (One G2, Live III, XL) 
 "untested" note: `docs/OTHER-MODELS.md` says what works, and `docs/DEVICES.md` how to fit Live OS
 to your model by filling in its device profile.
 
+## Contributing
+
+Reports, ideas and pull requests are welcome: `CONTRIBUTING.md` says how, `SECURITY.md` how to report a
+security problem privately, and `ACCESSIBILITY.md` what Live OS does for access and how to report a barrier.
+Everyone taking part follows the `CODE_OF_CONDUCT.md`.
+
 ## Support
 
 Live OS is free. If it is useful to you, you can buy the maker a coffee: https://buymeacoffee.com/simonflore
