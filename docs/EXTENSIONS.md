@@ -1,6 +1,6 @@
 # Extensions
 
-Status: 2026-12-11. Contract `api = 1`.
+Status: 2026-12-20. Contract `api = 1`.
 
 Ours: what is personal to one player or a small group (a band's setlist app, an importer for one instrument)
 lives outside Live OS. Live OS talks to it through files and a command that answers JSON, never linked code. So
@@ -137,6 +137,33 @@ A device can get its own page instead of the generic plugin page. Two parts:
    `liveos-panel.json` in the plugin folder. A panel can be tabs or a signal-flow map. The fields are documented
    in `crates/rig/src/panel.rs`; `crates/rig/panels/` holds working examples, and `crates/rig/src/s4demo.rs` is a
    stand-in plugin that answers every question.
+
+Any plugin can have such a page, not only a device: a plugin folder holding `liveos-panel.json` gets one when the
+plugin answers `hello` (2026-12-17). `"look": "os"` in the file draws it in Live OS's own design instead of the
+stage instrument's material (signal-flow panels). `plugins/live-piano` is the example: its panel file and its
+answers in `src/lib.rs`. `plugins/live-synth` (2026-12-20) shows the rest: a preset list on the first tile
+(`catalog` kind `preset`), an `osc` graphic that names its type, category, wave and control fields (choices whose
+names follow the type, shown as keys in the section), and envelopes with a `sustain` field. `plugins/live-sampler`
+(2026-12-20) adds kits still to get: `catalog` items with `"installed": false` (Live OS adds their size to the
+label), a `pick` that starts the download, and `current[""].status` saying how far it is or why it failed. A
+`level` graphic takes a `note` when its control is not the output level.
+
+A plain plugin that answers no questions at all (an LV2 in lv2vst, any VST2) can still have one: its panel file
+adds `title` and `fields`, which say what each of its parameters is by name (`{"type": "int", "min": 0, "max": 8}`,
+`{"type": "choice", "choices": [...]}`, `{"type": "bool"}`), and Live OS reads them from the plugin's parameter
+list itself (2026-12-17). It has no lists to pick from. `tools/lv2/setbfree-organ.liveos-panel.json` is the example.
+
+### Sound catalogs
+
+Status 2026-12-20. Get sounds (Live OS) reads JSON catalogs of sample kits for Live Sampler and Live Piano:
+the one built in (`plugins/live-kit/catalog/sounds.json`), the site's copy (`/sounds/catalog.json`, its
+address set at release time by `LIVEOS_SOUNDS_CATALOG`, so new kits need no release) and one address per
+line in `/storage/mpc-live-os/sounds/sources.txt`. The first catalog to name an id keeps it. A kit:
+`id`, `name`, `category`, `kind` (`sampler` or `piano`), `tags`, `preview` (one note, M4A/MP3/WAV/FLAC),
+`source`, `samples`, `range`, `credit`, `licence` (SPDX), `mb`, and either `sfz` (an address) or `base` with
+`files` or `list` (a JSON list of names); `octave_offset`, `auto_loop`, `max_seconds`, `skip`. Kits are
+packed to `.lpk` in `/storage/mpc-live-os/sounds/<kind>/`. Ours: only licences that let anyone share
+(CC0, CC-BY with credit).
 
 ### Plugin variables
 

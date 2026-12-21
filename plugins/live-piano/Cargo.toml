@@ -1,0 +1,23 @@
+[package]
+name = "live-piano"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "GPL-3.0-or-later"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "lpk-pack"
+path = "src/bin/lpk-pack.rs"
+
+[dependencies]
+live-plugin = { path = "../live-plugin" }
+live-dsp = { path = "../live-dsp" }
+live-kit = { path = "../live-kit" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+vst2 = { path = "../../crates/vst2" }

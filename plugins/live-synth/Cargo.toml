@@ -1,0 +1,17 @@
+[package]
+name = "live-synth"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "GPL-3.0-or-later"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+live-plugin = { path = "../live-plugin" }
+serde_json = "1"
+live-synth-dsp = { path = "dsp" }
+
+[dev-dependencies]
+vst2 = { path = "../../crates/vst2" }

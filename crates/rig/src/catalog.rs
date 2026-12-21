@@ -143,8 +143,11 @@ pub fn parse(catalog: &Value, arch: &str) -> Vec<Entry> {
     let mut out: Vec<Entry> = Vec::new();
     for p in catalog.get("plugins").and_then(Value::as_array).into_iter().flatten() {
         let kind = s(p, "kind");
-        // Addins are not sounds; the Open MPC Plugin Manager installs for the MPC app (this is ours).
-        if kind == "addin" || s(p, "id") == "plugin-manager-g2" || s(p, "name").contains("Plugin Manager") {
+        // Addins are not sounds; the Open MPC Plugin Manager installs for the MPC app (this is ours),
+        // and the Live OS Launcher installs Live OS from the MPC app.
+        let tool = s(p, "id") == "plugin-manager-g2" || s(p, "name").contains("Plugin Manager");
+        let launcher = s(p, "id") == "live-os-launcher" || s(p, "name").contains("Live OS Launcher");
+        if kind == "addin" || tool || launcher {
             continue;
         }
         let versions: Vec<&Value> = p
@@ -585,10 +588,11 @@ mod tests {
                 {"version": "2.9", "assets": {"aarch64": {"url": "https://x/z", "sha256": "cc"}}, "manifest": {"folder": "portable/M - VST - Gamma"}, "cpu": {"verdict": "FAIL"}}
             ]},
             {"id": "plugin-manager-g2", "name": "Open MPC Plugin Manager", "kind": "instrument", "versions": [{"version": "2.3", "assets": {"aarch64": {"url": "https://x/m"}}, "manifest": {"folder": "portable/PM"}}]},
+            {"id": "live-os-launcher", "name": "Live OS Launcher", "kind": "instrument", "versions": [{"version": "0.4.0", "assets": {"aarch64": {"url": "https://x/l"}}, "manifest": {"folder": "portable/Live OS - VST - Live OS Launcher"}}]},
             {"id": "d", "name": "Tool", "kind": "addin", "versions": [{"version": "1", "assets": {"aarch64": {"url": "https://x/t"}}, "manifest": {"folder": "x/T"}}]}
         ]});
         let e = parse(&c, "aarch64");
-        assert_eq!(e.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["c", "a"], "most downloaded first; no aarch64 build, addins and the plugin manager left out");
+        assert_eq!(e.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["c", "a"], "most downloaded first; no aarch64 build, addins, the plugin manager and the Live OS Launcher left out");
         assert_eq!((e[1].version.as_str(), e[1].url.as_str(), e[1].sha256.as_str(), e[1].target.as_str()), ("1.0", "https://x/u1", "bb", "M - VST - Alpha"));
         assert_eq!((e[0].version.as_str(), e[0].target.as_str(), e[0].heavy), ("2.9", "M - VST - Gamma", true));
         assert_eq!((e[1].tested, e[1].beta, e[1].screenshot.as_str()), (true, false, "https://x/a.png"));

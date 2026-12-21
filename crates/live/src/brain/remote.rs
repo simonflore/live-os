@@ -256,6 +256,8 @@ impl Brain {
                 (json!({ "plugins": list, "dir": self.paths.plugins }), None)
             }
             Ask::Meters { reset } => (self.remote_meters(reset), None),
+            Ask::Levels => (serde_json::to_value(self.levels_all()).map_err(|e| e.to_string())?, None),
+            Ask::LevelMatch { action, song_id, db } => (self.remote_level_match(&action, song_id.as_deref(), db, o)?, None),
             Ask::FxTypes => {
                 let list: Vec<Value> = fxunits::TYPES.iter().enumerate().map(|(i, t)| json!({ "index": i, "name": t.label, "family": fxunits::FAMILIES[t.family as usize].name })).collect();
                 (json!({ "types": list, "units_per_chain": fxunits::UNITS }), None)

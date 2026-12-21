@@ -35,13 +35,19 @@
 //! - `knobs` per tab: the Q-Links' four fields, page by page; a tab without them gets the
 //!   top-level four.
 //! - What the plugin has and no item names lands on a MORE tab.
+//! - `fields` (with `title`): a plain plugin that answers no panel questions (an LV2 in lv2vst)
+//!   still gets a panel: the file says what each of its parameters is, by name, and Live OS
+//!   reads them from the plugin's parameter list (2026-12-17, the setBfree organ).
+//! - `look`: `"os"` draws the panel in Live OS's own design, like every other screen (a
+//!   signal-flow panel only); without it the panel wears the stage instrument's material.
 //!
 //! Signal-flow layout (2026-12-10): when any tab has `at` (`[lane, column]`), the panel draws no
 //! tab row and its tabs become tiles on a map. Lane 0 is the audio path, left to right; lane 1
 //! holds what modulates or joins it. `routes` (`[choice, tab]` pairs) wires a tile to where a
 //! choice sends it (an LFO set to "Filter" into FILTER). `graphic` names what the tab's display
 //! draws live from its parameters (`osc`, `env`, `filter`, `lfo`, `pitch`, `arp`, `out`,
-//! `drawbars`, `keys`, `perc`, `vibrato`, `rotary`, `list`, `touch`, `release`, `eq`, `comp`;
+//! `drawbars`, `keys`, `perc`, `vibrato`, `rotary`, `list`, `touch`, `release`, `eq`, `comp`, `level`,
+//! `drive`, `reverb`;
 //! their fields are on [`Graphic`], the drawing in `ui::s4draw`). A map has no tab row, so every
 //! parameter must sit on a tab with a tile. The stand-in panels are in `crates/rig/panels/`.
 
@@ -86,6 +92,33 @@ pub struct Panel {
     /// page of its own: the three a player reaches for while playing. Q4 there is the level.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hero: Vec<String>,
+    /// How the panel looks: "os" draws it in Live OS's own design (docs/design-system.md), the
+    /// way the rest of the screens look; empty wears the stage instrument's material.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub look: String,
+    /// The panel's title, for a plugin that does not say its name (`fields`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    /// For a plain plugin that answers no panel questions (an LV2 plugin in lv2vst, any VST2):
+    /// what each of its parameters is, by its name. Live OS then answers `params` itself from the
+    /// plugin's parameter list ([`crate::s4::plain_params`]); the plugin needs no code for it.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub fields: std::collections::BTreeMap<String, Field>,
+}
+
+/// A plain plugin's parameter as the panel file describes it (`Panel::fields`). Its host value
+/// runs 0..=1 over the steps: a choice's choices, a switch's off and on, an int's `min..=max`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Field {
+    /// bool, choice or int.
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<String>,
+    #[serde(default)]
+    pub min: f32,
+    #[serde(default)]
+    pub max: f32,
 }
 
 /// The tab name `knob_pages` answers with the hero knobs (no panel tab can be called this).
@@ -112,14 +145,26 @@ pub struct Tab {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Graphic {
-    /// The first tab's oscillator: its wave, or its FM operators.
-    Osc,
-    /// An envelope: attack, decay, release; a signed amount, a velocity switch and where it
-    /// goes when it modulates something.
+    /// The oscillator: its wave, or its FM operators. Its settings come from the first tab's
+    /// `oscillator` item, or, without one, from these fields (each a choice parameter).
+    Osc {
+        #[serde(default, rename = "type_field")]
+        ty: Option<String>,
+        #[serde(default)]
+        category: Option<String>,
+        #[serde(default)]
+        wave: Option<String>,
+        #[serde(default)]
+        ctrl: Option<String>,
+    },
+    /// An envelope: attack, decay, release (and the level it holds at, `sustain`, where it has
+    /// one); a signed amount, a velocity switch and where it goes when it modulates something.
     Env {
         attack: String,
         decay: String,
         release: String,
+        #[serde(default)]
+        sustain: Option<String>,
         #[serde(default)]
         amount: Option<String>,
         #[serde(default)]
@@ -172,8 +217,12 @@ pub enum Graphic {
     Vibrato { on: String, kind: String },
     /// Single-trigger percussion: a 2nd or 3rd harmonic that dies away, fast or slow, soft or not.
     Perc { on: String, third: String, fast: String, soft: String },
-    /// The first tab's sound list: a piano's outline on the tile, the sound playing as its value.
-    List,
+    /// The first tab's sound list: a piano's outline on the tile (a keyboard's with `look`
+    /// "keys"), the sound playing as its value.
+    List {
+        #[serde(default)]
+        look: Option<String>,
+    },
     /// How hard a key must be struck for how loud: the touch curve `touch` names (Heavy,
     /// Medium, Light), and the octave the keys play in.
     Touch {
@@ -194,6 +243,21 @@ pub enum Graphic {
     Eq { timbre: String },
     /// A compressor's in-to-out curve; `amount` names Off, 1, 2, 3.
     Comp { amount: String },
+    /// An output level as a bar filled to the control's value; `note` says what it is, where
+    /// the control is not the sound's output level.
+    Level {
+        level: String,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    /// An overdrive's in-to-out curve: `amount` bends it, `on` (a switch) lets it act at all.
+    Drive {
+        amount: String,
+        #[serde(default)]
+        on: Option<String>,
+    },
+    /// A reverb's tail after a struck note: `amount` how loud and how long it rings.
+    Reverb { amount: String },
     /// A rotary speaker: horn and drum turning at `speed` (Slow/Fast/Stop), the mic and drive.
     Rotary {
         speed: String,
@@ -302,6 +366,18 @@ impl Panel {
     /// The oscillator item, if the first tab has one.
     pub fn oscillator(&self) -> Option<&Item> {
         self.first.items.iter().find(|i| matches!(i, Item::Oscillator { .. }))
+    }
+
+    /// The oscillator's type, category, wave and control fields: the first tab's `oscillator`
+    /// item's, else an `osc` graphic's that names them all.
+    pub fn osc_fields(&self) -> Option<(String, String, String, String)> {
+        if let Some(Item::Oscillator { ty, category, wave, ctrl }) = self.oscillator() {
+            return Some((ty.clone(), category.clone(), wave.clone(), ctrl.clone()));
+        }
+        std::iter::once(&self.first).chain(&self.tabs).find_map(|t| match &t.graphic {
+            Some(Graphic::Osc { ty: Some(t), category: Some(c), wave: Some(w), ctrl: Some(k) }) => Some((t.clone(), c.clone(), w.clone(), k.clone())),
+            _ => None,
+        })
     }
 
     pub fn has_drawbars(&self) -> bool {

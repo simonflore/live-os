@@ -14,6 +14,7 @@ pub mod eq;
 pub mod keys;
 pub mod leds;
 pub mod limiter;
+pub mod loudness;
 pub mod manager;
 pub mod midi;
 pub mod mix;

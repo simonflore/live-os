@@ -46,6 +46,7 @@ pub const STAGING: &str = ".setup-staging";
 /// `skipped` leaves out. A file item also covers its `.bak`, the last good copy.
 pub const ITEMS: &[&str] = &[
     "global.json",
+    "levels.json",
     "devices.json",
     "plugin-env",
     "setlist.json",

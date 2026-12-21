@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Gigmeister
 # Builds the tester package: dist/live-os-<version>-aarch64.tar.gz with the binaries, the start and stop
-# scripts, live.conf.example, Basic Keys, Live FX, the Launchers tile, install.sh, uninstall.sh, INSTALL.md, LICENSE, THIRD-PARTY.md,
+# scripts, live.conf.example, Basic Keys, Live FX, Live Synth, Live Sampler, the Launchers tile, install.sh, uninstall.sh, INSTALL.md, LICENSE, THIRD-PARTY.md,
 # THIRD-PARTY-LICENSES.txt, SOURCE.md (where the matching source is) and SHA256SUMS. Nothing personal
 # goes in: no extensions, no device table, no private plugins. Builds only; it publishes nothing.
 # usage: tools/release/package.sh [VERSION]      (default: the date and the commit)
@@ -24,6 +24,14 @@ cp plugins/basic-keys/plugin.json "$OUT/plugins/Basic Keys/"
 cp "$REL/libbasic_keys.so" "$OUT/plugins/Basic Keys/VST/basic-keys-arm64.so"
 cp plugins/live-fx/plugin.json "$OUT/plugins/Live FX/"
 cp "$REL/liblive_fx.so" "$OUT/plugins/Live FX/VST/live-fx-arm64.so"
+# Live Synth and Live Sampler, with the panel each draws in Live OS. Live Piano stays out until the
+# sound catalogue has piano kits: without a kit it plays nothing.
+for p in synth:Synth sampler:Sampler; do
+    dir="$OUT/plugins/Live ${p#*:}"
+    mkdir -p "$dir/VST"
+    cp "plugins/live-${p%%:*}/plugin.json" "plugins/live-${p%%:*}/liveos-panel.json" "$dir/"
+    cp "$REL/liblive_${p%%:*}.so" "$dir/VST/live-${p%%:*}-arm64.so"
+done
 mkdir -p "$OUT/Launchers"
 cp -R tools/launchers/live-os "$OUT/Launchers/live-os"
 cp tools/release/install.sh tools/release/uninstall.sh docs/INSTALL.md LICENSE THIRD-PARTY.md "$OUT/"

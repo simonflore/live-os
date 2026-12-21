@@ -62,6 +62,8 @@ struct FakeHosts {
     loads: Vec<(usize, i32)>,
     /// Slots last started as light hosts (effects, beside the engine) vs instruments.
     light: HashMap<usize, bool>,
+    /// Slots whose host is up but refuses `SetState` (a state from another plugin version).
+    refuse_state: std::collections::HashSet<usize>,
 }
 
 impl Hosts for FakeHosts {
@@ -76,6 +78,11 @@ impl Hosts for FakeHosts {
         self.envs.insert(slot, env.to_vec());
         if let Some((_, k)) = env.iter().find(|(k, _)| k == "PLUGIN_DEVICE").filter(|(_, k)| k != "fx") {
             self.demos.insert(slot, rig::s4demo::Demo::new(k, "A"));
+        }
+        // A plugin outside the device table with its own panel file answers like the piano.
+        // (A plain plugin's file says what its parameters are, `fields`: that one answers nothing.)
+        if rig::panel::Panel::load(&plugin.join(rig::panel::PANEL_FILE)).is_ok_and(|p| p.fields.is_empty()) {
+            self.demos.insert(slot, rig::s4demo::Demo::new("piano", "A"));
         }
         self.assign(slot, plugin, state);
     }
@@ -142,7 +149,7 @@ impl Hosts for FakeHosts {
         let names = self.names.get(&slot).cloned().unwrap_or_default();
         let param = |i: usize, v: f32| {
             let name = names.get(i).cloned().unwrap_or(format!("P{i}"));
-            let display = if name == "Rotary Speed" { ["Slow", "Fast", "Stop"][((v * 3.0) as usize).min(2)].to_string() } else { format!("{:.0}", v * 100.0) };
+            let display = if name == "Rotary Speed" { ["Slow", "Fast", "Stop"][((v * 3.0) as usize).min(2)].to_string() } else if name == "Leslie" { ["Stop", "Slow", "Fast"][((v * 3.0) as usize).min(2)].to_string() } else { format!("{:.0}", v * 100.0) };
             Param { index: i as i32, name, value: v, display, label: "%".into() }
         };
         if let Some(d) = self.demos.get_mut(&slot) {
@@ -175,6 +182,10 @@ impl Hosts for FakeHosts {
                 self.programs.insert(slot, index);
                 self.loads.push((slot, index));
                 Resp::Ok
+            }
+            Req::SetState { .. } if self.refuse_state.contains(&slot) => {
+                self.set_states.push(slot);
+                Resp::Error { message: "refused".into() }
             }
             Req::SetState { state } => {
                 self.programs.insert(slot, state.program);
@@ -2086,6 +2097,18 @@ fn the_separate_piano_organ_synth_and_fx_plugins_are_used_when_installed() {
     assert_eq!(offered, ["Stage Organ", "Stage Piano", "Stage Synth"], "the device names, not the folders, and no FX rack");
 }
 
+#[test]
+fn the_live_os_launcher_is_never_offered_as_a_sound_or_an_effect() {
+    let d = tmp("launcher");
+    for name in ["Live OS - VST - Live OS Launcher", "Acme - VST - Keys"] {
+        let plug = d.join(name);
+        std::fs::create_dir_all(&plug).unwrap();
+        std::fs::write(plug.join("plugin.so"), b"").unwrap();
+    }
+    assert_eq!(live::brain::list_plugins(&d), ["Acme - VST - Keys"], "the Launcher installs Live OS; it makes no sound");
+    assert!(live::brain::list_effects(&d).is_empty());
+}
+
 fn last_zone(o: &Rec, s: u8) -> live::zone::Zone {
     o.render.iter().rev().find_map(|c| match c { ToRender::Zone { slot, zone } if *slot == s => Some(*zone), _ => None }).unwrap()
 }
@@ -2491,6 +2514,63 @@ fn the_rotary_pedal_switches_every_organ_device_between_slow_and_fast() {
 }
 
 #[test]
+fn the_rotary_switches_a_plugin_organs_leslie_and_a_leslie_effect_too() {
+    // Ours (2026-12-16): NOTE REPEAT and the rotary pedal also reach plugins: an organ's
+    // "Leslie" knob (Stop, Slow, Fast: the setBfree Organ package) and a Leslie effect's
+    // "Motor" (setBfree's Whirl: 0 stop, 1 slow, 2 fast, shown as a number). A "Motor" of any
+    // other plugin is left alone.
+    const LESLIE: &str = "setBfree - VST - setBfree Leslie";
+    let d = tmp("rotary-plugins");
+    install_plugin(&d, LESLIE, "effect");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Synth".into() }, &mut h, &mut o);
+    let synth = o.last_current().unwrap().trailing_zeros() as usize;
+    b.command(Cmd::AddLayer { plugin: "Organ".into() }, &mut h, &mut o);
+    let organ = (o.last_current().unwrap() & !(1u64 << synth)).trailing_zeros() as usize;
+    b.command(Cmd::AddFx { plugin: LESLIE.into() }, &mut h, &mut o);
+    let leslie = fx_inputs(&o)[0].0;
+    assert!(h.slots[&leslie].0.ends_with(LESLIE));
+    let named = |n: &str, at: usize| -> Vec<String> { (0..6).map(|i| if i == at { n.to_string() } else { format!("P{i}") }).collect() };
+    h.names.insert(organ, named("Leslie", 3));
+    h.names.insert(leslie, named("Motor", 1));
+    h.names.insert(synth, named("Motor", 2));
+    h.params.get_mut(&organ).unwrap()[3] = 0.5; // Slow
+    h.params.get_mut(&leslie).unwrap()[1] = 0.5;
+    h.params.get_mut(&synth).unwrap()[2] = 0.3;
+
+    b.command(Cmd::Rotary, &mut h, &mut o);
+    assert!(h.params[&organ][3] >= 0.67, "organ fast: {}", h.params[&organ][3]);
+    assert_eq!(h.params[&leslie][1], 1.0, "Leslie motor fast");
+    assert_eq!(h.params[&synth][2], 0.3, "another plugin's Motor is no rotary");
+
+    b.command(Cmd::Rotary, &mut h, &mut o);
+    assert!((0.34..0.67).contains(&h.params[&organ][3]), "organ slow: {}", h.params[&organ][3]);
+    assert_eq!(h.params[&leslie][1], 0.5, "Leslie motor slow");
+    assert_eq!(h.params[&synth][2], 0.3);
+}
+
+#[test]
+fn a_plugin_still_loading_gets_the_rotary_once_it_is_up() {
+    let d = tmp("rotary-loading");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Organ".into() }, &mut h, &mut o);
+    let organ = o.last_current().unwrap().trailing_zeros() as usize;
+    h.names.insert(organ, (0..6).map(|i| if i == 3 { "Leslie".to_string() } else { format!("P{i}") }).collect());
+    h.params.get_mut(&organ).unwrap()[3] = 0.5; // Slow
+    h.loading.insert(organ);
+    b.command(Cmd::Rotary, &mut h, &mut o); // fast, but the organ can't be asked yet
+    h.loading.remove(&organ);
+    b.command(Cmd::Rotary, &mut h, &mut o); // slow
+    assert!((0.34..0.67).contains(&h.params[&organ][3]), "slow: {}", h.params[&organ][3]);
+    b.command(Cmd::Rotary, &mut h, &mut o);
+    assert!(h.params[&organ][3] >= 0.67, "asked again once up: {}", h.params[&organ][3]);
+}
+
+#[test]
 fn note_repeat_is_always_the_rotary_button_and_lights_while_fast() {
     // Ours (2026-12-08): one hardware button always for rotary fast/slow, on any page.
     use engine::controls::Button;
@@ -2787,6 +2867,68 @@ fn a_device_opens_its_own_panel_with_pianos_by_category() {
 
     b.command(Cmd::Panel { tab: None }, &mut h, &mut o);
     assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().s4.is_none());
+}
+
+/// A plugin that is no device but ships `liveos-panel.json` in its folder (Live Piano) gets its
+/// own panel too, in the look its file asks for.
+#[test]
+fn a_plugin_with_a_panel_file_in_its_folder_opens_its_own_panel() {
+    let d = tmp("ownpanel");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    let plug = d.join("plugins").join("Open Piano");
+    std::fs::create_dir_all(&plug).unwrap();
+    std::fs::write(plug.join("open.so"), b"").unwrap();
+    let mut panel = rig::s4demo::panel("piano");
+    panel.look = "os".into();
+    std::fs::write(plug.join(rig::panel::PANEL_FILE), serde_json::to_string(&panel).unwrap()).unwrap();
+    b.command(Cmd::Rescan, &mut h, &mut o);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Open Piano".into() }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.layers.iter().any(|l| l.plugin == "Open Piano" && l.panel), "the Sound page offers PANEL");
+    b.command(Cmd::Panel { tab: Some(0) }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    let p = v.s4.expect("its own panel");
+    assert_eq!(p.panel.look, "os");
+    assert!(p.items.iter().any(|i| i.current), "its list, from its answers");
+}
+
+/// A plain plugin that answers no panel questions (the setBfree organ: an LV2 in lv2vst) still
+/// opens the panel its file draws: Live OS reads its parameters by the names the file gives,
+/// the drawbars move in their nine steps, and what it plays is its program.
+#[test]
+fn a_plain_plugin_opens_its_panel_from_the_panel_file_alone() {
+    let d = tmp("plainpanel");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    let plug = d.join("plugins").join("setBfree Organ");
+    std::fs::create_dir_all(&plug).unwrap();
+    std::fs::write(plug.join("lv2vst.so"), b"").unwrap();
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/lv2/setbfree-organ.liveos-panel.json");
+    std::fs::copy(&file, plug.join(rig::panel::PANEL_FILE)).unwrap();
+    b.command(Cmd::Rescan, &mut h, &mut o);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "setBfree Organ".into() }, &mut h, &mut o);
+    let s = o.last_current().unwrap().trailing_zeros() as usize;
+    // Its knobs as the organ package names them (.ccparams): 16' at 8, 8' at 4 of 8, Leslie slow.
+    let names = ["Drawbar 16'", "Drawbar 8'", "Leslie", "Percussion", "Volume", "Unnamed"];
+    h.names.insert(s, names.iter().map(|n| n.to_string()).collect());
+    *h.params.get_mut(&s).unwrap() = vec![1.0, 0.5, 0.5, 0.0, 0.75, 0.3];
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.layers.iter().any(|l| l.plugin == "setBfree Organ" && l.panel), "the Sound page offers PANEL");
+    b.command(Cmd::Panel { tab: Some(0) }, &mut h, &mut o);
+    let p = b.take_view(&h, &[], 0.0, 0.0, true).unwrap().s4.expect("its own panel, with no answers from the plugin");
+    assert_eq!((p.kind.as_str(), p.panel.look.as_str()), ("setBfree Organ", "os"));
+    assert_eq!(p.playing, "Preset 0", "what it plays: its program");
+    let find = |f: &str| p.params.iter().find(|q| q.field == f).cloned();
+    let bar = find("Drawbar 8'").expect("a drawbar by its name");
+    assert_eq!((bar.kind.as_str(), bar.plain, bar.steps()), ("int", 4.0, Some(8)));
+    assert_eq!(find("Leslie").unwrap().plain, 1.0, "Slow, the middle of Stop, Slow, Fast");
+    assert!(find("Unnamed").is_none(), "what the file does not describe stays off the panel");
+    // The first Q-Link on the drawbars is 16': four ticks of a turn pull it in one step.
+    b.command(Cmd::Knob { knob: 1, delta: -4 }, &mut h, &mut o);
+    assert_eq!(h.params[&s][0], 7.0 / 8.0, "16' down a step");
 }
 
 #[test]
@@ -5558,6 +5700,61 @@ fn give_racks_retries_set_state_when_host_call_fails() {
     assert!(h.set_states.contains(&rack_slot), "give_racks must retry SetState after earlier failure");
 }
 
+/// A rack host that was still loading when its step was applied (Live OS just started, or the
+/// host restarted) gets the step's rack as soon as it is up, not only at the next step change.
+#[test]
+fn a_rack_still_loading_gets_its_steps_units_once_it_is_up() {
+    let d = tmp("rack-up");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_racks(&d);
+    b.start(&mut h, &mut o);
+    let rack_slot = rack_slots(&o)[0].0 as usize;
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::EditRack { rack: 0 }, &mut h, &mut o);
+    b.command(Cmd::Knob { knob: 1, delta: 10 }, &mut h, &mut o);
+    let song0_rack = h.params[&rack_slot].clone();
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    assert_ne!(h.params[&rack_slot], song0_rack, "song 1's rack is clean");
+
+    // Back to song 0 while the rack host is still loading: the hand-over fails.
+    h.loading.insert(rack_slot);
+    h.set_states.clear();
+    b.command(Cmd::Goto { song: 0, step: 0 }, &mut h, &mut o);
+    assert!(!h.set_states.contains(&rack_slot));
+
+    // The host comes up; no step change follows.
+    h.loading.remove(&rack_slot);
+    b.poll_hosts(&mut h);
+    assert!(h.set_states.contains(&rack_slot), "the rack gets its step's units once its host is up");
+    assert_eq!(h.params[&rack_slot], song0_rack);
+}
+
+/// A rack host that is up but refuses its step's units is not asked again on every pass of the
+/// loop: it waits for the next step change.
+#[test]
+fn a_rack_that_refuses_its_units_is_not_asked_on_every_poll() {
+    let d = tmp("rack-refuses");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_racks(&d);
+    b.start(&mut h, &mut o);
+    let rack_slot = rack_slots(&o)[0].0 as usize;
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::EditRack { rack: 0 }, &mut h, &mut o);
+    b.command(Cmd::Knob { knob: 1, delta: 10 }, &mut h, &mut o);
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+
+    // Loading at the move, then up but refusing: one more try when it is up, not one a poll.
+    h.loading.insert(rack_slot);
+    b.command(Cmd::Goto { song: 0, step: 0 }, &mut h, &mut o);
+    h.loading.remove(&rack_slot);
+    h.refuse_state.insert(rack_slot);
+    h.set_states.clear();
+    for _ in 0..5 {
+        b.poll_hosts(&mut h);
+    }
+    assert_eq!(h.set_states.iter().filter(|&&s| s == rack_slot).count(), 1, "one try once it is up");
+}
+
 /// An Open MPC package's folder: `plugin.json` with its kind, and a library.
 fn install_plugin(dir: &Path, folder: &str, kind: &str) {
     let plug = dir.join("plugins").join(folder);
@@ -6692,4 +6889,207 @@ fn a_held_device_keeps_its_own_chain_over_a_song_change() {
     assert!(h.slots.contains_key(&(chain.0 as usize)), "the chain still runs");
     assert_eq!(last_gain(&o, chain.0 as usize), Some(1.0), "held: its chain is heard");
     assert_eq!(last_input(&o, chain.0).flatten(), Some(chain.1), "and still takes the piano's bus");
+}
+
+/// Level match: 20 s of hops at `lufs` played on the current song, measured after a change has
+/// settled.
+fn play_at(b: &mut Brain, lufs: f32) {
+    let ms = engine::loudness::mean_square(lufs) as f32;
+    let hops = vec![engine::loudness::Hop { ms, peak: 0.1 }; 200];
+    // What is measured settles first: the hops of the first second after it changed don't count.
+    let t = Instant::now();
+    b.loudness(&[engine::loudness::Hop::default()], t);
+    b.loudness(&hops, t + Duration::from_secs(2));
+}
+
+fn last_song_level(o: &Rec) -> Option<f32> {
+    o.render.iter().rev().find_map(|c| if let ToRender::SongLevel(db) = c { Some(*db) } else { None })
+}
+
+#[test]
+fn level_match_levels_whole_songs_toward_the_middle_and_keeps_them_once_saved() {
+    let d = tmp("levels");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    assert_eq!(last_song_level(&o), Some(0.0), "the song's level is told from the start");
+    for (song, lufs) in [(0, -20.0), (1, -30.0), (2, -26.0)] {
+        b.command(Cmd::Goto { song, step: 0 }, &mut h, &mut o);
+        b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+        // Right after a change nothing counts: the step before still rings.
+        if song > 0 {
+            b.loudness(&[engine::loudness::Hop { ms: 1.0, peak: 1.0 }; 50], Instant::now());
+        }
+        play_at(&mut b, lufs);
+    }
+    b.command(Cmd::Levels { open: true }, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!(v.levels_measured, 3);
+    let lv = v.levels.unwrap();
+    assert!((lv.target.unwrap() + 26.0).abs() < 0.2, "the middle song: {:?}", lv.target);
+    assert!((lv.songs[0].loudness.unwrap() + 20.0).abs() < 0.2, "{:?}", lv.songs[0]);
+    assert!(lv.songs[2].current);
+
+    b.command(Cmd::LevelsMatch, &mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.levels_pending);
+    let p: Vec<Option<f32>> = v.levels.unwrap().songs.iter().map(|r| r.proposed_db).collect();
+    assert_eq!(p, vec![Some(-6.0), Some(4.0), None], "the middle song stays");
+    b.command(Cmd::Goto { song: 0, step: 0 }, &mut h, &mut o);
+    assert_eq!(last_song_level(&o), Some(-6.0), "proposals play at once");
+    b.command(Cmd::LevelsRevert, &mut h, &mut o);
+    assert_eq!(last_song_level(&o), Some(0.0));
+    assert!(!d.join("levels.json").exists() || !std::fs::read_to_string(d.join("levels.json")).unwrap().contains("level_db"));
+
+    b.command(Cmd::LevelsMatch, &mut h, &mut o);
+    b.command(Cmd::LevelsNudge { row: 0, db: 1.0 }, &mut h, &mut o);
+    assert_eq!(last_song_level(&o), Some(-5.0));
+    b.command(Cmd::LevelsSave, &mut h, &mut o);
+    assert!(!b.take_view(&h, &[], 0.0, 0.0, true).unwrap().levels_pending);
+
+    // Kept: a new start plays them, and the measurements came along.
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    assert_eq!(last_song_level(&o), Some(-5.0));
+    b.command(Cmd::Levels { open: true }, &mut h, &mut o);
+    let lv = b.take_view(&h, &[], 0.0, 0.0, true).unwrap().levels.unwrap();
+    assert_eq!(lv.songs.iter().map(|r| r.level_db).collect::<Vec<_>>(), vec![-5.0, 4.0, 0.0]);
+    assert!((lv.songs[0].heard.unwrap() + 25.0).abs() < 0.2, "heard with its level");
+
+    // Forget: measured again from now on; its level stays.
+    b.command(Cmd::LevelsForget { row: 1 }, &mut h, &mut o);
+    let lv = b.take_view(&h, &[], 0.0, 0.0, true).unwrap().levels.unwrap();
+    assert_eq!((lv.songs[1].loudness, lv.songs[1].level_db), (None, 4.0));
+}
+
+#[test]
+fn level_match_measures_nothing_while_soloing_or_with_the_volume_down() {
+    let d = tmp("levels-quiet");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    // The render loop spoils hops with MAIN VOLUME under -40 dB: they come as NaN.
+    b.loudness(&vec![engine::loudness::Hop::default(); 200], Instant::now() + Duration::from_secs(2));
+    b.command(Cmd::LayerSolo { layer: 0 }, &mut h, &mut o);
+    play_at(&mut b, -20.0);
+    b.command(Cmd::LayerSolo { layer: 0 }, &mut h, &mut o);
+    b.command(Cmd::Levels { open: true }, &mut h, &mut o);
+    let lv = b.take_view(&h, &[], 0.0, 0.0, true).unwrap().levels.unwrap();
+    assert_eq!(lv.songs[0].seconds, 0.0, "{:?}", lv.songs[0]);
+    assert!(lv.target.is_none());
+    b.command(Cmd::LevelsMatch, &mut h, &mut o);
+    assert!(!b.take_view(&h, &[], 0.0, 0.0, true).unwrap().levels_pending, "nothing to match yet");
+}
+
+/// Owner, 16 Dec 2026: "the MD shouts we're not playing that song": notes held as the
+/// transition while the set jumps past the next song. The song left is let go (it is no longer
+/// beside the one playing), but its sound held keeps running until the keys let go and its
+/// tail has rung out; only then is its host stopped.
+#[test]
+fn a_sound_held_over_a_jump_past_the_next_song_rings_on() {
+    let d = tmp("jump-held");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    for song in 0..3 {
+        b.command(Cmd::Goto { song, step: 0 }, &mut h, &mut o);
+        b.command(Cmd::AddLayer { plugin: "Synth".into() }, &mut h, &mut o);
+        b.command(Cmd::SetProgram { index: song as i32 + 1 }, &mut h, &mut o);
+        b.command(Cmd::Insert, &mut h, &mut o);
+    }
+    b.command(Cmd::Goto { song: 0, step: 0 }, &mut h, &mut o);
+    let s = playing(&o)[0];
+    let chain = *rack_slots(&o).last().unwrap();
+    let synth = h.slots[&s].clone();
+    b.surface(FromRender::Held(1 << s), &mut h, &mut o);
+    let at = o.render.len();
+    b.command(Cmd::Goto { song: 2, step: 0 }, &mut h, &mut o);
+    assert!(!o.render[at..].iter().any(|c| matches!(c, ToRender::Silence { slot } if *slot as usize == s)), "{:?}", &o.render[at..]);
+    assert_eq!(h.slots.get(&s).map(|x| &x.0), Some(&synth.0), "the held sound still runs");
+    assert!(!playing(&o).contains(&s), "and is not the new song's");
+    let t0 = Instant::now();
+    b.quiet_idle(&mut o, t0 + live::brain::TIDY_QUIET * 2);
+    b.end_tails(&mut h, &mut o, t0 + live::brain::TIDY_QUIET * 2);
+    assert!(h.slots.contains_key(&s), "held for long: still runs");
+    assert!(h.slots.contains_key(&(chain.0 as usize)), "with its own chain");
+    assert_eq!(last_gain(&o, chain.0 as usize), Some(1.0), "heard");
+    b.surface(FromRender::Held(0), &mut h, &mut o);
+    b.quiet_idle(&mut o, t0 + live::brain::TIDY_QUIET * 2 + Duration::from_secs(1));
+    b.end_tails(&mut h, &mut o, t0 + live::brain::TIDY_QUIET * 2 + Duration::from_secs(1));
+    assert!(h.slots.contains_key(&s), "let go: its tail rings out");
+    b.end_tails(&mut h, &mut o, t0 + live::brain::TIDY_QUIET * 4);
+    assert!(!h.slots.contains_key(&s), "then it stops");
+    assert!(!h.slots.contains_key(&(chain.0 as usize)), "its chain too");
+}
+
+/// The same with nothing held: the song left past the next one stops at once, as before.
+#[test]
+fn a_jump_past_the_next_song_with_nothing_held_lets_its_sounds_go() {
+    let d = tmp("jump-free");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    for song in 0..3 {
+        b.command(Cmd::Goto { song, step: 0 }, &mut h, &mut o);
+        b.command(Cmd::AddLayer { plugin: "Synth".into() }, &mut h, &mut o);
+        b.command(Cmd::SetProgram { index: song as i32 + 1 }, &mut h, &mut o);
+    }
+    b.command(Cmd::Goto { song: 0, step: 0 }, &mut h, &mut o);
+    let s = playing(&o)[0];
+    let at = o.render.len();
+    b.command(Cmd::Goto { song: 2, step: 0 }, &mut h, &mut o);
+    assert!(o.render[at..].iter().any(|c| matches!(c, ToRender::Silence { slot } if *slot as usize == s)), "{:?}", &o.render[at..]);
+}
+
+/// A device held over such a jump keeps its sound: the song jumped to takes another instance
+/// when there is the room.
+#[test]
+fn a_device_held_over_a_jump_past_the_next_song_keeps_its_sound() {
+    let d = tmp("jump-held-device");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    for song in 0..3 {
+        b.command(Cmd::Goto { song, step: 0 }, &mut h, &mut o);
+        b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+        b.command(Cmd::SetProgram { index: song as i32 + 1 }, &mut h, &mut o);
+        rest(&mut b, &mut h, &mut o);
+    }
+    b.command(Cmd::Goto { song: 0, step: 0 }, &mut h, &mut o);
+    let s = playing(&o)[0];
+    b.surface(FromRender::Held(1 << s), &mut h, &mut o);
+    let at = o.render.len();
+    b.command(Cmd::Goto { song: 2, step: 0 }, &mut h, &mut o);
+    b.tick(&mut h, Instant::now());
+    assert!(!o.render[at..].iter().any(|c| matches!(c, ToRender::Silence { slot } if *slot as usize == s)), "{:?}", &o.render[at..]);
+    assert_eq!(h.programs[&s], 1, "the held piano keeps song 1's sound");
+    assert!(!playing(&o).contains(&s), "song 3 plays on another piano");
+}
+
+/// Gapless off on the song left: held notes end at the jump, so the song jumped to takes the
+/// device they held instead of starting another instance.
+#[test]
+fn a_jump_from_a_song_with_gapless_off_ends_the_held_notes_first() {
+    let d = tmp("jump-held-cut");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    for song in 0..3 {
+        b.command(Cmd::Goto { song, step: 0 }, &mut h, &mut o);
+        b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+        b.command(Cmd::SetProgram { index: song as i32 + 1 }, &mut h, &mut o);
+        rest(&mut b, &mut h, &mut o);
+    }
+    b.command(Cmd::Goto { song: 0, step: 0 }, &mut h, &mut o);
+    b.command(Cmd::SongGapless, &mut h, &mut o);
+    rest(&mut b, &mut h, &mut o);
+    let hosts = h.slots.len();
+    let s = playing(&o)[0];
+    b.surface(FromRender::Held(1 << s), &mut h, &mut o);
+    let at = o.render.len();
+    b.command(Cmd::Goto { song: 2, step: 0 }, &mut h, &mut o);
+    assert!(o.render[at..].iter().any(|c| matches!(c, ToRender::Silence { slot } if *slot as usize == s)), "the held notes end");
+    assert!(h.slots.len() <= hosts, "no extra instance: {} hosts, were {hosts}", h.slots.len());
 }

@@ -157,14 +157,19 @@ impl Brain {
             let n = seen.entry(plugin.clone()).or_insert(0);
             *n += 1;
             let own = self.devices_cfg.iter().filter(|p| **p == plugin).count();
-            if *n <= own || wanted.contains(&d) {
+            // Kept while its keys hold it (a jump past the next song), pruned at a later move.
+            let held = self.device_slot[d] < SLOTS && self.keys_held & 1 << self.device_slot[d] != 0;
+            if held && !(*n <= own || wanted.contains(&d)) {
+                self.prune_on_release = true;
+            }
+            if *n <= own || wanted.contains(&d) || held {
                 continue;
             }
             let s = self.device_slot[d];
             self.devices[d].clear();
             self.device_slot[d] = NO_SLOT;
             self.device_owner.remove(&s);
-            self.device_pending.remove(&s);
+            self.pending_state.remove(&s);
             self.device_dirty.remove(&s);
             self.release_slot(s, h, &mut stopped);
         }
@@ -173,12 +178,14 @@ impl Brain {
             .values()
             .flat_map(|l| l.sounds.steps.iter().filter_map(move |(step, st)| l.slots.get(step).map(|v| (st, v))))
             .flat_map(|(st, v)| st.layers.iter().zip(v).filter(|(l, _)| l.insert.is_some()).map(|(_, &s)| s))
+            .chain(self.lingering.iter().copied())
             .collect();
         let with_fx: HashSet<usize> = self
             .loaded
             .values()
             .flat_map(|l| l.sounds.steps.iter().filter_map(move |(step, st)| l.slots.get(step).map(|v| (st, v))))
             .flat_map(|(st, v)| st.layers.iter().zip(v).filter(|(l, _)| !l.fx_plugins.is_empty()).map(|(_, &s)| s))
+            .chain(self.lingering.iter().copied())
             .collect();
         let no_fx: Vec<usize> = self.fx_hosts.keys().copied().filter(|s| !with_fx.contains(s)).collect();
         for s in no_fx {
@@ -238,12 +245,54 @@ impl Brain {
             slots.sort_unstable();
             slots.dedup();
             for s in slots {
+                if self.keys_held & 1 << s != 0 && self.refs(s) == 0 && !self.is_device(s) && s != NO_SLOT {
+                    // Still held (a jump past the next song): it rings on until let go.
+                    if !self.lingering.contains(&s) {
+                        self.lingering.push(s);
+                    }
+                    continue;
+                }
                 if self.drop_slot(s, h) {
                     if let Some(o) = o.as_deref_mut() {
                         o.render(ToRender::Silence { slot: s as u8 });
                     }
                 }
             }
+        }
+    }
+
+    /// Stops the sounds kept past their song (`lingering`) once their keys let go and their tail
+    /// has rung out (`TIDY_QUIET`), or at once when memory runs short.
+    pub(super) fn end_lingering(&mut self, h: &mut dyn Hosts, o: &mut dyn Out, now: Instant) {
+        if self.prune_on_release && self.keys_held == 0 {
+            self.prune_on_release = false;
+            for s in self.prune(h) {
+                o.render(ToRender::Silence { slot: s as u8 });
+            }
+        }
+        if self.lingering.is_empty() {
+            return;
+        }
+        let short = h.mem_free_mb().is_some_and(|mb| mb < LOW_MB);
+        let done: Vec<usize> = self
+            .lingering
+            .iter()
+            .copied()
+            .filter(|&s| short || (self.keys_held & 1 << s == 0 && self.heard_at.get(&s).is_none_or(|t| now.saturating_duration_since(*t) >= TIDY_QUIET)))
+            .collect();
+        self.lingering.retain(|s| !done.contains(s));
+        for s in done {
+            if self.drop_slot(s, h) {
+                o.render(ToRender::Silence { slot: s as u8 });
+            }
+        }
+    }
+
+    /// Stops every sound kept past its song now (memory or slots ran short): a held transition
+    /// is worth less than the songs around. As `let_go` without an `Out`: the host stops.
+    pub(super) fn drop_lingering(&mut self, h: &mut dyn Hosts) {
+        for s in std::mem::take(&mut self.lingering) {
+            self.drop_slot(s, h);
         }
     }
 
@@ -254,7 +303,7 @@ impl Brain {
 
     /// Stops slot `s` unless a layer still plays on it; true when stopped (silence it then).
     pub(super) fn drop_slot(&mut self, s: usize, h: &mut dyn Hosts) -> bool {
-        if s == NO_SLOT || self.refs(s) > 0 || self.is_device(s) || self.is_rack(s) || self.is_insert(s) || self.is_fx_host(s) {
+        if s == NO_SLOT || self.refs(s) > 0 || self.lingering.contains(&s) || self.is_device(s) || self.is_rack(s) || self.is_insert(s) || self.is_fx_host(s) {
             return false;
         }
         self.drop_fx_hosts(s, h);
@@ -269,6 +318,7 @@ impl Brain {
         self.release_host(s, h);
         self.names.remove(&s);
         self.shapes.remove(&s);
+        self.rotary_param.remove(&s);
         self.used[s] = false;
         true
     }
@@ -336,6 +386,7 @@ impl Brain {
                 self.stop_fx_host(x.slot, h, None);
             }
             self.drop_rack_spares(h);
+            self.drop_lingering(h);
         }
         let warm: Vec<String> = [self.pos.song.checked_sub(1), Some(self.pos.song + 1)]
             .into_iter()
@@ -360,6 +411,9 @@ impl Brain {
     pub(super) fn slot_for_sound(&mut self, h: &mut dyn Hosts) -> Option<usize> {
         if self.free_slot().is_none() {
             self.drop_rack_spares(h);
+        }
+        if self.free_slot().is_none() {
+            self.drop_lingering(h);
         }
         self.free_slot()
     }

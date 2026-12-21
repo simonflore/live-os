@@ -248,6 +248,18 @@ fn tools() -> Vec<Tool> {
             false,
         ),
         t(
+            "levels",
+            "Level match: every song of the set with what was measured of it while it played (seconds, loudness in LUFS before its level, heard with the level playing now, peak_db, spread_db between its steps), its saved level_db, a proposed_db waiting to be saved, a note on what to look at, and target (the set's middle, LUFS). One level per song; the line in is not measured.",
+            schema(props(vec![]), &[]),
+            false,
+        ),
+        t(
+            "level_match",
+            "Level match: action match proposes a level per measured song toward the set's middle (they play at once), save keeps the proposals, revert drops them, nudge moves song_id's level by db (a proposal), forget drops what was measured of song_id. Answers with the levels.",
+            schema(props(vec![("action", json!({ "type": "string", "enum": ["match", "save", "revert", "nudge", "forget"] })), ("song_id", json!({ "type": "string" })), ("db", num("For nudge: dB to move the song's level by."))]), &["action"]),
+            true,
+        ),
+        t(
             "list_library",
             "The preset library: sound presets (one sound: plugin and its whole sound, keys, level, sends, own FX) and step presets (all of a step's sounds). Filter matches names, notes and tags. It holds hundreds of presets, so it comes a page at a time (total and next_offset tell what is left); a filter is the quicker way in.",
             schema(page_props(vec![("kind", kind_prop()), ("filter", json!({ "type": "string" }))]), &[]),
@@ -579,7 +591,7 @@ fn target_of(a: &Map<String, Value>) -> Result<Value, String> {
 pub fn retry_safe(q: &Value) -> bool {
     // A meters reset clears them: asked twice, the second answer has lost the first's peaks.
     let reset = q.get("reset").and_then(Value::as_bool).unwrap_or(false);
-    q.get("ask").and_then(Value::as_str).is_some_and(|a| matches!(a, "status" | "set" | "step" | "params" | "presets" | "plugins" | "fx_types" | "library" | "preset" | "arp_patterns" | "midi" | "device_sounds" | "part_files" | "sample_list") || (a == "meters" && !reset))
+    q.get("ask").and_then(Value::as_str).is_some_and(|a| matches!(a, "status" | "set" | "step" | "params" | "presets" | "plugins" | "fx_types" | "library" | "preset" | "arp_patterns" | "midi" | "device_sounds" | "part_files" | "sample_list" | "levels") || (a == "meters" && !reset))
 }
 
 /// The control question a tool call becomes.
@@ -635,6 +647,8 @@ pub fn question(name: &str, args: &Value, read_only: bool) -> Result<Value, Stri
         "set_fx" => pass("set_fx", &["reverb_on", "delay_on", "reverb_db", "reverb_decay", "delay_db", "delay_note", "delay_feedback"]),
         "play_notes" => pass("play", &["notes", "velocity", "ms", "sustain_ms"]),
         "meters" => pass("meters", &["reset"]),
+        "levels" => json!({ "ask": "levels" }),
+        "level_match" => pass("level_match", &["action", "song_id", "db"]),
         "scratch" => pass("scratch", &["on"]),
         "list_library" => pass("library", &["kind", "filter"]),
         "get_preset" => pass("preset", &["kind", "name"]),
@@ -962,6 +976,9 @@ mod tests {
             }
             if t.name == "set_pads" {
                 args["song"] = json!(true);
+            }
+            if t.name == "level_match" {
+                args["action"] = json!("match");
             }
             // Only the tool's own arguments (any other is refused).
             let props = t.schema["properties"].as_object().unwrap();

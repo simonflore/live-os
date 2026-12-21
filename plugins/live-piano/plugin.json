@@ -1,0 +1,15 @@
+{
+  "name": "Live Piano",
+  "manufacturer": "Live OS",
+  "version": "0.1.0",
+  "format": "vst2",
+  "kind": "instrument",
+  "uid": "LvPn",
+  "numInputs": 0,
+  "numOutputs": 2,
+  "category": "Keys",
+  "file64": "VST/live-piano-arm64.so",
+  "description": "A sampled stage piano that ships with Live OS: plays open piano sets packed small, streamed from disk.",
+  "author": "Live OS",
+  "license": "GPL-3.0-or-later"
+}

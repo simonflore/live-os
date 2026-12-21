@@ -47,11 +47,14 @@ pub(super) struct Meters {
     pub(super) line_dec: Ring<f32, 8192>,
     pub(super) dec_count: std::sync::atomic::AtomicU64,
     pub(super) dec_beat: std::sync::atomic::AtomicU64,
+    /// Level match (`engine::loudness`): each 100 ms hop of the sounds' mix before the song
+    /// level and the master volume (dropped when the brain falls behind).
+    pub(super) loud: Ring<engine::loudness::Hop, 256>,
 }
 
 impl Meters {
     pub(super) fn new() -> Meters {
-        Meters { slots: std::array::from_fn(|_| AtomicU32::new(0)), line: AtomicU32::new(0), usb: AtomicU32::new(0), out: AtomicU32::new(0), limit: AtomicU32::new(0), xruns: std::sync::atomic::AtomicU64::new(0), load: AtomicU32::new(0), missed: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)), missed_heard: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)), mix: AtomicU32::new(0), fx: [AtomicU32::new(0), AtomicU32::new(0)], scope: Ring::new(0.0), port_rx: std::array::from_fn(|_| AtomicU32::new(0)), port_tx: std::array::from_fn(|_| AtomicBool::new(false)), parts: std::array::from_fn(|_| AtomicU32::new(0)), beat: std::sync::atomic::AtomicU64::new(0), seq: AtomicU32::new(0), pads: [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)], pad_bank: AtomicU32::new(0), keys: [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)], listen: AtomicBool::new(false), line_dec: Ring::new(0.0), dec_count: std::sync::atomic::AtomicU64::new(0), dec_beat: std::sync::atomic::AtomicU64::new(f64::NAN.to_bits()) }
+        Meters { slots: std::array::from_fn(|_| AtomicU32::new(0)), line: AtomicU32::new(0), usb: AtomicU32::new(0), out: AtomicU32::new(0), limit: AtomicU32::new(0), xruns: std::sync::atomic::AtomicU64::new(0), load: AtomicU32::new(0), missed: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)), missed_heard: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)), mix: AtomicU32::new(0), fx: [AtomicU32::new(0), AtomicU32::new(0)], scope: Ring::new(0.0), port_rx: std::array::from_fn(|_| AtomicU32::new(0)), port_tx: std::array::from_fn(|_| AtomicBool::new(false)), parts: std::array::from_fn(|_| AtomicU32::new(0)), beat: std::sync::atomic::AtomicU64::new(0), seq: AtomicU32::new(0), pads: [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)], pad_bank: AtomicU32::new(0), keys: [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)], listen: AtomicBool::new(false), line_dec: Ring::new(0.0), dec_count: std::sync::atomic::AtomicU64::new(0), dec_beat: std::sync::atomic::AtomicU64::new(f64::NAN.to_bits()), loud: Ring::new(engine::loudness::Hop::default()) }
     }
     /// Keeps the highest value until the reader takes it.
     pub(super) fn hold(a: &AtomicU32, v: f32) {

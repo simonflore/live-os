@@ -16,13 +16,17 @@ import { MixerPage, StripItem } from "mixer.slint";
 import { HelpOverlay, HelpTopic } from "help.slint";
 import { PlayPage } from "play.slint";
 import { LibrarySheet, LibItem } from "library.slint";
+import { SoundsSheet, SoundItem } from "sounds.slint";
+export { SoundItem }
 import { SetupsSheet, SetupRow } from "setups.slint";
 import { ShortcutsSheet, ShortcutGroup, ShortcutRow, ShortcutPart } from "shortcuts.slint";
 export { ShortcutGroup, ShortcutRow, ShortcutPart }
 import { EngineSheet, EngineHostRow, EngineCoreRow } from "engine.slint";
+import { LevelsSheet, LevelSongRow } from "levels.slint";
 import { SamplesSheet, SampleSource, SampleEntry, SliceItem, SampleEdit, BoardPadItem, BoardFieldItem, BoardInfo } from "samples.slint";
 import { PedalItem, BusItem, PedalTile, PedalAdd, PedalRow } from "board.slint";
 export { PedalItem, BusItem }
+import { OsPanel } from "ospanel.slint";
 import { S4Panel, S4Opt, S4Group, S4Bar, S4Slider, S4Row, S4Cell, S4Tile, S4Sect, S4Mark, S4Op } from "s4panel.slint";
 export { S4Opt, S4Group, S4Bar, S4Slider, S4Row, S4Cell }
 export { Pointer, Palette, Type }
@@ -48,6 +52,7 @@ export component App inherits Window {
     // Which help file the screen up now has: the window on top first. A new window gets an id
     // here and a file in crates/ui/help/ (the help_coverage test holds both to it).
     out property <string> help-context: root.library-open ? "library"
+        : root.sounds-open ? "sounds"
         : root.store-open ? "store"
         : root.s4-open ? "s4-" + root.s4-device
         : root.panel-open ? "panel"
@@ -61,6 +66,7 @@ export component App inherits Window {
         : root.morphs-open ? "morphs"
         : root.wifi-open ? "wifi"
         : root.engine-open ? "engine"
+        : root.levels-open ? "levels"
         : root.setups-open ? "setups"
         : root.shortcuts-open ? "shortcuts"
         : root.updates-open ? "updates"
@@ -114,13 +120,15 @@ export component App inherits Window {
     callback focus-wheel(string, string, float);
     // A long list on a sheet that the big wheel scrolls while it is up (the plugin pickers) or
     // pages (Get plugins): the engine sends each turn back as a "scroll:<detents>" screen ask.
-    out property <bool> wheel-list: !root.mixer-open && !root.help-open && (root.picker-open || root.fx-picker-open || root.store-open);
+    out property <bool> wheel-list: !root.mixer-open && !root.help-open && (root.picker-open || root.fx-picker-open || root.store-open || root.sounds-open);
     out property <string> wheel-list-run: "{\"cmd\":\"show\",\"name\":\"scroll:%D\"}";
     in-out property <int> list-wheel-seq;
     in-out property <int> list-wheel-by;
     callback list-wheel(int);
     list-wheel(d) => {
-        if (root.store-open && !root.store-detail-open && d != 0) {
+        if (root.sounds-open && !root.sounds-search-open && d != 0) {
+            if ((d < 0 && root.sounds-page > 0) || (d > 0 && root.sounds-page < root.sounds-pages - 1)) { root.sounds-turn(d < 0 ? -1 : 1); }
+        } else if (root.store-open && !root.store-detail-open && d != 0) {
             if ((d < 0 && root.store-page > 0) || (d > 0 && root.store-page < root.store-pages - 1)) { root.store-turn(d < 0 ? -1 : 1); }
         } else {
             root.list-wheel-by = d;
@@ -339,6 +347,16 @@ export component App inherits Window {
     in property <[EngineHostRow]> engine-hosts;
     changed engine-open => {
         root.send("{\"cmd\":\"engine_stats\",\"open\":" + (root.engine-open ? "true" : "false") + "}");
+    }
+    // Level match (levels.slint, docs/set-levelling.md): opened from Settings; the engine sends
+    // the songs only while it is open. Measured songs and proposals waiting, always.
+    in-out property <bool> levels-open;
+    in property <string> levels-summary;
+    in property <bool> levels-pending;
+    in property <int> levels-measured;
+    in property <[LevelSongRow]> levels-songs;
+    changed levels-open => {
+        root.send("{\"cmd\":\"levels\",\"open\":" + (root.levels-open ? "true" : "false") + "}");
     }
     in property <string> setups-target;
     in-out property <string> setups-name;
@@ -684,6 +702,8 @@ export component App inherits Window {
     // A device's own panel (src/s4.rs), instead of the skin.
     in property <bool> s4-open;
     in property <string> s4-kind;
+    // The panel file asks for Live OS's own look ("os"), not the instrument's material.
+    in property <bool> s4-os;
     // The device the panel belongs to: "piano", "organ" or "synth" (its help page).
     in property <string> s4-device;
     in property <string> s4-title;
@@ -794,6 +814,30 @@ export component App inherits Window {
     callback store-erase();
     callback store-clear();
     callback store-update-all();
+    // Get sounds (src/sounds.rs, ui/sounds.slint): kits for Live Sampler and Live Piano.
+    in-out property <bool> sounds-open;
+    in property <[SoundItem]> sounds-items;
+    in property <string> sounds-status;
+    in property <int> sounds-page;
+    in property <int> sounds-pages: 1;
+    in property <int> sounds-tab;
+    in property <int> sounds-mine;
+    in property <string> sounds-category: "All sounds";
+    in property <string> sounds-query;
+    in property <bool> sounds-hearing;
+    in-out property <bool> sounds-search-open;
+    callback sounds-show();
+    callback sounds-done();
+    callback sounds-set-tab(int);
+    callback sounds-next-category();
+    callback sounds-turn(int);
+    callback sounds-get(string);
+    callback sounds-remove(string);
+    callback sounds-hear(string);
+    callback sounds-stop();
+    callback sounds-type(string);
+    callback sounds-erase();
+    callback sounds-clear();
 
     width: 1280px;
     height: 800px;
@@ -848,9 +892,15 @@ export component App inherits Window {
         }
         root.library-open = false;
         root.engine-open = false;
+        root.levels-open = false;
         root.same-open = false;
         root.store-open = false;
         root.store-search-open = false;
+        if (root.sounds-open) {
+            root.sounds-done();
+        }
+        root.sounds-open = false;
+        root.sounds-search-open = false;
         root.confirm-remove = false;
         root.close-panel();
     }
@@ -3992,6 +4042,15 @@ export component App inherits Window {
             accent: Palette.edit;
             clicked => { root.store-show(); }
         }
+        // Kits for Live Sampler and Live Piano (ui/sounds.slint).
+        Button {
+            x: 724px;
+            y: 22px;
+            width: 200px;
+            label: "Get sounds ›";
+            accent: Palette.edit;
+            clicked => { root.sounds-show(); }
+        }
         // A layer that plays another instrument over MIDI (a stage piano, a synth on USB), when adding.
         if !root.picker-replace: Button {
             x: 312px;
@@ -4256,6 +4315,18 @@ export component App inherits Window {
                 active: root.boost-db > 0;
                 accent: Palette.amber;
                 clicked => { root.send("{\"cmd\":\"boost\"}"); }
+            }
+            // Level match (docs/set-levelling.md): one level per song so the set sounds even.
+            Label { x: 24px; y: 470px; text: "LEVELS ACROSS THE SET"; }
+            Button {
+                x: 24px;
+                y: 490px;
+                width: 604px;
+                height: 56px;
+                label: root.levels-pending ? "Level match  ·  proposed levels not saved" : "Level match  ·  " + root.levels-measured + " song" + (root.levels-measured == 1 ? "" : "s") + " measured";
+                active: root.levels-pending;
+                accent: Palette.amber;
+                clicked => { root.levels-open = true; }
             }
             Rectangle { x: 664px; y: 120px; width: 1px; height: 516px; background: Palette.border; }
             // One row per subpage, with what it holds now. MIDI devices opens the Rig page.
@@ -6532,7 +6603,7 @@ export component App inherits Window {
 
     // ---------------------------------------------------------------- edge swipes between pages
     // In from the right edge: the next page (Perform, Sound, Setlist); in from the left: back.
-    out property <bool> edges-free: !root.engine-open && !root.library-open && !root.rename-open && !root.setups-open && !root.shortcuts-open && !root.bank-open && !root.save-open && !root.mixer-open && !root.samples-open && !root.pedals-open && !root.fx-open && !root.picker-open && !root.fx-picker-open && !root.presets-open && !root.touch-open && !root.pads-open && !root.morphs-open && !root.updates-open && !root.feedback-open && !root.wifi-open && !root.midi-open && !root.store-open && !root.same-open && !root.help-open && !root.s4-open && !root.panel-open;
+    out property <bool> edges-free: !root.engine-open && !root.levels-open && !root.library-open && !root.rename-open && !root.setups-open && !root.shortcuts-open && !root.bank-open && !root.save-open && !root.mixer-open && !root.samples-open && !root.pedals-open && !root.fx-open && !root.picker-open && !root.fx-picker-open && !root.presets-open && !root.touch-open && !root.pads-open && !root.morphs-open && !root.updates-open && !root.feedback-open && !root.wifi-open && !root.midi-open && !root.store-open && !root.sounds-open && !root.same-open && !root.help-open && !root.s4-open && !root.panel-open;
     if root.edges-free && !root.simple: Swipe {
         x: 0;
         y: 72px;
@@ -6551,7 +6622,33 @@ export component App inherits Window {
     }
 
     // ---------------------------------------------------------------- a device's panel
-    if root.s4-open: S4Panel {
+    if root.s4-open && root.s4-os: OsPanel {
+        x: 0;
+        y: 72px;
+        width: parent.width;
+        height: 664px;
+        title: root.s4-title;
+        playing: root.s4-playing;
+        status: root.s4-status;
+        cats: root.s4-cats;
+        items: root.s4-items;
+        tab <=> root.s4-tab;
+        tiles: root.s4-tiles;
+        wires: root.s4-wires;
+        sects: root.s4-sects;
+        knobs: root.s4-knobs;
+        bars: root.s4-bars;
+        page: root.s4-page;
+        pages: root.s4-pages;
+        page-flip => { root.send("{\"cmd\":\"page\",\"delta\":" + (root.s4-page + 1 >= root.s4-pages ? 1 - root.s4-pages : 1) + "}"); }
+        set(p, v) => { root.panel-set(p, v); }
+        reset(p) => { root.send("{\"cmd\":\"reset_param\",\"param\":" + p + "}"); }
+        pick-cat(i) => { root.send("{\"cmd\":\"s4_cat\",\"index\":" + i + "}"); }
+        pick(id) => { root.send-s4-pick(id); }
+        tab-chosen(name) => { root.send-s4-tab(name); }
+        done => { root.send("{\"cmd\":\"panel\",\"tab\":null}"); }
+    }
+    if root.s4-open && !root.s4-os: S4Panel {
         x: 0;
         y: 72px;
         width: parent.width;
@@ -7292,6 +7389,35 @@ export component App inherits Window {
     }
 
     // ---------------------------------------------------------------- the library, over everything
+    // Get sounds: over the picker it was opened from (Done goes back to it).
+    if root.sounds-open: SoundsSheet {
+        x: 0;
+        y: 72px;
+        width: parent.width;
+        height: 664px;
+        items: root.sounds-items;
+        status: root.sounds-status;
+        page: root.sounds-page;
+        pages: root.sounds-pages;
+        tab: root.sounds-tab;
+        mine: root.sounds-mine;
+        category: root.sounds-category;
+        query: root.sounds-query;
+        hearing: root.sounds-hearing;
+        search-open <=> root.sounds-search-open;
+        done => { root.sounds-done(); root.sounds-open = false; root.sounds-search-open = false; }
+        set-tab(t) => { root.sounds-set-tab(t); }
+        next-category => { root.sounds-next-category(); }
+        turn(d) => { root.sounds-turn(d); }
+        get(id) => { root.sounds-get(id); }
+        remove(id) => { root.sounds-remove(id); }
+        hear(id) => { root.sounds-hear(id); }
+        stop => { root.sounds-stop(); }
+        type(t) => { root.sounds-type(t); }
+        erase => { root.sounds-erase(); }
+        clear => { root.sounds-clear(); }
+    }
+
     if root.library-open: LibrarySheet {
         x: 0;
         y: 72px;
@@ -7339,6 +7465,18 @@ export component App inherits Window {
         lead: root.shortcuts-lead;
         tab <=> root.shortcuts-tab;
         close => { root.shortcuts-open = false; }
+    }
+
+    if root.levels-open: LevelsSheet {
+        x: 0;
+        y: 72px;
+        width: parent.width;
+        height: 664px;
+        summary: root.levels-summary;
+        pending: root.levels-pending;
+        songs: root.levels-songs;
+        send(m) => { root.send(m); }
+        close => { root.levels-open = false; }
     }
 
     if root.engine-open: EngineSheet {

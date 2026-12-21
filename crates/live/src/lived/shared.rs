@@ -11,7 +11,7 @@
 use super::*;
 
 /// Says the file is ours and which layout it has; raise it with any change to `Shared`.
-const MAGIC: u64 = 0x4c49_5645_4c4e_4b05; // "LIVELNK", layout 5: incoming MIDI clock tempo
+const MAGIC: u64 = 0x4c49_5645_4c4e_4b06; // "LIVELNK", layout 6: loudness hops for Level match
 
 /// What a plugin slot is doing, for `Hosts::status`, kept up by the engine's ticker.
 pub(super) const ST_EMPTY: u8 = 0;

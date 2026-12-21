@@ -98,7 +98,19 @@ impl Brain {
         if self.devtab.kind(plugin).is_none() || !self.plugins.iter().any(|p| p == plugin) {
             return Ok(None);
         }
-        let avoid = self.neighbour_devices(song);
+        let mut avoid = self.neighbour_devices(song);
+        // A device whose keys still hold the sound of a song let go (a jump past the next song)
+        // rings on with it: this song takes another one when there is the room. (A song still
+        // held gets its device back once the keys let go: `ready_ahead`.)
+        let held = self.keys_held;
+        avoid.extend(
+            (0..self.devices.len())
+                .filter(|&d| {
+                    let s = self.device_slot[d];
+                    s < SLOTS && held & 1 << s != 0 && self.device_owner.get(&s).is_some_and(|(g, _)| g != song && !self.loaded.contains_key(g))
+                })
+                .map(|d| d as u8),
+        );
         let of_kind: Vec<usize> = (0..self.devices.len()).filter(|&d| self.devices[d] == plugin && !taken.iter().any(|l| l.device == Some(d as u8))).collect();
         if let Some(&d) = of_kind.iter().find(|&&d| !avoid.contains(&(d as u8))) {
             return Ok(Some(d as u8));
@@ -164,14 +176,14 @@ impl Brain {
             let base = self.device_base.remove(&s).unwrap_or(0);
             eprintln!("lived: device slot {s} grew from {base} to {} MB, started afresh with its next sound", h.anon_mb(s).or_else(|| h.rss_mb(s)).unwrap_or(0));
             h.restart(s);
-            self.device_pending.remove(&s);
+            self.pending_state.remove(&s);
             return;
         }
         let given = h.status(s) == SlotStatus::Ok && matches!(h.call(s, Req::SetState { state: state.clone() }), Some(Resp::Ok));
         if given {
-            self.device_pending.remove(&s);
+            self.pending_state.remove(&s);
         } else {
-            self.device_pending.insert(s, state.clone());
+            self.pending_state.insert(s, state.clone());
         }
     }
 }

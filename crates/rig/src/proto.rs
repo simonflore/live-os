@@ -67,6 +67,21 @@ pub enum Cmd {
     /// The engine stats sheet opened or closed: while it is open the view carries
     /// `View::engine_stats`, about once a second.
     EngineStats { open: bool },
+    /// Level match (docs/set-levelling.md): the sheet opened or closed. While it is open the view
+    /// carries `View::levels`.
+    Levels { open: bool },
+    /// Level match: propose a level for every measured song, to the set's middle. The proposals
+    /// play at once and wait for `LevelsSave` or `LevelsRevert`.
+    LevelsMatch,
+    /// Keep the proposed levels.
+    LevelsSave,
+    /// Drop the proposed levels: the saved ones play again.
+    LevelsRevert,
+    /// Move the level of the song in row `row` of `View::levels` by `db` (a proposal, saved like
+    /// the others). By row, not by id: an id is the setlist's text, never put in a command by hand.
+    LevelsNudge { row: usize, db: f32 },
+    /// Forget what was measured of the song in row `row` (it is measured again from now on).
+    LevelsForget { row: usize },
     /// The screen's look: light (for daylight) or dark. Kept with the global settings.
     Look { light: bool },
     /// The screen's text size: 0 as designed, 1 large, 2 larger. Kept with the global settings.
@@ -1124,6 +1139,14 @@ pub struct View {
     /// The engine stats, while the sheet is open (`Cmd::EngineStats`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_stats: Option<EngineStatsView>,
+    /// Level match, while its sheet is open (`Cmd::Levels`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub levels: Option<LevelsView>,
+    /// Level match: songs measured, and whether proposed levels wait to be saved.
+    #[serde(default)]
+    pub levels_measured: u32,
+    #[serde(default)]
+    pub levels_pending: bool,
     /// ARP is held: the Q-Links are the arp's rate, gate, octaves and fill (swing with SHIFT).
     #[serde(default)]
     pub arp_held: bool,
@@ -1284,6 +1307,42 @@ mod tests {
         let v = View { song: 1, message: "Saved".into(), ..Default::default() };
         assert_eq!(serde_json::from_str::<View>(&serde_json::to_string(&v).unwrap()).unwrap(), v);
     }
+}
+
+/// Level match (docs/set-levelling.md): each song of the set with what was measured of it while
+/// it played, and its level. Loudness is LUFS as the song's sounds play before its level and the
+/// master volume; `heard` adds the level that plays now.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LevelsView {
+    /// The set's middle (the median of the measured songs as heard), LUFS: what Match aims at.
+    /// None until two songs are measured.
+    pub target: Option<f32>,
+    pub songs: Vec<LevelRow>,
+    /// Proposed levels play and wait to be saved.
+    pub pending: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LevelRow {
+    pub song_id: String,
+    pub title: String,
+    /// The song playing now.
+    pub current: bool,
+    /// Seconds measured with sound.
+    pub seconds: f32,
+    /// Its loudness before its level, and as heard with the level that plays now (None: not
+    /// measured long enough).
+    pub loudness: Option<f32>,
+    pub heard: Option<f32>,
+    /// Its saved level, dB, and the proposed one if it differs.
+    pub level_db: f32,
+    pub proposed_db: Option<f32>,
+    /// Its loudest moment before its level, dBFS.
+    pub peak_db: Option<f32>,
+    /// Between its loudest and quietest step, dB, when two steps were measured.
+    pub spread_db: Option<f32>,
+    /// What to look at, "" when nothing: very quiet, the level at its end, steps far apart.
+    pub note: String,
 }
 
 /// The engine stats sheet: where the time of each block goes, and the memory. Percentages are of

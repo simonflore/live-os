@@ -1,0 +1,59 @@
+{
+  "api": 1,
+  "look": "os",
+  "prefixes": [""],
+  "list": {"kind": "kit"},
+  "hero": ["Timbre", "Dyn Comp", "Touch"],
+  "first": {
+    "name": "PIANO",
+    "at": [0, 1],
+    "graphic": {"type": "list"},
+    "items": [],
+    "knobs": [["Volume", "Timbre", "Touch", "Dyn Comp"]]
+  },
+  "tabs": [
+    {
+      "name": "TOUCH",
+      "at": [0, 0],
+      "graphic": {"type": "touch", "touch": "Touch", "octave": "Octave"},
+      "items": [
+        {"type": "choice", "field": "Touch", "title": "TOUCH", "cols": 3},
+        {"type": "steps", "field": "Octave", "title": "OCTAVE", "cols": 5}
+      ],
+      "knobs": [["Touch", "Octave", "Volume", "Timbre"]]
+    },
+    {
+      "name": "PEDAL",
+      "at": [1, 1],
+      "graphic": {"type": "release", "sustain": "Sustain", "soft": "Soft Release", "res": "String Res"},
+      "items": [
+        {"type": "switches", "title": "KEY UP", "fields": [["Sustain", "Sustain"], ["Soft Release", "Soft Release"]], "cols": 2},
+        {"type": "switches", "title": "ACOUSTICS", "fields": [["String Res", "String Res"], ["Pedal Noise", "Pedal Noise"]], "cols": 2},
+        {"type": "slider", "field": "Release", "title": "RELEASE"}
+      ],
+      "knobs": [["Release", "Soft Release", "String Res", "Pedal Noise"], ["Sustain", "Release", "Volume", "Timbre"]]
+    },
+    {
+      "name": "TIMBRE",
+      "at": [0, 2],
+      "graphic": {"type": "eq", "timbre": "Timbre"},
+      "items": [{"type": "choice", "field": "Timbre", "title": "TIMBRE", "cols": 4}],
+      "knobs": [["Timbre", "Volume", "Touch", "Dyn Comp"]]
+    },
+    {
+      "name": "DYN COMP",
+      "at": [0, 3],
+      "graphic": {"type": "comp", "amount": "Dyn Comp"},
+      "items": [{"type": "choice", "field": "Dyn Comp", "title": "DYN COMP", "cols": 4}],
+      "knobs": [["Dyn Comp", "Volume", "Timbre", "Touch"]]
+    },
+    {
+      "name": "OUT",
+      "at": [0, 4],
+      "graphic": {"type": "level", "level": "Volume"},
+      "items": [{"type": "slider", "field": "Volume", "title": "LEVEL"}],
+      "knobs": [["Volume", "Timbre", "Touch", "Dyn Comp"]]
+    }
+  ],
+  "knobs": ["Volume", "Timbre", "Touch", "Dyn Comp"]
+}

@@ -12,7 +12,7 @@ impl Brain {
         // on the preset shown. Ending trying drops a pick, as it puts the step back anyway.
         match c {
             Cmd::Program { .. } | Cmd::SetProgram { .. } | Cmd::TryPresets { .. } | Cmd::TryMove { .. } | Cmd::TryLetter { .. } => {}
-            Cmd::Presets | Cmd::Library | Cmd::Wheel { .. } | Cmd::EngineStats { .. } => {}
+            Cmd::Presets | Cmd::Library | Cmd::Wheel { .. } | Cmd::EngineStats { .. } | Cmd::Levels { .. } => {}
             Cmd::TryEnd if self.rest.is_some_and(|(r, _)| r == rest::Rested::Try) => self.rest = None,
             _ => self.load_picked(h, o),
         }
@@ -104,6 +104,7 @@ impl Brain {
                 self.line_in_plugins = line_in_plugins(&self.paths.plugins, &self.plugins);
                 self.skins.clear();
                 self.skin_seen.borrow_mut().clear();
+                self.panel_seen.borrow_mut().clear();
                 self.changed = true;
             }
             Cmd::Section { index } => {
@@ -310,6 +311,20 @@ impl Brain {
                 }
             }
             Cmd::EngineStats { open } => self.engine_stats_open(open),
+            Cmd::Levels { open } => self.levels_open(open),
+            Cmd::LevelsMatch => self.levels_match(o),
+            Cmd::LevelsSave => self.levels_save(o),
+            Cmd::LevelsRevert => self.levels_revert(o),
+            Cmd::LevelsNudge { row, db } => {
+                if let Some(g) = self.levels_row(row) {
+                    self.levels_nudge(&g, db, o);
+                }
+            }
+            Cmd::LevelsForget { row } => {
+                if let Some(g) = self.levels_row(row) {
+                    self.levels_forget(&g);
+                }
+            }
             Cmd::Boost => {
                 self.boost_db = engine::volume::next_boost(self.boost_db);
                 o.render(ToRender::Boost(self.boost_db));

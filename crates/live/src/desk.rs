@@ -437,6 +437,24 @@ impl Desk {
                 }
                 None => {}
             },
+            SampleOp::Hear { path } => {
+                // Only the library's previews: the screen asks for files it fetched itself.
+                let p = Path::new(&path);
+                let ok = p.is_absolute() && p.parent().and_then(|d| d.file_name()).is_some_and(|n| n == ".previews") && !p.components().any(|c| matches!(c, std::path::Component::ParentDir));
+                if !ok {
+                    self.message = "not a preview".into();
+                } else {
+                    match samples::decode::decode(p).and_then(|a| samples::decode::resample(a.at_most_stereo(), RATE)) {
+                        Ok(a) => {
+                            self.preview = Some(Arc::new(Buf::from_planar(&a.chans)));
+                            self.preview_of = None;
+                            fx.kit = true;
+                            fx.hit = Some((PREVIEW, 127));
+                        }
+                        Err(e) => self.message = e,
+                    }
+                }
+            }
             SampleOp::Up => {
                 if let (Some(d), Some(root)) = (&self.dir, &self.root) {
                     if d != root {
@@ -1177,5 +1195,30 @@ mod damaged_tests {
         let mut k = damaged("pad-oob", 10000, None);
         let fx = k.op(SampleOp::Send { dest: Dest::Pads, pad: rig::samples::PADS, song: false });
         assert!(fx.send.is_none());
+    }
+}
+
+#[cfg(test)]
+mod hear_tests {
+    use super::*;
+
+    #[test]
+    fn hear_plays_only_a_library_preview() {
+        let d = std::env::temp_dir().join(format!("desk-{}-hear", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let previews = d.join("sounds/.previews");
+        std::fs::create_dir_all(&previews).unwrap();
+        let a = Audio::new(44100, vec![vec![0.2; 4410]]);
+        samples::wav::write(&previews.join("vibes.wav"), &a, 16).unwrap();
+        samples::wav::write(&d.join("other.wav"), &a, 16).unwrap();
+        let mut k = Desk::new(Library::new(d.join("samples")), d.join("inbox"));
+        let fx = k.op(SampleOp::Hear { path: d.join("other.wav").to_string_lossy().into() });
+        assert!(fx.hit.is_none(), "a file outside .previews is not played");
+        let fx = k.op(SampleOp::Hear { path: previews.join("vibes.wav").to_string_lossy().into() });
+        assert_eq!(fx.hit, Some((PREVIEW, 127)));
+        assert!(fx.kit);
+        let fx = k.op(SampleOp::Stop);
+        assert!(k.preview.is_none() || fx.hit == Some((PREVIEW, 0)));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

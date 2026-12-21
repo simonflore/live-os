@@ -306,6 +306,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 name = "basic-keys"
 version = "0.1.0"
 dependencies = [
+ "live-plugin",
  "vst2",
 ]
 
@@ -2400,6 +2401,7 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "libc",
+ "live-plugin",
  "serde_json",
  "sha2 0.10.9",
  "tar",
@@ -2522,11 +2524,84 @@ dependencies = [
 ]
 
 [[package]]
+name = "live-dsp"
+version = "0.1.0"
+
+[[package]]
 name = "live-fx"
 version = "0.1.0"
 dependencies = [
+ "live-plugin",
  "rig",
  "vst2",
+]
+
+[[package]]
+name = "live-kit"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
+name = "live-piano"
+version = "0.1.0"
+dependencies = [
+ "live-dsp",
+ "live-kit",
+ "live-plugin",
+ "serde",
+ "serde_json",
+ "vst2",
+]
+
+[[package]]
+name = "live-plugin"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "vst2",
+]
+
+[[package]]
+name = "live-sampler"
+version = "0.1.0"
+dependencies = [
+ "live-kit",
+ "live-plugin",
+ "live-sampler-dsp",
+ "serde_json",
+ "vst2",
+]
+
+[[package]]
+name = "live-sampler-dsp"
+version = "0.1.0"
+dependencies = [
+ "live-dsp",
+ "live-kit",
+ "serde_json",
+]
+
+[[package]]
+name = "live-synth"
+version = "0.1.0"
+dependencies = [
+ "live-plugin",
+ "live-synth-dsp",
+ "serde_json",
+ "vst2",
+]
+
+[[package]]
+name = "live-synth-dsp"
+version = "0.1.0"
+dependencies = [
+ "live-dsp",
+ "serde_json",
 ]
 
 [[package]]
@@ -4939,6 +5014,10 @@ dependencies = [
  "jpeg-decoder",
  "libc",
  "live",
+ "live-kit",
+ "live-piano",
+ "live-sampler-dsp",
+ "live-synth-dsp",
  "png",
  "rig",
  "serde_json",

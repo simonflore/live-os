@@ -61,6 +61,31 @@ pub fn params(json: &str, layered: bool) -> Vec<S4Param> {
         .unwrap_or_default()
 }
 
+/// The `params` answer for a plain plugin that answers no panel questions: its parameters
+/// (`(index, name, host value, display)`, as any plugin lists them) that the panel file describes
+/// in `fields` and whose name starts with `prefix`, each with its type and steps from there. A
+/// choice or a switch is on the step its host value rounds to; an int counts `min..=max`.
+pub fn plain_params<'a>(fields: &std::collections::BTreeMap<String, crate::panel::Field>, list: impl IntoIterator<Item = (i32, &'a str, f32, &'a str)>, prefix: &str) -> String {
+    let params: Vec<Value> = list
+        .into_iter()
+        .filter(|(_, name, ..)| name.starts_with(prefix))
+        .filter_map(|(index, name, value, display)| {
+            let f = fields.get(name)?;
+            let v = value.clamp(0.0, 1.0);
+            let plain = match f.kind.as_str() {
+                "choice" => (v * f.choices.len().saturating_sub(1) as f32).round(),
+                "bool" => v.round(),
+                _ => f.min + (v * (f.max - f.min)).round(),
+            };
+            Some(serde_json::json!({
+                "index": index, "name": name, "value": value, "plain": plain, "display": display,
+                "type": f.kind, "choices": f.choices, "min": f.min, "max": f.max,
+            }))
+        })
+        .collect();
+    serde_json::json!({"ok": true, "params": params}).to_string()
+}
+
 pub fn find<'a>(params: &'a [S4Param], field: &str) -> Option<&'a S4Param> {
     params.iter().find(|p| p.field == field)
 }
@@ -234,12 +259,12 @@ pub fn read(
 fn read_osc(v: &mut crate::proto::S4View, ps: &[S4Param], osc_answer: &mut Option<Value>, ask: &mut impl FnMut(Value) -> Option<String>) {
     v.osc_cats.clear();
     v.waves.clear();
-    if let Some(crate::panel::Item::Oscillator { ty, category, .. }) = v.panel.oscillator() {
+    if let Some((ty, category, _, _)) = v.panel.osc_fields() {
         if osc_answer.is_none() {
             *osc_answer = ask(serde_json::json!({"q": "osc"})).and_then(|a| serde_json::from_str(&a).ok());
         }
-        let t = find(ps, ty).map_or(0, |t| t.plain as usize);
-        let c = find(ps, category).map_or(0, |t| t.plain as usize);
+        let t = find(ps, &ty).map_or(0, |t| t.plain as usize);
+        let c = find(ps, &category).map_or(0, |t| t.plain as usize);
         (v.osc_cats, v.waves) = osc_answer.as_ref().map(|o| osc(o, t, c)).unwrap_or_default();
     }
 }
@@ -253,6 +278,25 @@ mod tests {
       {"choices":["B3","Vox","Farfisa","Pipe 1","Pipe 2","B3 Bass"],"display":"B3","field":"Model","index":4,"name":"Organ A Model","plain":0.0,"type":"choice","value":0.0},
       {"display":"8","field":"16'","index":5,"max":8,"min":0,"name":"Organ A 16'","plain":8.0,"type":"int","value":1.0},
       {"choices":["Slow","Fast","Stop"],"display":"Fast","field":"Speed","index":44,"name":"Rotary Speed","plain":1.0,"type":"choice","value":0.5}]}"#;
+
+    #[test]
+    fn a_plain_plugin_gets_its_params_from_the_panel_file() {
+        let p = crate::panel::Panel::parse(r#"{"first": {"name": "X"}, "fields": {
+            "Drawbar 16'": {"type": "int", "min": 0, "max": 8},
+            "Leslie": {"type": "choice", "choices": ["Stop", "Slow", "Fast"]},
+            "Percussion": {"type": "bool"}}}"#)
+        .unwrap();
+        let list = [(0, "Drawbar 16'", 0.75, "6"), (1, "Leslie", 0.5, "Slow"), (2, "Percussion", 1.0, "On"), (3, "Unknown", 0.3, "x")];
+        let ps = params(&plain_params(&p.fields, list, ""), false);
+        assert_eq!(ps.len(), 3, "what the file does not describe stays out");
+        let bar = find(&ps, "Drawbar 16'").unwrap();
+        assert_eq!((bar.kind.as_str(), bar.plain, bar.steps()), ("int", 6.0, Some(8)));
+        assert_eq!(bar.value_for(8.0), 1.0, "all out is the top of the host range");
+        let les = find(&ps, "Leslie").unwrap();
+        assert_eq!((les.plain, les.choices.len(), les.display.as_str()), (1.0, 3, "Slow"));
+        assert_eq!(find(&ps, "Percussion").unwrap().plain, 1.0);
+        assert!(params(&plain_params(&p.fields, list, "Dr"), false).len() == 1, "the prefix narrows it");
+    }
 
     /// PARAMS as the layer's prefix and "Rotary " give them: the last one by its whole name.
     fn asked() -> Vec<S4Param> {

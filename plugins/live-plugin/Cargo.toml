@@ -1,0 +1,11 @@
+[package]
+name = "live-plugin"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+description = "The VST2 side every Live OS plugin shares"
+
+[dependencies]
+vst2 = { path = "../../crates/vst2" }
+libc = "0.2"

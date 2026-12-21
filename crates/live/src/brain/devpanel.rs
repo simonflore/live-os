@@ -19,6 +19,9 @@ pub struct S4Panel {
     pub tab: String,
     /// Q-Link ticks not yet turned into a step, per knob (stepped settings).
     pub ticks: [i32; 4],
+    /// A plain plugin that answers no panel questions: the brain answers `params` for it from
+    /// its parameter list and the panel file's `fields` (`rig::s4::plain_params`).
+    pub plain: bool,
 }
 
 /// Q-Link ticks per step of a stepped setting (a choice, a switch, a drawbar). Ours: one detent

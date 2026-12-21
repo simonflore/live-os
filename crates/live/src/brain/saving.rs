@@ -42,6 +42,7 @@ impl Brain {
     /// Writes every held song's edits (at shutdown), and with autosave those kept of songs let
     /// go whose write failed; saving by hand or Locked, they are not.
     pub fn save_all(&mut self, h: &mut dyn Hosts) {
+        self.levels_keep();
         let songs: Vec<String> = self.loaded.keys().cloned().collect();
         for g in songs {
             self.persist(&g, h);

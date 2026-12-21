@@ -1,0 +1,441 @@
+{
+  "api": 1,
+  "look": "os",
+  "prefixes": [
+    ""
+  ],
+  "list": {
+    "kind": "kit"
+  },
+  "hero": [
+    "Cutoff",
+    "Amp Attack",
+    "Amp Release"
+  ],
+  "routes": [
+    [
+      "Pitch",
+      "KEYS"
+    ],
+    [
+      "Filter",
+      "FILTER"
+    ],
+    [
+      "Amp",
+      "AMP"
+    ],
+    [
+      "Pan",
+      "OUT"
+    ]
+  ],
+  "knobs": [
+    "Cutoff",
+    "Amp Attack",
+    "Amp Release",
+    "Volume"
+  ],
+  "first": {
+    "name": "KIT",
+    "at": [
+      0,
+      1
+    ],
+    "graphic": {
+      "type": "list",
+      "look": "keys"
+    },
+    "items": [],
+    "knobs": [
+      [
+        "Cutoff",
+        "Amp Attack",
+        "Amp Release",
+        "Volume"
+      ]
+    ]
+  },
+  "tabs": [
+    {
+      "name": "KEYS",
+      "at": [
+        0,
+        0
+      ],
+      "graphic": {
+        "type": "pitch",
+        "mode": "Voice Mode",
+        "glide": "Glide",
+        "vibrato": "Vibrato",
+        "vib_rate": "Vib Rate",
+        "vib_depth": "Vib Depth",
+        "vib_delay": ""
+      },
+      "items": [
+        {
+          "type": "choice",
+          "field": "Voice Mode",
+          "title": "VOICE",
+          "cols": 3
+        },
+        {
+          "type": "choice",
+          "field": "Vibrato",
+          "title": "VIBRATO",
+          "cols": 4
+        },
+        {
+          "type": "steps",
+          "field": "Octave",
+          "title": "OCTAVE",
+          "cols": 5
+        },
+        {
+          "type": "knob",
+          "field": "Transpose",
+          "title": "TRANSPOSE"
+        },
+        {
+          "type": "knob",
+          "field": "Fine",
+          "title": "FINE"
+        },
+        {
+          "type": "knob",
+          "field": "Glide",
+          "title": "GLIDE"
+        },
+        {
+          "type": "knob",
+          "field": "Start",
+          "title": "START"
+        },
+        {
+          "type": "knob",
+          "field": "Vib Rate",
+          "title": "VIB RATE"
+        },
+        {
+          "type": "knob",
+          "field": "Vib Depth",
+          "title": "VIB DEPTH"
+        },
+        {
+          "type": "knob",
+          "field": "Bend Range",
+          "title": "BEND RANGE"
+        }
+      ],
+      "knobs": [
+        [
+          "Transpose",
+          "Fine",
+          "Glide",
+          "Start"
+        ],
+        [
+          "Octave",
+          "Bend Range",
+          "Vib Rate",
+          "Vib Depth"
+        ]
+      ]
+    },
+    {
+      "name": "LFO",
+      "at": [
+        1,
+        1
+      ],
+      "graphic": {
+        "type": "lfo",
+        "shape": "LFO Shape",
+        "rate": "LFO Rate",
+        "amount": "LFO Amount",
+        "dest": "LFO Dest"
+      },
+      "items": [
+        {
+          "type": "choice",
+          "field": "LFO Shape",
+          "title": "SHAPE",
+          "cols": 4
+        },
+        {
+          "type": "choice",
+          "field": "LFO Dest",
+          "title": "TO",
+          "cols": 4
+        },
+        {
+          "type": "knob",
+          "field": "LFO Rate",
+          "title": "RATE"
+        },
+        {
+          "type": "knob",
+          "field": "LFO Amount",
+          "title": "AMOUNT"
+        },
+        {
+          "type": "choice",
+          "field": "LFO Sync",
+          "title": "SYNC",
+          "cols": 9
+        }
+      ],
+      "knobs": [
+        [
+          "LFO Rate",
+          "LFO Amount",
+          "LFO Shape",
+          "LFO Dest"
+        ],
+        [
+          "LFO Sync",
+          "LFO Key",
+          "LFO Rate",
+          "LFO Amount"
+        ]
+      ]
+    },
+    {
+      "name": "FILTER",
+      "at": [
+        0,
+        2
+      ],
+      "graphic": {
+        "type": "filter",
+        "on": "Filter Type",
+        "kind": "Filter Type",
+        "cutoff": "Cutoff",
+        "resonance": "Resonance",
+        "env": "Filter Env Amt"
+      },
+      "items": [
+        {
+          "type": "choice",
+          "field": "Filter Type",
+          "title": "TYPE",
+          "cols": 5
+        },
+        {
+          "type": "choice",
+          "field": "KB Track",
+          "title": "KEY TRACK",
+          "cols": 4
+        },
+        {
+          "type": "knob",
+          "field": "Cutoff",
+          "title": "CUTOFF"
+        },
+        {
+          "type": "knob",
+          "field": "Resonance",
+          "title": "RESONANCE"
+        }
+      ],
+      "knobs": [
+        [
+          "Cutoff",
+          "Resonance",
+          "Filter Type",
+          "KB Track"
+        ]
+      ]
+    },
+    {
+      "name": "FILTER ENV",
+      "at": [
+        1,
+        2
+      ],
+      "graphic": {
+        "type": "env",
+        "attack": "Filter Attack",
+        "decay": "Filter Decay",
+        "sustain": "Filter Sustain",
+        "release": "Filter Release",
+        "amount": "Filter Env Amt"
+      },
+      "items": [
+        {
+          "type": "switches",
+          "title": "VELOCITY",
+          "fields": [
+            [
+              "Filter Velocity",
+              "Velocity"
+            ]
+          ]
+        },
+        {
+          "type": "knob",
+          "field": "Filter Attack",
+          "title": "ATTACK"
+        },
+        {
+          "type": "knob",
+          "field": "Filter Decay",
+          "title": "DECAY"
+        },
+        {
+          "type": "knob",
+          "field": "Filter Sustain",
+          "title": "SUSTAIN"
+        },
+        {
+          "type": "knob",
+          "field": "Filter Release",
+          "title": "RELEASE"
+        },
+        {
+          "type": "knob",
+          "field": "Filter Env Amt",
+          "title": "AMOUNT"
+        }
+      ],
+      "knobs": [
+        [
+          "Filter Attack",
+          "Filter Decay",
+          "Filter Sustain",
+          "Filter Release"
+        ],
+        [
+          "Filter Env Amt",
+          "Cutoff",
+          "Resonance",
+          "Filter Velocity"
+        ]
+      ]
+    },
+    {
+      "name": "AMP",
+      "at": [
+        0,
+        3
+      ],
+      "graphic": {
+        "type": "env",
+        "attack": "Amp Attack",
+        "decay": "Amp Decay",
+        "sustain": "Amp Sustain",
+        "release": "Amp Release"
+      },
+      "items": [
+        {
+          "type": "choice",
+          "field": "Amp Velocity",
+          "title": "VELOCITY",
+          "cols": 3
+        },
+        {
+          "type": "knob",
+          "field": "Amp Attack",
+          "title": "ATTACK"
+        },
+        {
+          "type": "knob",
+          "field": "Amp Decay",
+          "title": "DECAY"
+        },
+        {
+          "type": "knob",
+          "field": "Amp Sustain",
+          "title": "SUSTAIN"
+        },
+        {
+          "type": "knob",
+          "field": "Amp Release",
+          "title": "RELEASE"
+        }
+      ],
+      "knobs": [
+        [
+          "Amp Attack",
+          "Amp Decay",
+          "Amp Sustain",
+          "Amp Release"
+        ]
+      ]
+    },
+    {
+      "name": "TAPE",
+      "at": [
+        1,
+        3
+      ],
+      "graphic": {
+        "type": "level",
+        "level": "Tape",
+        "note": "How much tape: wow, flutter and saturation"
+      },
+      "items": [
+        {
+          "type": "choice",
+          "field": "Tape Limit",
+          "title": "TAPE LIMIT",
+          "cols": 2
+        },
+        {
+          "type": "knob",
+          "field": "Tape",
+          "title": "WOW & COLOUR"
+        },
+        {
+          "type": "knob",
+          "field": "Hiss",
+          "title": "HISS"
+        }
+      ],
+      "knobs": [
+        [
+          "Tape",
+          "Hiss",
+          "Tape Limit",
+          "Volume"
+        ]
+      ]
+    },
+    {
+      "name": "OUT",
+      "at": [
+        0,
+        4
+      ],
+      "graphic": {
+        "type": "level",
+        "level": "Volume"
+      },
+      "items": [
+        {
+          "type": "slider",
+          "field": "Volume",
+          "title": "LEVEL"
+        },
+        {
+          "type": "slider",
+          "field": "Pan",
+          "title": "PAN"
+        },
+        {
+          "type": "slider",
+          "field": "Width",
+          "title": "WIDTH"
+        }
+      ],
+      "knobs": [
+        [
+          "Volume",
+          "Pan",
+          "Width",
+          "Cutoff"
+        ]
+      ]
+    }
+  ]
+}

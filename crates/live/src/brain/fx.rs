@@ -179,21 +179,34 @@ impl Brain {
                     changed = true;
                     continue;
                 }
-                h.remember(s, &want); // first: a host restarted mid-call comes back with this sound
-                if h.call(s, Req::SetState { state: want.clone() }) == Some(Resp::Ok) {
-                    if let Some(g) = self.rack_given.get_mut(r) {
-                        *g = want;
-                    }
-                    changed = true;
-                    if self.editing_rack == Some(r) {
-                        self.sections_for = None;
-                    }
+                // A host still loading gets the step's units once it is up (`poll_hosts`).
+                if h.status(s) == SlotStatus::Ok {
+                    self.pending_state.remove(&s);
+                    changed |= self.hand_rack(r, s, want, h);
+                } else {
+                    h.remember(s, &want); // a host restarted meanwhile comes back with these
+                    self.pending_state.insert(s, want);
                 }
             }
         }
         if changed {
             self.read_rack_names(h);
         }
+    }
+
+    /// Hands rack `r` (on slot `s`) the units `want`; true when it took them.
+    pub(super) fn hand_rack(&mut self, r: usize, s: usize, want: PluginState, h: &mut dyn Hosts) -> bool {
+        h.remember(s, &want); // first: a host restarted mid-call comes back with this sound
+        if h.call(s, Req::SetState { state: want.clone() }) != Some(Resp::Ok) {
+            return false;
+        }
+        if let Some(g) = self.rack_given.get_mut(r) {
+            *g = want;
+        }
+        if self.editing_rack == Some(r) {
+            self.sections_for = None;
+        }
+        true
     }
 
     pub(super) fn set_fx(&mut self, unit: u8, param: &str, delta: f32, o: &mut dyn Out) {

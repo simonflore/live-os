@@ -1,0 +1,316 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Gigmeister
+// Get sounds (src/sounds.rs): kits for Live Sampler and Live Piano from open sample libraries.
+// Laid out as Get plugins: a page of nine cards, tabs and a filter at the top, pages, search and
+// Stop at the bottom. A card says what the kit is, Hear plays one note of it, Get fetches and
+// packs it (a bar shows how far), Remove asks once. Ours (2026-12-20).
+
+import { Pointer, Palette, Label, Mono, Pressable, Type, Shape } from "theme.slint";
+import { Icon } from "icons.slint";
+import { Button, Keyboard } from "widgets.slint";
+
+export struct SoundItem {
+    id: string,
+    name: string,
+    // "KEYS · C1-C7"
+    kind: string,
+    detail: string,
+    size: string,
+    // 0 get, 1 installed, 2 getting, 3 failed, 4 queued, 5 removing
+    state: int,
+    progress: float,
+    can-hear: bool,
+    hearing: bool,
+    confirm: bool,
+    piano: bool,
+}
+
+export component SoundsSheet inherits Rectangle {
+    in property <[SoundItem]> items;
+    in property <string> status;
+    in property <int> page;
+    in property <int> pages: 1;
+    // 0 Discover, 1 My sounds
+    in property <int> tab;
+    in property <int> mine;
+    in property <string> category: "All sounds";
+    in property <string> query;
+    in property <bool> hearing;
+    in-out property <bool> search-open;
+    callback done();
+    callback set-tab(int);
+    callback next-category();
+    callback turn(int);
+    callback get(string);
+    callback remove(string);
+    callback hear(string);
+    callback stop();
+    callback type(string);
+    callback erase();
+    callback clear();
+    background: Palette.bg;
+    TouchArea { mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none; }
+    Label {
+        x: 24px;
+        y: 18px;
+        text: "GET SOUNDS  ·  OPEN SAMPLE LIBRARIES  ·  NEEDS WI-FI";
+        color: Palette.edit;
+    }
+    Text {
+        x: 24px;
+        y: 36px;
+        width: 560px;
+        text: root.status;
+        font-size: Type.sz(22px);
+        font-weight: 700;
+        color: Palette.text;
+        overflow: elide;
+    }
+    for t[i] in ["Discover", "My sounds (" + root.mine + ")"]: Button {
+        x: 596px + i * 168px;
+        y: 22px;
+        width: 160px;
+        size: 15;
+        label: t;
+        active: root.tab == i;
+        accent: Palette.edit;
+        clicked => { root.set-tab(i); }
+    }
+    Button {
+        x: 940px;
+        y: 22px;
+        width: 168px;
+        size: 15;
+        label: root.category;
+        active: root.category != "All sounds";
+        accent: Palette.edit;
+        clicked => { root.next-category(); }
+    }
+    Button {
+        x: 1116px;
+        y: 14px;
+        width: 140px;
+        height: 56px;
+        label: "Done";
+        clicked => { root.done(); }
+    }
+    for c[i] in root.items: Rectangle {
+        x: 24px + Math.mod(i, 3) * 412px;
+        y: 84px + floor(i / 3) * 170px;
+        width: 400px;
+        height: 160px;
+        border-radius: Shape.key;
+        background: Palette.card;
+        border-width: 1px;
+        border-color: c.state == 1 ? Palette.green : (c.state == 3 ? Palette.red : (c.hearing ? Palette.edit : Palette.border));
+        Text {
+            x: 12px;
+            y: 8px;
+            width: parent.width - 24px;
+            text: c.name;
+            font-size: Type.sz(22px);
+            font-weight: 800;
+            color: Palette.text;
+            overflow: elide;
+        }
+        Label {
+            x: 12px;
+            y: 38px;
+            width: parent.width - 24px;
+            text: c.kind;
+            color: c.piano ? Palette.amber : Palette.text2;
+            overflow: elide;
+        }
+        Text {
+            x: 12px;
+            y: 60px;
+            width: parent.width - 24px;
+            text: c.detail;
+            font-family: Type.face;
+            font-size: Type.sz(15px);
+            color: Palette.text2;
+            overflow: elide;
+        }
+        Mono {
+            x: 12px;
+            y: 84px;
+            width: parent.width - 24px;
+            text: c.state == 2 ? "GETTING " + Math.round(c.progress * 100) + "%" : (c.state == 4 ? "WAITING" : c.size);
+            color: c.state == 2 ? Palette.green : Palette.text2;
+        }
+        if c.state == 2: Rectangle {
+            x: 12px;
+            y: 106px;
+            width: parent.width - 24px;
+            height: 4px;
+            border-radius: 2px;
+            background: Palette.well;
+            Rectangle {
+                x: 0;
+                width: parent.width * max(0.02, min(1, c.progress));
+                height: parent.height;
+                border-radius: 2px;
+                background: Palette.green;
+            }
+        }
+        if c.can-hear: Button {
+            x: 8px;
+            y: 112px;
+            width: 112px;
+            height: 40px;
+            size: 15;
+            label: c.hearing ? "■ Stop" : "▶ Hear";
+            active: c.hearing;
+            accent: Palette.edit;
+            clicked => {
+                if (c.hearing) {
+                    root.stop();
+                } else {
+                    root.hear(c.id);
+                }
+            }
+        }
+        // Installed: Remove (asks once); otherwise Get, Try again, or what it is waiting on.
+        Button {
+            x: parent.width - 148px;
+            y: 112px;
+            width: 140px;
+            height: 40px;
+            size: 15;
+            label: c.state == 1 ? (c.confirm ? "Sure? Remove" : "Remove")
+                : c.state == 2 ? "Getting…"
+                : c.state == 3 ? "Try again"
+                : c.state == 4 ? "Queued ✕"
+                : c.state == 5 ? "Removing…"
+                : "Get";
+            active: c.state == 0 || c.state == 3 || c.confirm;
+            accent: c.state == 1 ? Palette.red : (c.state == 3 ? Palette.red : Palette.green);
+            enabled: c.state != 2 && c.state != 5;
+            clicked => {
+                if (c.state == 1) {
+                    root.remove(c.id);
+                } else {
+                    root.get(c.id);
+                }
+            }
+        }
+    }
+    if root.items.length == 0: Text {
+        x: 24px;
+        y: 260px;
+        width: parent.width - 48px;
+        horizontal-alignment: center;
+        text: root.tab == 1 ? "No sounds yet. Get some under Discover." : "Nothing found.";
+        font-family: Type.face;
+        font-size: Type.sz(20px);
+        color: Palette.text2;
+    }
+    Rectangle {
+        x: 24px;
+        y: 600px;
+        width: 1232px;
+        height: 52px;
+        Button {
+            x: 0;
+            width: 120px;
+            label: "◀";
+            enabled: root.page > 0;
+            clicked => { root.turn(-1); }
+        }
+        Mono {
+            x: 136px;
+            width: 150px;
+            height: 44px;
+            vertical-alignment: center;
+            text: root.pages > 1 ? "PAGE " + (root.page + 1) + " / " + root.pages : "";
+        }
+        Button {
+            x: 292px;
+            width: root.query == "" ? 300px : 244px;
+            size: 15;
+            label: root.query == "" ? "Search" : "“" + root.query + "”";
+            active: root.query != "";
+            accent: Palette.edit;
+            clicked => { root.search-open = true; }
+        }
+        if root.query != "": Button {
+            x: 540px;
+            width: 52px;
+            label: "✕";
+            clicked => { root.clear(); }
+        }
+        if root.hearing: Button {
+            x: 604px;
+            width: 220px;
+            size: 15;
+            label: "■ Stop hearing";
+            active: true;
+            accent: Palette.edit;
+            clicked => { root.stop(); }
+        }
+        Button {
+            x: 1112px;
+            width: 120px;
+            label: "▶";
+            enabled: root.page < root.pages - 1;
+            clicked => { root.turn(1); }
+        }
+    }
+    if root.search-open: Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        background: Palette.bg;
+        TouchArea { mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none; }
+        Label { x: 24px; y: 18px; text: "SEARCH SOUNDS  ·  NAME, INSTRUMENT OR FAMILY"; color: Palette.edit; }
+        Text {
+            x: 24px;
+            y: 36px;
+            width: 900px;
+            text: root.status;
+            font-size: Type.sz(22px);
+            font-weight: 700;
+            color: Palette.text;
+            overflow: elide;
+        }
+        Button {
+            x: 1116px;
+            y: 14px;
+            width: 140px;
+            height: 56px;
+            label: "Done";
+            accent: Palette.edit;
+            active: true;
+            clicked => { root.search-open = false; }
+        }
+        Rectangle {
+            x: 232px;
+            y: 100px;
+            width: 816px;
+            height: 64px;
+            border-radius: Shape.key;
+            background: Palette.well;
+            border-width: 1px;
+            border-color: Palette.edit;
+            Mono { x: 16px; width: parent.width - 72px; height: parent.height; vertical-alignment: center; text: root.query + "▏"; font-size: Type.sz(24px); overflow: elide; }
+            Pressable {
+                x: parent.width - 56px;
+                y: 4px;
+                width: 52px;
+                height: 56px;
+                border-radius: Shape.key;
+                clicked => { root.clear(); }
+                Icon { x: (parent.width - 22px) / 2; y: (parent.height - 22px) / 2; width: 22px; height: 22px; name: "close"; tint: Palette.text2; }
+            }
+        }
+        Keyboard {
+            x: 232px;
+            y: 190px;
+            width: 816px;
+            height: 426px;
+            typed(t) => { root.type(t); }
+            erase => { root.erase(); }
+        }
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "live-synth-dsp"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "GPL-3.0-or-later"
+
+# The synth's sound, controls and presets, without the plugin's entry point: Live OS's own tools
+# (the panel screenshots) link this beside other plugins' code.
+[dependencies]
+live-dsp = { path = "../../live-dsp" }
+serde_json = "1"

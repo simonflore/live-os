@@ -7,6 +7,7 @@
 use rig::catalog::{self, Entry};
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 pub const PER_PAGE: usize = 9;
 
@@ -92,7 +93,13 @@ pub struct Store {
     pub sort: Sort,
     /// Free space where plugins go, in bytes (None: not known).
     pub free: Option<u64>,
+    /// When the catalog last came (`stale`).
+    pub fetched: Option<Instant>,
 }
+
+/// How long a fetched catalog is shown before Get plugins asks again (a package published since
+/// shows up without a restart).
+pub const CATALOG_FRESH: Duration = Duration::from_secs(10 * 60);
 
 /// How a card shows a plugin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,7 +154,12 @@ pub fn free_text(bytes: u64) -> String {
 
 /// Whether `e` holds every word of `query` in its name, maker, kind or summary (any case).
 pub fn matches(e: &Entry, query: &str) -> bool {
-    let hay = format!("{} {} {} {}", e.name, e.author, e.kind, e.summary).to_lowercase();
+    words_match(&format!("{} {} {} {}", e.name, e.author, e.kind, e.summary), query)
+}
+
+/// Whether `hay` holds every word of `query` (any case).
+pub fn words_match(hay: &str, query: &str) -> bool {
+    let hay = hay.to_lowercase();
     query.split_whitespace().all(|w| hay.contains(&w.to_lowercase()))
 }
 
@@ -194,6 +206,20 @@ pub fn plain(md: &str, max: usize) -> String {
 }
 
 impl Store {
+    /// The catalog should be fetched (again): none yet, or older than `CATALOG_FRESH` with
+    /// nothing being installed or waiting (a new list under a running install could drop its
+    /// entry). Not while a fetch is under way.
+    pub fn wants_catalog(&self, now: Instant) -> bool {
+        if self.loading {
+            return false;
+        }
+        if self.entries.is_empty() {
+            return true;
+        }
+        let old = self.fetched.is_none_or(|t| now.saturating_duration_since(t) >= CATALOG_FRESH);
+        old && self.busy.is_none() && self.queue.is_empty()
+    }
+
     /// Reads which catalog plugins are in `plugins`, and their versions.
     pub fn refresh_installed(&mut self, plugins: &Path) {
         self.installed = self.entries.iter().filter_map(|e| catalog::installed_version(e, plugins).map(|v| (e.id.clone(), v))).collect();
@@ -423,6 +449,27 @@ mod tests {
         s.set_filter(Filter::Effects);
         assert_eq!((s.page, s.pages(), s.cards()[0].id.as_str()), (0, 2, "i1"));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_catalog_is_fetched_again_once_old_but_not_under_an_install() {
+        // Ours (2026-12-16): a package published while Live OS runs shows up without a restart.
+        let now = Instant::now();
+        let mut s = Store::default();
+        assert!(s.wants_catalog(now), "none yet");
+        s.loading = true;
+        assert!(!s.wants_catalog(now), "one fetch at a time");
+        s.loading = false;
+        s.entries = vec![e("a", "instrument")];
+        s.fetched = Some(now);
+        assert!(!s.wants_catalog(now + Duration::from_secs(60)), "fresh");
+        let later = now + CATALOG_FRESH;
+        assert!(s.wants_catalog(later), "old");
+        s.busy = Some(("a".into(), Job::Install));
+        assert!(!s.wants_catalog(later), "not under a running install");
+        s.busy = None;
+        s.queue = vec!["a".into()];
+        assert!(!s.wants_catalog(later), "nor with installs waiting");
     }
 
     #[test]

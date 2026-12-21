@@ -364,6 +364,8 @@ pub enum SampleOp {
     Open { index: usize },
     /// Up one folder.
     Up,
+    /// Hear a sound library preview (a file in its `.previews` folder); Stop ends it.
+    Hear { path: String },
     Tick { index: usize },
     TickAll,
     /// Copy the ticked files (or the selected one) into the library and open the first in Chop.

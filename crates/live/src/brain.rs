@@ -65,6 +65,7 @@ mod harmony;
 mod follow;
 mod gapless;
 mod racktails;
+mod levels;
 pub use stats::{RawSlot, RawStats};
 pub use follow::FollowInput;
 pub use remote::Remote;
@@ -144,6 +145,8 @@ pub enum ToRender {
     Limiter(bool),
     /// The output boost before the master EQ and limiter, dB.
     Boost(f32),
+    /// The song's level, dB (Level match): its sounds and FX, after the measuring point.
+    SongLevel(f32),
     /// The master EQ, dB: low, mid, high.
     Eq([f32; 3]),
     /// The FX units: returns as gains, the reverb's decay, the delay's time and feedback.
@@ -480,6 +483,8 @@ pub struct Brain {
     skins: HashMap<PathBuf, Option<Arc<Skin>>>,
     /// Whether a plugin folder has a skin, looked at once (the view asks for every layer).
     skin_seen: std::cell::RefCell<HashMap<PathBuf, bool>>,
+    /// Panel files looked for (`has_own_panel`), by path.
+    panel_seen: std::cell::RefCell<HashMap<PathBuf, bool>>,
     page: usize,
     pages: usize,
     program: i32,
@@ -587,6 +592,8 @@ pub struct Brain {
     late_who: String,
     /// The engine stats sheet, while it is open.
     stats_sheet: Option<stats::StatsSheet>,
+    /// Level match: the songs' levels and what was measured of them (`levels`).
+    levels: levels::Levels,
     /// The too-heavy watch (`stats::Heavy`).
     heavy: stats::Heavy,
     /// What the current step plays (the render thread's mask).
@@ -595,6 +602,11 @@ pub struct Brain {
     heard_at: HashMap<usize, Instant>,
     /// The slots the keys still sound (`FromRender::Held`): kept in the mix by `quiet_idle`.
     keys_held: u64,
+    /// Sounds of songs let go while their keys still held them (a jump past the next song):
+    /// kept running until let go and rung out (`end_lingering`).
+    lingering: Vec<usize>,
+    /// `prune` kept a device the keys held: pruned again once they let go (`end_lingering`).
+    prune_on_release: bool,
     /// When the memory guard last let songs go (`rewarm` waits a while after it).
     short_at: Option<Instant>,
     /// How often in a row the guard let songs go on the song `short_pos` (`rewarm` waits longer each time).
@@ -716,9 +728,9 @@ pub struct Brain {
     device_owner: HashMap<usize, (String, String)>,
     /// Devices edited since they took their owner's sound: read back before they move on.
     device_dirty: std::collections::HashSet<usize>,
-    /// Devices whose host could not take their owner's sound yet (still loading): it is sent
-    /// once the host is in (`poll_hosts`).
-    device_pending: HashMap<usize, PluginState>,
+    /// Devices and FX racks whose host could not take their state yet (still loading): it is
+    /// sent once the host is in (`poll_hosts`).
+    pending_state: HashMap<usize, PluginState>,
     /// When each slot was last heard above `HEARD_LEVEL` (`hold_meters`): a device still
     /// sounding keeps its sound (`gapless`).
     sounded: Vec<Option<Instant>>,
@@ -811,7 +823,8 @@ pub struct Brain {
     arp_midi_bar: u32,
     /// The song, tempo, Grid, swing and meter (beats, unit) the transport was last told.
     transport_told: Option<(String, f64, bool, f32, (u8, u8))>,
-    rotary_param: HashMap<usize, Option<i32>>,
+    /// Each host's rotary speed parameter, once asked (`rotary_speed`); None: it has none.
+    rotary_param: HashMap<usize, Option<RotarySpeed>>,
     /// The step is on scene II (when it has one). Ours: every step starts on scene I.
     scene_ii: bool,
     /// The sample screens' state (`crate::desk`).
@@ -863,6 +876,7 @@ impl Brain {
             s4_params_only: false,
             skins: HashMap::new(),
             skin_seen: Default::default(),
+            panel_seen: Default::default(),
             page: 0,
             pages: 0,
             program: 0,
@@ -929,10 +943,13 @@ impl Brain {
             late_at: None,
             late_who: String::new(),
             stats_sheet: None,
+            levels: levels::Levels::load(&sounds_dir),
             heavy: stats::Heavy::default(),
             current_mask: 0,
             heard_at: HashMap::new(),
             keys_held: 0,
+            lingering: Vec::new(),
+            prune_on_release: false,
             short_at: None,
             short_count: 0,
             short_pos: None,
@@ -990,7 +1007,7 @@ impl Brain {
             unit_kinds: HashMap::new(),
             device_owner: HashMap::new(),
             device_dirty: std::collections::HashSet::new(),
-            device_pending: HashMap::new(),
+            pending_state: HashMap::new(),
             sounded: vec![None; SLOTS],
             load_pct: 0,
             perform_song: None,
@@ -1186,7 +1203,7 @@ impl Brain {
 
     /// An edited device's sound, written into the layer of the step that owns it.
     fn read_back(&mut self, s: usize, h: &mut dyn Hosts) {
-        if self.device_dirty.remove(&s) && !self.device_pending.contains_key(&s) {
+        if self.device_dirty.remove(&s) && !self.pending_state.contains_key(&s) {
             if let Some((g, step)) = self.device_owner.get(&s).cloned() {
                 if let Some(Resp::State { state: was }) = h.call(s, Req::GetState) {
                     if let Some(l) = self.loaded.get_mut(&g) {
@@ -1227,38 +1244,54 @@ impl Brain {
         l.sounds.source_step(&Self::sequence(song), self.pos.step).map(|s| s.to_string())
     }
 
-    /// Switches every rotary speaker between slow and fast: each device's Rotary Speed and the
-    /// Speed of every Rotary unit in the racks and the sounds' own chains.
+    /// Switches every rotary speaker between slow and fast: each device's Rotary Speed, the
+    /// Speed of every Rotary unit in the racks and the sounds' own chains, and the rotary of
+    /// every plugin that has one (`rotary_speed`: an organ's Leslie knob, a Leslie effect).
+    /// Ours (2026-12-16): sounds held ready for the next song switch too, so the speed carries
+    /// on as a real rotary's would.
     fn rotary(&mut self, h: &mut dyn Hosts) {
         self.rotary_fast = !self.rotary_fast;
         let want = if self.rotary_fast { "Fast" } else { "Slow" };
-        let mut speeds: Vec<(usize, i32)> = Vec::new();
-        for &s in self.device_slot.clone().iter().filter(|&&s| s != NO_SLOT) {
+        let chains: Vec<usize> = self.rack_slot.iter().copied().chain(self.inserts.values().map(|&(r, _)| r)).collect();
+        // Devices first, then every other host that plays: sounds, their effects, the sends' effects.
+        let mut hosts: Vec<usize> = self.device_slot.iter().copied().filter(|&s| s != NO_SLOT).collect();
+        let mut others: Vec<usize> = self
+            .slot_plugin
+            .keys()
+            .copied()
+            .filter(|&s| s < SLOTS && self.used[s] && !chains.contains(&s) && !hosts.contains(&s) && !self.is_rack_extra(s))
+            .collect();
+        others.sort_unstable();
+        hosts.extend(others);
+        let mut speeds: Vec<(usize, i32, f32)> = Vec::new();
+        for s in hosts {
             if !self.rotary_param.contains_key(&s) {
-                let found = match h.call(s, Req::Params { first: 0, count: 4096 }) {
-                    Some(Resp::Params { params }) => params.iter().find(|p| p.name == "Rotary Speed").map(|p| p.index),
-                    _ => None,
-                };
+                // Asked once per host, when it is up: one still loading or down is asked next time.
+                if h.status(s) != SlotStatus::Ok {
+                    continue;
+                }
+                let Some(Resp::Params { params }) = h.call(s, Req::Params { first: 0, count: 4096 }) else { continue };
+                let plugin = self.slot_plugin.get(&s).map_or("", |p| p.as_str());
+                let found = rotary_speed(plugin, &params).and_then(|r| match r.values {
+                    Some(_) => Some(r),
+                    None => {
+                        let was = params.iter().find(|p| p.index == r.index).map_or(0.0, |p| p.value);
+                        rotary_values(h, s, r.index, was).map(|v| RotarySpeed { index: r.index, values: Some(v) })
+                    }
+                });
                 self.rotary_param.insert(s, found);
             }
-            if let Some(Some(i)) = self.rotary_param.get(&s) {
-                speeds.push((s, *i));
+            if let Some(Some(RotarySpeed { index, values: Some((slow, fast)) })) = self.rotary_param.get(&s) {
+                speeds.push((s, *index, if self.rotary_fast { *fast } else { *slow }));
             }
         }
-        let chains: Vec<usize> = self.rack_slot.iter().copied().chain(self.inserts.values().map(|&(r, _)| r)).collect();
+        for (s, index, value) in speeds {
+            h.call(s, Req::SetParam { index, value });
+        }
         for r in chains {
             if let Some(Resp::Params { params }) = h.call(r, Req::Params { first: 0, count: (sounds::RACK_UNITS * sounds::RACK_PER_UNIT) as i32 }) {
                 for p in params.iter().step_by(sounds::RACK_PER_UNIT).filter(|p| p.display == "Rotary") {
-                    speeds.push((r, p.index + 1));
-                }
-            }
-        }
-        for (s, i) in speeds {
-            for v in [0.0, 0.5, 1.0, 0.25, 0.75, 0.4, 0.6] {
-                if let Some(Resp::Param { param }) = h.call(s, Req::SetParam { index: i, value: v }) {
-                    if param.display == want {
-                        break;
-                    }
+                    set_by_display(h, r, p.index + 1, want);
                 }
             }
         }
@@ -1337,6 +1370,11 @@ impl Brain {
             self.drop_locked_edits(p, h, o);
         }
         let here_held = self.set.song(p.song).is_none_or(|s| self.loaded.contains_key(&s.song_id));
+        if cut {
+            // Gapless off: the notes held end before the new sound plays, and before a song
+            // jumped to loads, so it keeps off nothing they held (`free_device`, `let_go`).
+            self.cut_held(o);
+        }
         if !here_held {
             self.hold_around(p, &keep, h, o);
         }
@@ -1350,15 +1388,14 @@ impl Brain {
                 }
             }
         }
-        if cut {
-            self.cut_held(o); // Gapless off: the notes held end before the new sound plays
-        } else if song_changed {
+        if !cut && song_changed {
             self.cut_shared_held(o); // a device shared for want of memory: the same, for it alone
         }
         if song_changed {
             self.selected = 0;
         }
         self.apply(h, o);
+        self.tell_song_level(o);
         self.leaving.clear();
         if here_held {
             self.hold_around(p, &keep, h, o);
@@ -2081,9 +2118,17 @@ impl Brain {
 
     /// `poll_hosts` at `now`.
     pub fn poll_hosts_at(&mut self, h: &mut dyn Hosts, now: Instant) {
-        let ready: Vec<usize> = self.device_pending.keys().copied().filter(|&s| h.status(s) == SlotStatus::Ok).collect();
+        let ready: Vec<usize> = self.pending_state.keys().copied().filter(|&s| h.status(s) == SlotStatus::Ok).collect();
         for s in ready {
-            let state = self.device_pending.remove(&s).expect("listed above");
+            let state = self.pending_state.remove(&s).expect("listed above");
+            if let Some(r) = self.rack_slot.iter().position(|&x| x == s) {
+                // One try: a rack host that is up and refuses its units waits for the next move.
+                if self.rack_given.get(r) != Some(&state) && self.hand_rack(r, s, state, h) {
+                    self.read_rack_names(h);
+                    self.changed = true;
+                }
+                continue;
+            }
             if !self.is_device(s) {
                 continue;
             }
@@ -2097,7 +2142,7 @@ impl Brain {
                 }
                 self.changed = true;
             } else {
-                self.device_pending.insert(s, state);
+                self.pending_state.insert(s, state);
             }
         }
         if let Some(s) = self.loading_msg {
@@ -2235,13 +2280,12 @@ fn offer(t: &DeviceTable, folders: Vec<String>) -> Vec<String> {
     out
 }
 
-/// The instrument plugins under the plugins folder, by folder name, sorted. Folders without a
-/// library, and OpenMPC's manager and the rig's own test plugins, are left out.
 /// Those of `plugins` that take the line in (`sounds::takes_line_in`).
 fn line_in_plugins(dir: &Path, plugins: &[String]) -> Vec<String> {
     plugins.iter().filter(|p| sounds::takes_line_in(dir, p)).cloned().collect()
 }
 
+/// The instrument plugins under the plugins folder, by folder name, sorted (`plugin_folders`).
 pub fn list_plugins(dir: &Path) -> Vec<String> {
     plugin_folders(dir).into_iter().filter(|n| !sounds::is_effect(dir, n)).collect()
 }
@@ -2260,8 +2304,9 @@ fn effects_of(devtab: &DeviceTable, dir: &Path) -> Vec<String> {
     all.into_iter().filter(|f| offered.contains(f)).collect()
 }
 
-/// Every plugin folder with a library, sorted by short name, without OpenMPC's manager and the
-/// rig's own test plugins.
+/// Every plugin folder with a library, sorted by short name, without OpenMPC's manager, our own
+/// Live OS Launcher (it installs Live OS for the stock app and makes no sound) and the rig's own
+/// test plugins.
 fn plugin_folders(dir: &Path) -> Vec<String> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut v: Vec<String> = rd
@@ -2269,8 +2314,70 @@ fn plugin_folders(dir: &Path) -> Vec<String> {
         .filter(|e| e.path().is_dir())
         .filter(|e| vst2::resolve::library_path(&e.path()).is_ok())
         .filter_map(|e| e.file_name().to_str().map(|s| s.to_string()))
-        .filter(|n| !n.contains("Plugin Manager") && !n.starts_with("Rig POC"))
+        .filter(|n| !n.contains("Plugin Manager") && !n.contains("Live OS Launcher") && !n.starts_with("Rig POC"))
         .collect();
     v.sort_by_key(|n| sounds::short_name(n).to_lowercase());
     v
+}
+
+/// Where a host keeps its rotary speed: the parameter, and the plugin values for slow and fast
+/// (None until they are known).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct RotarySpeed {
+    index: i32,
+    values: Option<(f32, f32)>,
+}
+
+/// The rotary speed parameter of `plugin`, from its parameters: a device's "Rotary Speed", an
+/// organ's "Leslie" knob (Stop, Slow, Fast: the setBfree Organ package), or the "Motor" of a
+/// Leslie effect (setBfree's Whirl: 0 stop, 1 slow, 2 fast, shown as a number, so its values
+/// are known here).
+fn rotary_speed(plugin: &str, params: &[hostlink::ctl::Param]) -> Option<RotarySpeed> {
+    if let Some(p) = params.iter().find(|p| p.name == "Rotary Speed" || p.name == "Leslie") {
+        return Some(RotarySpeed { index: p.index, values: None });
+    }
+    let leslie = plugin.to_lowercase().contains("leslie");
+    params.iter().find(|p| leslie && p.name == "Motor").map(|p| RotarySpeed { index: p.index, values: Some((0.5, 1.0)) })
+}
+
+/// The values the trial sets parameters to while it looks for the one that shows a word.
+const ROTARY_TRIES: [f32; 7] = [0.0, 0.5, 1.0, 0.25, 0.75, 0.4, 0.6];
+
+/// Finds which values of parameter `index` on slot `s` show Slow and Fast (tried once per host),
+/// then puts back `was`. None when it shows neither.
+fn rotary_values(h: &mut dyn Hosts, s: usize, index: i32, was: f32) -> Option<(f32, f32)> {
+    let (mut slow, mut fast) = (None, None);
+    for v in ROTARY_TRIES {
+        if let Some(Resp::Param { param }) = h.call(s, Req::SetParam { index, value: v }) {
+            match param.display.as_str() {
+                "Slow" if slow.is_none() => slow = Some(v),
+                "Fast" if fast.is_none() => fast = Some(v),
+                _ => {}
+            }
+        }
+        if slow.is_some() && fast.is_some() {
+            break;
+        }
+    }
+    h.call(s, Req::SetParam { index, value: was });
+    slow.zip(fast)
+}
+
+/// Sets parameter `index` on slot `s` to the first tried value that shows `want`; left as it
+/// was when none does.
+fn set_by_display(h: &mut dyn Hosts, s: usize, index: i32, want: &str) {
+    let was = match h.call(s, Req::Params { first: index, count: 1 }) {
+        Some(Resp::Params { params }) => params.first().map(|p| p.value),
+        _ => None,
+    };
+    for v in ROTARY_TRIES {
+        if let Some(Resp::Param { param }) = h.call(s, Req::SetParam { index, value: v }) {
+            if param.display == want {
+                return;
+            }
+        }
+    }
+    if let Some(was) = was {
+        h.call(s, Req::SetParam { index, value: was });
+    }
 }

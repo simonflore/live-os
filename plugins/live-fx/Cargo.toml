@@ -9,7 +9,8 @@ license = "GPL-3.0-or-later"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-vst2 = { path = "../../crates/vst2" }
+live-plugin = { path = "../live-plugin" }
 
 [dev-dependencies]
+vst2 = { path = "../../crates/vst2" }
 rig = { path = "../../crates/rig" }

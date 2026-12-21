@@ -54,6 +54,9 @@ jobs:
           # Where each update check is counted (tools/ping-server, docs/updates.md): a repository
           # variable; empty means nothing is counted.
           LIVEOS_PING_URL: ${{ vars.LIVEOS_PING_URL }}
+          # The latest sound catalog for Get sounds (plugins/live-kit/src/library.rs): a repository
+          # variable (the site's /sounds/catalog.json); empty means only the one built in.
+          LIVEOS_SOUNDS_CATALOG: ${{ vars.LIVEOS_SOUNDS_CATALOG }}
         run: tools/release/package.sh "${GITHUB_REF_NAME#v}"
       # The Live OS Launcher (plugins/launcher): a plugin for the stock MPC app that installs, starts,
       # updates and removes Live OS from the MPC's screen. Built with the same feed address. Two zips:

@@ -1,0 +1,826 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Gigmeister
+// A plugin's own panel in Live OS's own design (panel file `"look": "os"`, rig::panel). Ours
+// (2026-12-17): the same signal-flow panel as s4panel.slint (the map of the instrument's
+// sections, the open section's display and keys, the four Q-Links along the bottom) drawn with
+// the design system instead of an instrument's material, so a plugin made for Live OS looks like
+// the rest of the screens: flat chrome keys, cyan for what is being edited, amber for what plays,
+// pictures in the OLED wells. src/s4.rs lays it out; the geometry of the map and the displays
+// is the same as the material panel's (ui::s4 MAP_W, DRAW_W ...).
+
+import { Palette, Label, Mono, Pressable, Key, SectionLabel, QBadge, Type, Shape } from "theme.slint";
+import { S4Group, S4Tile, S4Sect, S4Slider, S4Row, S4Bar } from "s4panel.slint";
+
+// A section on the map: its name, what it is set to, and a small live picture of it.
+component Tile inherits Pressable {
+    in property <S4Tile> tile;
+    in property <bool> selected;
+    border-radius: Shape.key;
+    clip: true;
+    background: root.selected ? Palette.key-on : Palette.card;
+    border-width: Shape.edge;
+    border-color: root.selected ? Palette.edit : Palette.rule;
+    if root.selected: Rectangle {
+        y: 0;
+        height: 3px;
+        background: Palette.edit;
+    }
+    Text {
+        x: 14px;
+        y: 8px;
+        width: 124px;
+        height: 22px;
+        text: root.tile.name;
+        font-family: Type.face;
+        font-size: Type.small;
+        font-weight: 700;
+        letter-spacing: 1.4px;
+        color: root.selected ? Palette.edit : Palette.label;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    Text {
+        x: 14px;
+        y: 32px;
+        width: 124px;
+        height: 24px;
+        text: root.tile.value;
+        font-family: Type.face;
+        font-size: Type.sz(17px);
+        font-weight: 700;
+        color: root.tile.dim ? Palette.over : Palette.ink;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    Rectangle {
+        x: 145px;
+        y: 12px;
+        width: 76px;
+        height: 40px;
+        background: Palette.oled-well;
+        clip: true;
+        opacity: root.tile.dim ? 0.45 : 1.0;
+        Path {
+            width: 76px;
+            height: 40px;
+            viewbox-width: 76;
+            viewbox-height: 40;
+            commands: root.tile.fill;
+            fill: root.selected ? Palette.edit.transparentize(80%) : Palette.oled-ink.transparentize(88%);
+        }
+        Path {
+            width: 76px;
+            height: 40px;
+            viewbox-width: 76;
+            viewbox-height: 40;
+            commands: root.tile.line;
+            stroke: root.selected ? Palette.edit : Palette.oled-ink2;
+            stroke-width: 1.5px;
+        }
+    }
+}
+
+// The open section's display: a recessed OLED well with a faint grid, the curve in cyan, the
+// other settings faint beside it, and a line saying what it shows.
+component Display inherits Rectangle {
+    in property <S4Sect> sect;
+    in property <length> draw-w;
+    in property <length> draw-h;
+    property <length> dx: 16px;
+    property <length> dy: 38px;
+    background: Palette.oled-well;
+    border-width: Shape.edge;
+    border-color: Palette.rule;
+    clip: true;
+    for k in 3: Rectangle {
+        x: root.dx + (k + 1) * root.draw-w / 4;
+        y: root.dy;
+        width: 1px;
+        height: root.draw-h;
+        background: Palette.oled-rule;
+    }
+    Rectangle {
+        x: root.dx;
+        y: root.dy + root.draw-h / 2;
+        width: root.draw-w;
+        height: 1px;
+        background: Palette.oled-rule;
+    }
+    Text {
+        x: 16px;
+        y: 8px;
+        width: parent.width - 32px;
+        height: 22px;
+        text: root.sect.title;
+        font-family: Type.face;
+        font-size: Type.small;
+        font-weight: 700;
+        letter-spacing: 1.4px;
+        color: Palette.oled-label;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    Rectangle {
+        x: root.dx;
+        y: root.dy;
+        width: root.draw-w;
+        height: root.draw-h;
+        opacity: root.sect.dim ? 0.4 : 1.0;
+        Path {
+            width: root.draw-w;
+            height: root.draw-h;
+            viewbox-width: root.draw-w / 1px;
+            viewbox-height: root.draw-h / 1px;
+            commands: root.sect.fill;
+            fill: Palette.edit.transparentize(84%);
+        }
+        Path {
+            width: root.draw-w;
+            height: root.draw-h;
+            viewbox-width: root.draw-w / 1px;
+            viewbox-height: root.draw-h / 1px;
+            commands: root.sect.ghost;
+            stroke: Palette.oled-label;
+            stroke-width: 1.5px;
+        }
+        Path {
+            width: root.draw-w;
+            height: root.draw-h;
+            viewbox-width: root.draw-w / 1px;
+            viewbox-height: root.draw-h / 1px;
+            commands: root.sect.marker;
+            stroke: Palette.oled-label;
+            stroke-width: 1px;
+        }
+        Path {
+            width: root.draw-w;
+            height: root.draw-h;
+            viewbox-width: root.draw-w / 1px;
+            viewbox-height: root.draw-h / 1px;
+            commands: root.sect.line;
+            stroke: Palette.edit;
+            stroke-width: 2.5px;
+        }
+        for m in root.sect.marks: Text {
+            x: m.x * 1px;
+            y: m.y * 1px;
+            text: m.text;
+            font-family: Type.face;
+            font-size: Type.small;
+            font-weight: 700;
+            letter-spacing: 1.4px;
+            color: Palette.oled-label;
+        }
+    }
+    Text {
+        x: 16px;
+        y: parent.height - 30px;
+        width: parent.width - 32px;
+        height: 22px;
+        text: root.sect.note;
+        font-family: Type.face;
+        font-size: Type.sz(16px);
+        color: Palette.oled-ink2;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+// A setting's keys under its printed name, the Q-Link that turns it beside the name.
+component Group {
+    in property <S4Group> group;
+    callback set(int, float, int, float);
+    property <int> rows: Math.ceil(root.group.options.length / max(1, root.group.cols));
+    height: 28px + root.rows * 56px + (root.rows - 1) * 8px;
+    SectionLabel { x: 0; y: 2px; width: parent.width - (root.group.q > 0 ? 48px : 0px); text: root.group.title; }
+    if root.group.q > 0: QBadge { x: parent.width - self.width; y: 0; number: root.group.q; tone: Palette.edit; }
+    for o[i] in root.group.options: Key {
+        property <length> w: (root.width - (root.group.cols - 1) * 8px) / max(1, root.group.cols);
+        x: mod(i, root.group.cols) * (self.w + 8px);
+        y: 28px + floor(i / root.group.cols) * 64px;
+        width: self.w;
+        height: 56px;
+        on: o.on;
+        tone: Palette.edit;
+        clicked => { root.set(o.param, o.value, o.param2, o.value2); }
+        Text {
+            x: 8px;
+            width: parent.width - 16px;
+            height: parent.height;
+            text: o.label;
+            font-family: Type.face;
+            font-size: Type.body;
+            font-weight: 700;
+            color: o.on ? Palette.ink : Palette.ink2;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+// One Q-Link along the bottom: a sweep as an arc with its value, a few steps as keys, a switch
+// as one key. Drag up or right to turn a sweep up; a double tap sets it back to its zero.
+component QLink inherits Rectangle {
+    in property <S4Slider> s;
+    in property <int> number;
+    callback set(int, float);
+    callback reset(int);
+    property <bool> live: root.s.param >= 0;
+    property <int> n: root.s.steps.length;
+    property <bool> few: !root.s.switch && root.n >= 2 && root.n <= 5;
+    property <bool> sweep: root.live && !root.s.switch && !root.few;
+    property <float> shown: clamp(area.pressed ? root.drag : root.s.value, 0, 1);
+    property <angle> end-a: 135deg + root.shown * 270deg;
+    property <float> drag;
+    property <float> from;
+    property <length> start-x;
+    property <length> start-y;
+    property <bool> dragged;
+    property <duration> last-tap: -10s;
+    height: 128px;
+    background: Palette.card;
+    border-width: Shape.edge;
+    border-color: area.pressed ? Palette.edit : Palette.rule;
+    QBadge { x: 10px; y: 10px; number: root.number; on: root.live; tone: Palette.edit; }
+    Text {
+        x: 54px;
+        y: 10px;
+        width: parent.width - 64px;
+        height: 22px;
+        text: root.live ? root.s.title : "";
+        font-family: Type.face;
+        font-size: Type.small;
+        font-weight: 700;
+        letter-spacing: 1.4px;
+        color: Palette.label;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    // A sweep: the arc on the left, the value beside it.
+    if root.sweep: Rectangle {
+        x: 12px;
+        y: 42px;
+        width: 76px;
+        height: 76px;
+        Path {
+            width: parent.width;
+            height: parent.height;
+            viewbox-width: 128;
+            viewbox-height: 128;
+            stroke: Palette.rule;
+            stroke-width: 6px;
+            fill: transparent;
+            MoveTo { x: 27.23; y: 100.77; }
+            ArcTo { x: 100.77; y: 100.77; radius-x: 52; radius-y: 52; large-arc: true; sweep: true; }
+        }
+        if root.shown > 0.008: Path {
+            width: parent.width;
+            height: parent.height;
+            viewbox-width: 128;
+            viewbox-height: 128;
+            stroke: Palette.edit;
+            stroke-width: 6px;
+            fill: transparent;
+            MoveTo { x: 27.23; y: 100.77; }
+            ArcTo {
+                x: 64 + 52 * cos(root.end-a);
+                y: 64 + 52 * sin(root.end-a);
+                radius-x: 52;
+                radius-y: 52;
+                large-arc: root.shown > 0.6667;
+                sweep: true;
+            }
+        }
+        Rectangle {
+            property <float> tx: (64 + 52 * cos(root.end-a)) / 128;
+            property <float> ty: (64 + 52 * sin(root.end-a)) / 128;
+            width: 10px;
+            height: 10px;
+            border-radius: 5px;
+            x: parent.width * self.tx - self.width / 2;
+            y: parent.height * self.ty - self.height / 2;
+            background: Palette.ink;
+            border-width: 2px;
+            border-color: Palette.edit;
+        }
+    }
+    if root.sweep: Mono {
+        x: 100px;
+        y: 54px;
+        width: parent.width - 112px;
+        height: 52px;
+        text: root.s.display;
+        font-size: Type.sz(24px);
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    // A switch: one key.
+    if root.live && root.s.switch: Key {
+        x: 10px;
+        y: 50px;
+        width: parent.width - 20px;
+        height: 66px;
+        on: root.s.step == 1;
+        lamp: true;
+        tone: Palette.edit;
+        clicked => { root.set(root.s.param, root.s.step == 1 ? 0 : 1); }
+        Text {
+            width: parent.width;
+            height: parent.height;
+            text: root.s.step == 1 ? "On" : "Off";
+            font-family: Type.face;
+            font-size: Type.body;
+            font-weight: 700;
+            color: root.s.step == 1 ? Palette.ink : Palette.ink2;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    // A few steps: a key each, the one it is on lit.
+    if root.live && root.few: Rectangle {
+        x: 10px;
+        y: 50px;
+        width: parent.width - 20px;
+        height: 66px;
+        for t[i] in root.s.steps: Key {
+            x: i * (parent.width + 6px) / root.n;
+            width: (parent.width + 6px) / root.n - 6px;
+            height: parent.height;
+            on: i == root.s.step;
+            tone: Palette.edit;
+            clicked => { root.set(root.s.param, i / (root.n - 1)); }
+            Text {
+                x: 2px;
+                width: parent.width - 4px;
+                height: parent.height;
+                text: t;
+                font-family: Type.face;
+                font-size: Type.sz(root.n > 3 ? 16px : 18px);
+                font-weight: 700;
+                color: i == root.s.step ? Palette.ink : Palette.ink2;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+    if !root.live: Text {
+        y: 42px;
+        width: parent.width;
+        height: 76px;
+        text: "–";
+        font-family: Type.face;
+        font-size: Type.sz(24px);
+        color: Palette.over;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    area := TouchArea {
+        enabled: root.sweep;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down) {
+                root.from = root.s.value;
+                root.drag = root.s.value;
+                root.start-x = self.mouse-x;
+                root.start-y = self.mouse-y;
+                root.dragged = false;
+            }
+        }
+        moved => {
+            // A finger lands a few pixels off: under 6 px is still a tap.
+            if (!root.dragged && abs(root.start-y - self.mouse-y) + abs(self.mouse-x - root.start-x) < 6px) {
+                return;
+            }
+            root.dragged = true;
+            root.last-tap = -10s;
+            root.drag = max(0, min(1, root.from + ((root.start-y - self.mouse-y) + (self.mouse-x - root.start-x)) / 320px));
+            root.set(root.s.param, root.drag);
+        }
+        clicked => {
+            if (root.dragged) {
+                return;
+            }
+            if (animation-tick() - root.last-tap < 400ms) {
+                root.last-tap = -10s;
+                root.reset(root.s.param);
+            } else {
+                root.last-tap = animation-tick();
+            }
+        }
+    }
+}
+
+// One drawbar, flat: a slot that fills from the top as the bar is pulled out (cyan, as anything
+// being edited), the footage on a key-cap at the end of the fill, its setting under the slot.
+// The tonewheel colours stay on the cap, as the design system's keyboard keys: the octaves on
+// white caps, the fifths and thirds on black ones, the two sub-harmonic bars on grey keys with a
+// rule under them. Drag the cap down for more.
+// Geometry as ui::s4 BARS_FLOW (78 px finger window, 8 steps over the slot) for multi-touch.
+component Drawbar {
+    in property <S4Bar> bar;
+    in property <length> track: 350px;
+    callback set(int, float);
+    property <length> window: 78px;
+    property <length> step: (root.track - root.window) / 8;
+    property <int> shown: area.pressed ? root.drag : root.bar.plain;
+    property <int> drag;
+    property <length> cap-h: 52px;
+    property <length> slot-w: 28px;
+    if root.bar.q > 0: QBadge { x: (parent.width - self.width) / 2; y: 0; number: root.bar.q; tone: Palette.edit; }
+    // The slot, its eight steps, and the fill down to the cap.
+    Rectangle {
+        x: (parent.width - root.slot-w) / 2;
+        y: 30px;
+        width: root.slot-w;
+        height: root.track;
+        border-radius: Shape.key;
+        background: Palette.oled-well;
+        border-width: Shape.edge;
+        border-color: Palette.rule;
+        clip: true;
+        for k in 8: Rectangle {
+            x: 0;
+            y: root.window / 2 + (k + 1) * root.step;
+            width: parent.width;
+            height: 1px;
+            background: Palette.oled-rule;
+        }
+        Rectangle {
+            x: 3px;
+            y: 0;
+            width: parent.width - 6px;
+            height: root.window / 2 + root.shown * root.step;
+            background: root.shown == 0 ? transparent : Palette.edit.transparentize(area.pressed ? 0% : 25%);
+        }
+    }
+    // The cap: a flat key with the footage, centred where the finger pulls it.
+    Rectangle {
+        property <color> ink: root.bar.tone == 1 ? Palette.black-key : Palette.ink;
+        x: 0;
+        y: 30px + root.shown * root.step + (root.window - root.cap-h) / 2;
+        width: parent.width;
+        height: root.cap-h;
+        border-radius: Shape.key;
+        background: root.bar.tone == 1 ? Palette.white-key : (root.bar.tone == 2 ? Palette.black-key : Palette.key);
+        border-width: area.pressed ? 2px : Shape.edge;
+        border-color: area.pressed ? Palette.edit : Palette.key-edge;
+        if root.bar.tone == 0: Rectangle {
+            x: 10px;
+            y: parent.height - 8px;
+            width: parent.width - 20px;
+            height: 2px;
+            background: Palette.label;
+        }
+        Text {
+            width: parent.width;
+            height: parent.height;
+            text: root.bar.label;
+            font-family: Type.face;
+            font-size: Type.sz(19px);
+            font-weight: 700;
+            color: parent.ink;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    Mono {
+        y: 30px + root.track + 6px;
+        width: parent.width;
+        height: 30px;
+        text: root.shown;
+        font-size: Type.sz(22px);
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    area := TouchArea {
+        y: 30px;
+        height: root.track;
+        function at(y: length) -> int { return max(0, min(8, round((y - root.window / 2) / root.step))); }
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down) {
+                root.drag = self.at(self.mouse-y);
+                root.set(root.bar.param, root.drag / 8);
+            }
+        }
+        moved => {
+            if (self.at(self.mouse-y) != root.drag) {
+                root.drag = self.at(self.mouse-y);
+                root.set(root.bar.param, root.drag / 8);
+            }
+        }
+    }
+}
+
+// A row of the list: a category with its count, or a sound with its detail.
+component Row inherits Key {
+    in property <S4Row> item;
+    in property <bool> tile;
+    in property <color> lit: Palette.edit;
+    on: root.item.on;
+    tone: root.lit;
+    Text {
+        x: 14px;
+        y: root.tile ? 10px : 0px;
+        width: parent.width - 28px - (root.tile ? 0px : 40px);
+        height: root.tile ? 26px : parent.height;
+        text: root.item.name;
+        font-family: Type.face;
+        font-size: Type.body;
+        font-weight: 700;
+        color: root.item.on ? Palette.ink : Palette.ink2;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    Text {
+        x: root.tile ? 14px : parent.width - 54px;
+        y: root.tile ? 38px : 0px;
+        width: root.tile ? parent.width - 28px : 40px;
+        height: root.tile ? 22px : parent.height;
+        text: root.item.detail;
+        font-family: Type.face;
+        font-size: Type.small;
+        font-weight: 600;
+        color: root.item.installed ? Palette.label : Palette.over;
+        horizontal-alignment: root.tile ? left : right;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+export component OsPanel inherits Rectangle {
+    in property <string> title;
+    in property <string> playing;
+    in property <string> status;
+    in property <[S4Row]> cats;
+    in property <[S4Row]> items;
+    in-out property <int> tab;
+    in property <[S4Tile]> tiles;
+    in property <string> wires;
+    in property <[S4Sect]> sects;
+    in property <[S4Slider]> knobs;
+    // An organ's drawbars, on its first section (ui::s4 Layout.bars).
+    in property <[S4Bar]> bars;
+    in property <int> page;
+    in property <int> pages;
+    callback page-flip();
+    callback set(int, float);
+    callback reset(int);
+    callback tab-chosen(string);
+    callback pick-cat(int);
+    callback pick(string);
+    callback done();
+    // The sounds to pick on the first section: the list fills the space under the map.
+    property <bool> list: root.tab == 0 && root.cats.length > 0;
+    // An organ on its drawbars: the bars under the map, the tone display and the Page key beside.
+    property <bool> drawbars: root.tab == 0 && root.bars.length > 0;
+    // Where things sit (ui::s4 MAP_W x MAP_H for the map).
+    property <length> map-y: 74px;
+    property <length> body-y: 232px;
+    property <length> knobs-y: 532px;
+    background: Palette.bg;
+    TouchArea {}
+
+    // The header: the plugin's name, what it plays, a fetch in progress, Done.
+    Label {
+        x: 24px;
+        y: 8px;
+        width: 600px;
+        height: 18px;
+        text: root.title;
+        color: Palette.edit;
+        overflow: elide;
+    }
+    Mono {
+        x: 24px;
+        y: 26px;
+        width: 760px;
+        height: 36px;
+        text: root.playing;
+        font-size: Type.big;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    if root.status != "": Text {
+        x: 800px;
+        y: 26px;
+        width: 300px;
+        height: 36px;
+        text: root.status;
+        font-family: Type.face;
+        font-size: Type.body;
+        font-weight: 700;
+        color: Palette.orange;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    Key {
+        x: parent.width - 144px;
+        y: 8px;
+        width: 120px;
+        height: 56px;
+        clicked => { root.done(); }
+        Text {
+            width: parent.width;
+            height: parent.height;
+            text: "DONE";
+            font-family: Type.face;
+            font-size: Type.small;
+            font-weight: 700;
+            letter-spacing: 1.4px;
+            color: Palette.ink;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    Rectangle {
+        y: 70px;
+        height: 1px;
+        background: Palette.rule;
+    }
+
+    // The map: the audio path across, what joins it underneath, wires between.
+    Rectangle {
+        x: 24px;
+        y: root.map-y + 4px;
+        width: 1232px;
+        height: 146px;
+        Path {
+            width: 1232px;
+            height: 146px;
+            viewbox-width: 1232;
+            viewbox-height: 146;
+            commands: root.wires;
+            stroke: Palette.over;
+            stroke-width: 2px;
+        }
+        for t in root.tiles: Tile {
+            x: t.col * 251px;
+            y: t.lane * 82px;
+            width: 227px;
+            height: 64px;
+            tile: t;
+            selected: t.tab == root.tab;
+            clicked => {
+                root.tab = t.tab;
+                root.tab-chosen(t.tab == 0 ? "" : t.name);
+            }
+        }
+    }
+
+    // The first section's sounds: categories down the left, their sounds beside.
+    if root.list: Flickable {
+        x: 24px;
+        y: root.body-y;
+        width: 232px;
+        height: root.height - root.body-y - 8px;
+        content-height: root.cats.length * 64px;
+        for c[i] in root.cats: Row {
+            x: 0;
+            y: i * 64px;
+            width: 232px;
+            height: 56px;
+            item: c;
+            clicked => { root.pick-cat(c.index); }
+        }
+    }
+    if root.list: Flickable {
+        x: 272px;
+        y: root.body-y;
+        width: 984px;
+        height: root.height - root.body-y - 8px;
+        content-height: Math.ceil(root.items.length / 3) * 80px;
+        for it[i] in root.items: Row {
+            x: mod(i, 3) * 332px;
+            y: floor(i / 3) * 80px;
+            width: 320px;
+            height: 72px;
+            tile: true;
+            item: it;
+            // The sound playing: amber, as everything that plays now.
+            lit: Palette.now;
+            clicked => { root.pick(it.id); }
+        }
+    }
+
+    // The drawbars under the map (ui::s4 BARS_FLOW mirrors this for multi-touch).
+    if root.drawbars: Rectangle {
+        x: 0;
+        y: 228px;
+        for b[i] in root.bars: Drawbar {
+            x: 24px + i * 92px + (i >= 2 ? 12px : 0px);
+            y: 0;
+            width: 84px;
+            height: 30px + 350px + 40px;
+            track: 350px;
+            bar: b;
+            set(p, v) => { root.set(p, v); }
+        }
+    }
+    // Their tone, beside them.
+    for sc in root.sects: Display {
+        visible: root.drawbars && sc.tab == 0 && sc.kind == "drawbars";
+        x: 880px;
+        y: 228px;
+        width: 376px;
+        height: 196px;
+        sect: sc;
+        draw-w: 344px;
+        draw-h: 120px;
+    }
+    // On the drawbars the bars carry their Q badges: the Page key alone, under the tone.
+    if root.drawbars && root.pages > 1: Key {
+        x: 880px;
+        y: 440px;
+        width: 376px;
+        height: 72px;
+        clicked => { root.page-flip(); }
+        Label {
+            x: 20px;
+            height: parent.height;
+            text: "Q-LINK PAGE";
+            vertical-alignment: center;
+        }
+        Mono {
+            x: parent.width - 120px;
+            width: 100px;
+            height: parent.height;
+            text: (root.page + 1) + "/" + root.pages;
+            font-size: Type.sz(28px);
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+    }
+
+    // The open section: its display, and its keys beside it.
+    for sc in root.sects: Rectangle {
+        visible: sc.tab == root.tab && sc.kind != "list" && sc.kind != "drawbars";
+        property <bool> wide: sc.groups.length == 0;
+        Display {
+            x: 24px;
+            y: root.body-y;
+            width: parent.wide ? 1232px : 540px;
+            height: 288px;
+            sect: sc;
+            draw-w: parent.wide ? 1200px : 508px;
+            draw-h: 220px;
+        }
+        if sc.groups.length > 0: Flickable {
+            x: 584px;
+            y: root.body-y;
+            width: 672px;
+            height: 288px;
+            content-height: keys.preferred-height;
+            keys := VerticalLayout {
+                spacing: 16px;
+                alignment: start;
+                for g in sc.groups: Group {
+                    group: g;
+                    set(p, v, p2, v2) => {
+                        root.set(p, v);
+                        if (p2 >= 0) { root.set(p2, v2); }
+                    }
+                }
+            }
+        }
+    }
+
+    // The four Q-Links in their order on the MPC; a Page key when the section has more.
+    if !root.list && !root.drawbars: Rectangle {
+        x: 24px;
+        y: root.knobs-y;
+        width: 1232px;
+        height: 128px;
+        property <length> room: root.pages > 1 ? 1232px - 108px : 1232px;
+        for k[i] in root.knobs: QLink {
+            x: i * (parent.room + 12px) / 4;
+            width: (parent.room + 12px) / 4 - 12px;
+            s: k;
+            number: i + 1;
+            set(p, v) => { root.set(p, v); }
+            reset(p) => { root.reset(p); }
+        }
+        if root.pages > 1: Key {
+            x: parent.width - 96px;
+            width: 96px;
+            height: 128px;
+            clicked => { root.page-flip(); }
+            Label {
+                y: 16px;
+                width: parent.width;
+                height: 18px;
+                text: "PAGE";
+                horizontal-alignment: center;
+            }
+            Mono {
+                y: 46px;
+                width: parent.width;
+                height: 44px;
+                text: (root.page + 1) + "/" + root.pages;
+                font-size: Type.sz(28px);
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+}

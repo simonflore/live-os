@@ -122,7 +122,7 @@ Scene I and II of this step: switches to the other scene. Lit on scene II. Needs
 
 ## NoteRepeat
 label: NOTE REPEAT
-Every organ's rotary speaker, slow or fast, on any page. Lit while fast.
+Every rotary speaker (organs, Leslie effects), slow or fast, on any page. Lit while fast.
 
 ## Arp
 label: ARP

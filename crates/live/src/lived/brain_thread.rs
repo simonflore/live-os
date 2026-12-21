@@ -150,6 +150,7 @@ fn brain_run(args: Args, base: PathBuf, parent: libc::pid_t) -> Result<u8, Strin
     let (mut line, mut outp, mut limit, mut load) = (0f32, 0f32, 0f32, 0f32);
     let (mut mix, mut fx) = (0f32, [0f32; 2]);
     let mut analyzer = engine::spectrum::Analyzer::new(SAMPLE_RATE as f32);
+    let mut loud: Vec<engine::loudness::Hop> = Vec::with_capacity(256);
     let (mut line_buf, mut line_odd): (Vec<f32>, Option<f32>) = (Vec::with_capacity(8192), None);
     // Its start is done: a death from here on is no longer a death in the start.
     sh.brain_ready.store(true, Ordering::Relaxed);
@@ -204,6 +205,12 @@ fn brain_run(args: Args, base: PathBuf, parent: libc::pid_t) -> Result<u8, Strin
                 }
             }
             brain.set_usb_peak(Meters::take(&meters.usb));
+            // Level match: the hops measured since the last pass.
+            loud.clear();
+            while let Some(hop) = meters.loud.pop() {
+                loud.push(hop);
+            }
+            brain.loudness(&loud, now);
             brain.tick(&mut hosts, now);
             brain.rewarm(&mut hosts, &mut out, now);
             brain.revive(&mut hosts, now);

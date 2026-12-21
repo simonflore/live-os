@@ -12,6 +12,7 @@ pub mod control;
 pub mod demo;
 pub mod engine;
 pub mod enginestats;
+pub mod levels;
 pub mod help;
 pub mod library;
 pub mod setups;
@@ -25,6 +26,7 @@ pub mod pulls;
 pub mod mixer;
 pub mod samples;
 pub mod sound;
+pub mod sounds;
 pub mod store;
 pub mod thumbs;
 pub mod touch;
@@ -811,6 +813,7 @@ pub fn apply_sound(app: &App, v: Option<&rig::proto::View>) {
     app.set_mem_text(s(&v.mem_free_mb.map(|mb| format!("{:.1} GB FREE", mb as f32 / 1024.0)).unwrap_or_default()));
     app.set_mem_low(v.mem_free_mb.is_some_and(|mb| mb < 700));
     apply_engine_stats(app, v.engine_stats.as_ref());
+    apply_levels(app, v);
     app.set_touch_text(s(&sel.map(sound::touch_text).unwrap_or_default()));
     app.set_vel_lo(sel.map_or(1, |l| l.vel_lo.max(1) as i32));
     app.set_vel_hi(sel.map_or(127, |l| if l.vel_hi == 0 { 127 } else { l.vel_hi as i32 }));
@@ -1311,6 +1314,7 @@ fn apply_s4(app: &App, v: &rig::proto::View) {
         slint::ModelRc::new(slint::VecModel::from(v.iter().map(opt).collect::<Vec<_>>()))
     };
     app.set_s4_kind(s(&l.look));
+    app.set_s4_os(p.panel.look == "os" && l.look == "flow");
     app.set_s4_device(s(&p.kind.to_lowercase()));
     app.set_s4_title(s(&l.title));
     app.set_s4_playing(s(&p.playing));
@@ -1673,6 +1677,40 @@ pub fn apply_store(app: &App, st: &store::Store, thumbs: &std::collections::Hash
         }
         None => app.set_store_detail_open(false),
     }
+}
+
+/// Get sounds on the screen: the page of cards, the tab, the category and the status line.
+pub fn apply_sounds(app: &App, st: &sounds::Sounds) {
+    let items: Vec<SoundItem> = st
+        .cards()
+        .into_iter()
+        .map(|c| SoundItem {
+            id: s(&c.id),
+            name: s(&c.name),
+            kind: s(&c.kind),
+            detail: s(&c.detail),
+            size: s(&c.size),
+            state: c.state as i32,
+            progress: c.progress,
+            can_hear: c.can_hear,
+            hearing: c.hearing,
+            confirm: c.confirm,
+            piano: c.piano,
+        })
+        .collect();
+    app.set_sounds_items(keep(app.get_sounds_items(), items));
+    app.set_sounds_page(st.page as i32);
+    app.set_sounds_pages(st.pages() as i32);
+    app.set_sounds_tab(match st.tab {
+        sounds::Tab::Discover => 0,
+        sounds::Tab::Mine => 1,
+    });
+    app.set_sounds_category(s(&st.category_label()));
+    app.set_sounds_mine(st.installed.len() as i32);
+    app.set_sounds_query(s(&st.query));
+    app.set_sounds_hearing(st.hearing.is_some());
+    let status = if !st.status.is_empty() { st.status.clone() } else { st.summary() };
+    app.set_sounds_status(s(&status));
 }
 
 thread_local! {
@@ -2173,6 +2211,38 @@ pub fn apply_presets(app: &App, lib: &[rig::proto::PresetView]) {
     app.set_bank_page(sh.page as i32);
     let items: Vec<PresetItem> = sh.shown.iter().map(|p| PresetItem { name: s(&p.name), sounds: s(&p.sounds.join("  ·  ")), from: s(&p.from) }).collect();
     app.set_bank_shown(keep(app.get_bank_shown(), items));
+}
+
+/// Level match: the Settings button always, the sheet's rows while the engine sends them.
+fn apply_levels(app: &App, v: &rig::proto::View) {
+    app.set_levels_measured(v.levels_measured as i32);
+    app.set_levels_pending(v.levels_pending);
+    let Some(lv) = v.levels.as_ref() else { return };
+    app.set_levels_summary(s(&levels::summary(lv)));
+    let rows: Vec<LevelSongRow> = lv
+        .songs
+        .iter()
+        .map(|r| {
+            let l = levels::line(r, lv.target);
+            LevelSongRow {
+                song_id: s(&l.song_id),
+                title: s(&l.title),
+                current: l.current,
+                measured: s(&l.measured),
+                loudness: s(&l.loudness),
+                off: l.off,
+                off_text: s(&l.off_text),
+                was: l.was.unwrap_or(0.0),
+                has_was: l.was.is_some(),
+                outlier: l.outlier,
+                level: s(&l.level),
+                proposed: s(&l.proposed),
+                pending: l.pending,
+                note: s(&l.note),
+            }
+        })
+        .collect();
+    app.set_levels_songs(keep(app.get_levels_songs(), rows));
 }
 
 /// The engine stats sheet's text (`enginestats`), while the engine sends it.

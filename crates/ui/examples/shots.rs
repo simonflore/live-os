@@ -32,6 +32,82 @@ fn main() {
     if std::env::var("SHOTS_SAMPLES").is_ok() {
         return sample_shots(&set, &source, &out);
     }
+    // Get sounds (src/sounds.rs). SHOTS_SOUNDS=1: only these.
+    sounds_shots(&set, &source, &out);
+    if std::env::var("SHOTS_SOUNDS").is_ok() {
+        return;
+    }
+    // The setBfree organ's panel (a plain plugin: tools/lv2), in Live OS's own look.
+    // SHOTS_ORGAN=1: only these.
+    organ_shots(&set, &source, &out);
+    if std::env::var("SHOTS_ORGAN").is_ok() {
+        return;
+    }
+    // Live Piano's own panel (plugins/live-piano), in Live OS's own look. SHOTS_PIANO=1: only these.
+    piano_shots(&set, &source, &out);
+    if std::env::var("SHOTS_PIANO").is_ok() {
+        return;
+    }
+    // Live Synth's own panel (plugins/live-synth). SHOTS_SYNTH=1: only these.
+    synth_shots(&set, &source, &out);
+    if std::env::var("SHOTS_SYNTH").is_ok() {
+        return;
+    }
+    // Live Sampler's own panel (plugins/live-sampler). SHOTS_SAMPLER=1: only these.
+    sampler_shots(&set, &source, &out);
+    if std::env::var("SHOTS_SAMPLER").is_ok() {
+        return;
+    }
+    // Level match (2026-12-16): a set part measured, proposals waiting, the quiet organ and a
+    // song with steps far apart pointed out; and the Settings button that opens it.
+    // SHOTS_LEVELS=1: only these.
+    {
+        use rig::proto::{LevelRow, LevelsView};
+        let row = |id: &str, title: &str, secs: f32, l: Option<f32>, level: f32, prop: Option<f32>, note: &str| LevelRow {
+            song_id: id.into(),
+            title: title.into(),
+            current: id == "g3",
+            seconds: secs,
+            loudness: l,
+            heard: l.map(|l| l + prop.unwrap_or(level)),
+            level_db: level,
+            proposed_db: prop,
+            peak_db: l.map(|l| l + 12.0),
+            spread_db: None,
+            note: note.into(),
+        };
+        let mut v = ui::sound::demo_view();
+        v.levels_measured = 7;
+        v.levels_pending = true;
+        v.levels = Some(LevelsView {
+            target: Some(-21.0),
+            pending: true,
+            songs: vec![
+                row("g1", "Freed From Desire", 182.0, Some(-14.2), 0.0, Some(-7.0), ""),
+                row("g2", "Iris", 141.0, Some(-30.4), 0.0, Some(9.5), ""),
+                row("g3", "Maria", 96.0, Some(-20.6), 0.0, None, ""),
+                row("g4", "Agape", 64.0, Some(-52.8), 0.0, None, "Very quiet: check its sounds"),
+                row("g5", "Brandweer", 120.0, Some(-24.9), -2.0, Some(4.0), "Steps 9 dB apart"),
+                row("g6", "Unwritten", 75.0, Some(-19.0), 0.0, Some(-2.0), ""),
+                row("g7", "Rebel Yell", 4.0, None, 0.0, None, ""),
+                row("g8", "Mr. Vain", 210.0, Some(-21.3), 0.0, None, ""),
+                row("g9", "Domino", 0.0, None, 0.0, None, ""),
+            ],
+        });
+        let mut st = Stage::new(set.clone(), source.clone(), Position { song: 0, step: 0 });
+        st.sound = Some(v);
+        let snap = ui::render_extra(&st, Page::Perform, |app| app.set_levels_open(true)).expect("render");
+        let p = out.join("levels.png");
+        write_png(&snap, &p);
+        println!("{}", p.display());
+        let snap = ui::render_extra(&st, Page::Perform, |app| app.set_pedals_open(true)).expect("render");
+        let p = out.join("settings-levels.png");
+        write_png(&snap, &p);
+        println!("{}", p.display());
+        if std::env::var("SHOTS_LEVELS").is_ok() {
+            return;
+        }
+    }
     let shots = [
         ("perform-song1-step1", Position { song: 0, step: 0 }, Page::Perform),
         ("perform-song1-last-step", Position { song: 0, step: 5 }, Page::Perform),
@@ -1362,6 +1438,274 @@ fn sample_shots(set: &setlist::Set, source: &Source, out: &std::path::Path) {
         let snap = ui::render_extra(&st, Page::Perform, move |app| {
             app.set_samples_open(true);
             app.set_samples_tab(tab);
+        })
+        .expect("render");
+        let p = out.join(format!("{name}.png"));
+        write_png(&snap, &p);
+        println!("{}", p.display());
+    }
+}
+
+/// Live Piano's panel: its real panel file and controls; the kits are made up for the picture.
+fn piano_shots(set: &setlist::Set, source: &Source, out: &std::path::Path) {
+    use live_piano::params::{self, PARAMS};
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/live-piano/liveos-panel.json");
+    let panel = rig::panel::Panel::load(&file).expect("Live Piano's panel file");
+    let mut values = params::defaults();
+    values[params::COMP] = 1.0 / 3.0;
+    values[params::TIMBRE] = 2.0 / 3.0;
+    let kits = [("Grand", "Salamander Grand", 196.0, "Alexander Holm, CC-BY 3.0"), ("Grand", "Splendid Grand", 77.0, "public domain"), ("Grand", "Headroom C3", 156.0, "CC-BY 4.0"), ("Upright", "Living Room Upright", 120.0, "CC-BY-SA"), ("Electric", "Open Wurli", 4.0, "GPL-3.0")];
+    let ask = |q: serde_json::Value| -> Option<String> {
+        use serde_json::json;
+        let cats: Vec<serde_json::Value> = ["Grand", "Upright", "Electric"]
+            .iter()
+            .map(|c| {
+                let n = kits.iter().filter(|k| k.0 == *c).count();
+                json!({"name": c, "items": n, "installed": n})
+            })
+            .collect();
+        let cur = json!({"": {"name": kits[0].1, "category": kits[0].0, "id": kits[0].1, "variant": "", "status": ""}});
+        let a = match q["q"].as_str()? {
+            "params" => json!({"ok": true, "params": (0..PARAMS).filter(|&i| i != params::KIT).map(|i| params::describe(i, values[i], &[])).collect::<Vec<_>>()}),
+            "catalog" => match q["category"].as_str() {
+                None => json!({"ok": true, "categories": cats, "current": cur}),
+                Some(c) => json!({"ok": true, "current": cur, "items": kits.iter().filter(|k| k.0 == c).map(|k| json!({"name": k.1, "installed": true, "pick": k.1, "variants": [{"id": k.1, "label": format!("{:.0} MB · {}", k.2, k.3), "installed": true, "mb": k.2}]})).collect::<Vec<_>>()}),
+            },
+            _ => return None,
+        };
+        Some(a.to_string())
+    };
+    let mut view = rig::proto::S4View { kind: "live piano".into(), layer: String::new(), panel: panel.clone(), ..Default::default() };
+    rig::s4::read(&mut view, None, &mut None, true, ask);
+    let tabs = ui::s4::layout(&view).tabs;
+    let mut st = Stage::new(set.clone(), source.clone(), Position { song: 0, step: 0 });
+    for (tab, name) in tabs.iter().enumerate() {
+        let mut v = ui::sound::demo_view();
+        v.s4 = Some(view.clone());
+        let pages = panel.knob_pages(if tab == 0 { "" } else { name });
+        v.pages = pages.len();
+        v.page = 0;
+        v.knobs = pages[0]
+            .iter()
+            .map(|f| match view.params.iter().find(|p| &p.field == f) {
+                Some(p) => rig::proto::KnobView { name: p.field.clone(), display: p.display.clone(), value: p.value, ..Default::default() },
+                None => rig::proto::KnobView::default(),
+            })
+            .collect();
+        st.sound = Some(v);
+        let t = tab as i32;
+        let snap = ui::render_extra(&st, Page::Sound, move |app| app.set_s4_tab(t)).expect("render");
+        let p = out.join(format!("live-piano-{}.png", name.to_lowercase().replace(' ', "-")));
+        write_png(&snap, &p);
+        println!("{}", p.display());
+    }
+}
+
+fn sampler_shots(set: &setlist::Set, source: &Source, out: &std::path::Path) {
+    use live_sampler_dsp::params::{self, from_plain, PARAMS};
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/live-sampler/liveos-panel.json");
+    let panel = rig::panel::Panel::load(&file).expect("Live Sampler's panel file");
+    let mut values = params::defaults();
+    for &(i, plain) in params::kit_defaults("Pad", true) {
+        values[i] = from_plain(i, plain);
+    }
+    values[params::FILTER_TYPE] = from_plain(params::FILTER_TYPE, 2.0);
+    values[params::CUTOFF] = 0.62;
+    values[params::FENV_AMT] = 0.7;
+    values[params::LFO_AMOUNT] = 0.25;
+    values[params::TAPE] = 0.4;
+    // (category, name, MB, installed)
+    let kits = [
+        ("Pad", "Bowed Psaltery", 4.7, true),
+        ("Pad", "Wine Glasses", 2.1, true),
+        ("Pad", "Bowed Vibes", 2.4, false),
+        ("Mallets", "Vibraphone", 4.5, true),
+        ("Mallets", "Marimba", 1.5, false),
+        ("Organ", "Pipe Organ Soft", 10.2, false),
+        ("Winds", "Alto Recorder", 10.4, false),
+    ];
+    let ask = |q: serde_json::Value| -> Option<String> {
+        use serde_json::json;
+        let cats: Vec<serde_json::Value> = ["Pad", "Mallets", "Organ", "Winds"]
+            .iter()
+            .map(|c| {
+                let k: Vec<_> = kits.iter().filter(|k| k.0 == *c).collect();
+                json!({"name": c, "items": k.len(), "installed": k.iter().filter(|k| k.3).count()})
+            })
+            .collect();
+        let cur = json!({"": {"name": kits[0].1, "category": kits[0].0, "id": kits[0].1, "variant": "", "status": "Getting Bowed Vibes… 40%"}});
+        let item = |k: &(&str, &str, f32, bool)| {
+            let label = if k.3 { format!("{:.0} MB · VCSL (CC0)", k.2) } else { "Get · VCSL (CC0)".to_string() };
+            json!({"name": k.1, "installed": k.3, "pick": k.1, "variants": [{"id": k.1, "label": label, "installed": k.3, "mb": k.2}]})
+        };
+        let a = match q["q"].as_str()? {
+            "params" => json!({"ok": true, "params": (0..PARAMS).map(|i| params::describe(i, &values)).collect::<Vec<_>>()}),
+            "catalog" => match q["category"].as_str() {
+                None => json!({"ok": true, "categories": cats, "current": cur}),
+                Some(c) => json!({"ok": true, "current": cur, "items": kits.iter().filter(|k| k.0 == c).map(item).collect::<Vec<_>>()}),
+            },
+            _ => return None,
+        };
+        Some(a.to_string())
+    };
+    let mut view = rig::proto::S4View { kind: "live sampler".into(), layer: String::new(), panel: panel.clone(), ..Default::default() };
+    rig::s4::read(&mut view, None, &mut None, true, ask);
+    let tabs = ui::s4::layout(&view).tabs;
+    let mut st = Stage::new(set.clone(), source.clone(), Position { song: 0, step: 0 });
+    for (tab, name) in tabs.iter().enumerate() {
+        let pages = panel.knob_pages(if tab == 0 { "" } else { name });
+        for (page, knobs) in pages.iter().enumerate() {
+            let mut v = ui::sound::demo_view();
+            v.s4 = Some(view.clone());
+            v.pages = pages.len();
+            v.page = page;
+            v.knobs = knobs
+                .iter()
+                .map(|f| match view.params.iter().find(|p| &p.field == f) {
+                    Some(p) => rig::proto::KnobView { name: p.field.clone(), display: p.display.clone(), value: p.value, ..Default::default() },
+                    None => rig::proto::KnobView::default(),
+                })
+                .collect();
+            st.sound = Some(v);
+            let t = tab as i32;
+            let snap = ui::render_extra(&st, Page::Sound, move |app| app.set_s4_tab(t)).expect("render");
+            let more = if page == 0 { String::new() } else { format!("-{}", page + 1) };
+            let p = out.join(format!("live-sampler-{}{more}.png", name.to_lowercase().replace(' ', "-")));
+            write_png(&snap, &p);
+            println!("{}", p.display());
+        }
+    }
+}
+
+/// The setBfree organ's panel: its real panel file over the knobs its `.ccparams` gives the
+/// plugin (tools/lv2), answered as Live OS answers for a plain plugin (`rig::s4::plain_params`).
+/// A registration with percussion, chorus and a little drive, for the picture.
+fn organ_shots(set: &setlist::Set, source: &Source, out: &std::path::Path) {
+    let lv2 = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/lv2");
+    let panel = rig::panel::Panel::load(&lv2.join("setbfree-organ.liveos-panel.json")).expect("the organ's panel file");
+    let cc = std::fs::read_to_string(lv2.join("setbfree-organ.ccparams")).expect("the organ's .ccparams");
+    let set_to = [("Drawbar 4'", 6), ("Drawbar 2 2/3'", 4), ("Percussion", 1), ("Perc decay", 1), ("Vibrato on", 1), ("Overdrive", 1), ("Drive", 3), ("Reverb", 2)];
+    // (name, host value, display) per knob, in the plugin's order.
+    let knobs: Vec<(String, f32, String)> = cc
+        .lines()
+        .filter(|l| l.starts_with("cc="))
+        .map(|l| {
+            let word = |k: &str| l.split_whitespace().find_map(|w| w.strip_prefix(k)).unwrap_or("");
+            let name = word("name=").replace('_', " ");
+            let n = word("values=").split(',').count().max(2);
+            let labels: Vec<&str> = word("labels=").split(',').filter(|x| !x.is_empty()).collect();
+            let pos = set_to.iter().find(|(f, _)| *f == name).map_or_else(|| word("default=").parse().unwrap_or(0), |(_, p)| *p);
+            let display = labels.get(pos).map_or_else(|| pos.to_string(), |x| x.to_string());
+            (name, pos as f32 / (n - 1) as f32, display)
+        })
+        .collect();
+    let ask = |q: serde_json::Value| -> Option<String> {
+        (q["q"] == "params").then(|| rig::s4::plain_params(&panel.fields, knobs.iter().enumerate().map(|(i, k)| (i as i32, k.0.as_str(), k.1, k.2.as_str())), q["prefix"].as_str().unwrap_or("")))
+    };
+    let mut view = rig::proto::S4View { kind: panel.title.clone(), layer: String::new(), panel: panel.clone(), ..Default::default() };
+    rig::s4::read(&mut view, None, &mut None, true, ask);
+    view.playing = "Jazz 1 all".into(); // the brain shows the program here
+    let tabs = ui::s4::layout(&view).tabs;
+    let mut st = Stage::new(set.clone(), source.clone(), Position { song: 0, step: 0 });
+    for (tab, name) in tabs.iter().enumerate() {
+        let mut v = ui::sound::demo_view();
+        v.s4 = Some(view.clone());
+        let pages = panel.knob_pages(if tab == 0 { "" } else { name });
+        v.pages = pages.len();
+        v.page = 0;
+        v.knobs = pages[0]
+            .iter()
+            .map(|f| match view.params.iter().find(|p| &p.field == f) {
+                Some(p) => rig::proto::KnobView { name: p.field.clone(), display: p.display.clone(), value: p.value, ..Default::default() },
+                None => rig::proto::KnobView::default(),
+            })
+            .collect();
+        st.sound = Some(v);
+        let t = tab as i32;
+        let snap = ui::render_extra(&st, Page::Sound, move |app| app.set_s4_tab(t)).expect("render");
+        let p = out.join(format!("organ-{}.png", name.to_lowercase().replace(' ', "-")));
+        write_png(&snap, &p);
+        println!("{}", p.display());
+    }
+}
+
+fn synth_shots(set: &setlist::Set, source: &Source, out: &std::path::Path) {
+    use live_synth_dsp::presets::{values, PRESETS};
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/live-synth/liveos-panel.json");
+    let panel = rig::panel::Panel::load(&file).expect("Live Synth's panel file");
+    let preset = PRESETS.iter().position(|p| p.name == "Sync Lead").unwrap_or(0);
+    let all = values(&PRESETS[preset]);
+    let ask = |q: serde_json::Value| -> Option<String> { Some(live_synth_dsp::panel_answer(&q, &all, preset).to_string()) };
+    let mut view = rig::proto::S4View { kind: "live synth".into(), layer: String::new(), panel: panel.clone(), ..Default::default() };
+    rig::s4::read(&mut view, None, &mut None, true, ask);
+    let tabs = ui::s4::layout(&view).tabs;
+    let mut st = Stage::new(set.clone(), source.clone(), Position { song: 0, step: 0 });
+    for (tab, name) in tabs.iter().enumerate() {
+        let pages = panel.knob_pages(if tab == 0 { "" } else { name });
+        // Every Q-Link page: the second one gets "-2" on its name.
+        for (page, knobs) in pages.iter().enumerate() {
+            let mut v = ui::sound::demo_view();
+            v.s4 = Some(view.clone());
+            v.pages = pages.len();
+            v.page = page;
+            v.knobs = knobs
+                .iter()
+                .map(|f| match view.params.iter().find(|p| &p.field == f) {
+                    Some(p) => rig::proto::KnobView { name: p.field.clone(), display: p.display.clone(), value: p.value, ..Default::default() },
+                    None => rig::proto::KnobView::default(),
+                })
+                .collect();
+            st.sound = Some(v);
+            let t = tab as i32;
+            let snap = ui::render_extra(&st, Page::Sound, move |app| app.set_s4_tab(t)).expect("render");
+            let more = if page == 0 { String::new() } else { format!("-{}", page + 1) };
+            let p = out.join(format!("live-synth-{}{more}.png", name.to_lowercase().replace(' ', "-")));
+            write_png(&snap, &p);
+            println!("{}", p.display());
+        }
+    }
+}
+
+/// Get sounds: Discover with a kit coming, one queued and one heard; Keys only; My sounds asking
+/// to remove; the search keyboard.
+fn sounds_shots(set: &setlist::Set, source: &Source, out: &std::path::Path) {
+    use live_kit::library::Installed;
+    use ui::sounds::{Sounds, Tab};
+    let kits = live_kit::catalog::Catalog::parse(live_kit::library::BUILT_IN).expect("built-in catalog").kits;
+    let got = |name: &str, cat: &str, mb: u64| Installed { name: name.into(), kind: "sampler".into(), category: cat.into(), credit: String::new(), path: Default::default(), bytes: mb * 1_000_000 };
+    let base = || {
+        let mut s = Sounds { kits: kits.clone(), free: Some(41_300_000_000), ..Default::default() };
+        let names: Vec<(String, String, u64)> = kits.iter().take(9).enumerate().filter(|(i, _)| i % 3 == 1).map(|(_, k)| (k.name.clone(), k.category.clone(), k.mb as u64)).collect();
+        s.installed = names.iter().map(|(n, c, mb)| got(n, c, *mb)).collect();
+        s.installed.push(got("My Strings", "Pad", 38));
+        s
+    };
+    let st = Stage::new(set.clone(), source.clone(), Position { song: 0, step: 0 });
+    let mut shots: Vec<(&str, Sounds, bool)> = Vec::new();
+    let mut s = base();
+    s.busy = Some((kits[2].key().to_string(), 0.42));
+    s.queue.push(kits[5].key().to_string());
+    s.hearing = Some(kits[0].key().to_string());
+    s.status = format!("Getting {}…", kits[2].name);
+    shots.push(("sounds", s, false));
+    let mut s = base();
+    while s.category_label() != "Mallets" {
+        s.next_category();
+    }
+    shots.push(("sounds-mallets", s, false));
+    let mut s = base();
+    s.set_tab(Tab::Mine);
+    let first = s.cards()[0].id.clone();
+    s.remove_ask(&first);
+    shots.push(("sounds-mine", s, false));
+    let mut s = base();
+    s.set_query("organ");
+    shots.push(("sounds-search", s, true));
+    for (name, s, search) in shots {
+        let snap = ui::render_extra(&st, Page::Sound, move |app| {
+            ui::apply_sounds(app, &s);
+            app.set_sounds_open(true);
+            app.set_sounds_search_open(search);
         })
         .expect("render");
         let p = out.join(format!("{name}.png"));

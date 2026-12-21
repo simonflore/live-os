@@ -86,6 +86,7 @@ impl Brain {
         for s in (0..SLOTS).filter(|&s| m & 1 << s != 0) {
             o.render(ToRender::Silence { slot: s as u8 });
         }
+        self.keys_held &= !m; // silenced: the render loop forgets them too
     }
 
     /// A song change between gapless songs where a device the step leaves, still playing, held

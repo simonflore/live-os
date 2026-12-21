@@ -11,11 +11,12 @@ name = "liveos_launcher"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-vst2 = { path = "../../crates/vst2" }
+live-plugin = { path = "../live-plugin" }
 update = { path = "../../crates/update" }
 libc = "0.2"
 
 [dev-dependencies]
+vst2 = { path = "../../crates/vst2" }
 flate2 = "1"
 tar = { version = "0.4", default-features = false }
 sha2 = "0.10"

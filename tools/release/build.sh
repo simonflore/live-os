@@ -29,7 +29,7 @@ ROOT="$(pwd -P)"
 CARGO_HOME_DIR="$(cd "${CARGO_HOME:-$HOME/.cargo}" && pwd -P)"
 REMAP="--remap-path-prefix=$ROOT=/build/live-os --remap-path-prefix=$CARGO_HOME_DIR=/build/cargo"
 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="$REMAP" \
-cargo zigbuild --locked --release -p engine -p live -p vsthost -p supervisor -p basic-keys -p live-fx --target "$TARGET.2.34"
+cargo zigbuild --locked --release -p engine -p live -p vsthost -p supervisor -p basic-keys -p live-fx -p live-synth -p live-sampler --target "$TARGET.2.34"
 
 # The input and xkbcommon crates still pass -linput / -lxkbcommon / -ludev to the linker; every symbol
 # is defined in the binary (dlopen shims), so empty stub libraries satisfy it and --as-needed drops them.

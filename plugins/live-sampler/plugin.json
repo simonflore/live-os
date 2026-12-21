@@ -1,0 +1,15 @@
+{
+  "name": "Live Sampler",
+  "manufacturer": "Live OS",
+  "version": "0.1.0",
+  "format": "vst2",
+  "kind": "instrument",
+  "uid": "LvSm",
+  "numInputs": 0,
+  "numOutputs": 2,
+  "category": "Sampler",
+  "file64": "VST/live-sampler-arm64.so",
+  "description": "A sample synth that ships with Live OS: open sample sets streamed from disk, looped, shaped with a filter, envelopes, an LFO and a tape; more kits to get from its list.",
+  "author": "Live OS",
+  "license": "GPL-3.0-or-later"
+}

@@ -442,7 +442,7 @@ fn opts(p: &S4Param, labels: impl Iterator<Item = String>) -> Vec<Opt> {
 
 pub fn layout(v: &S4View) -> Layout {
     let mut l = Layout {
-        title: format!("{} {}", v.kind.to_uppercase(), v.layer),
+        title: format!("{} {}", v.kind.to_uppercase(), v.layer).trim_end().to_string(),
         ..Default::default()
     };
     for item in &v.panel.first.items {
@@ -527,7 +527,8 @@ fn signed(v: &S4View, field: &str) -> f32 {
 
 /// The oscillator's type, category and wave names, and its control 0..1.
 fn osc_names(v: &S4View) -> Option<(String, String, String, f32, String)> {
-    let Some(Item::Oscillator { ty, category, wave, ctrl }) = v.panel.oscillator() else { return None };
+    let (ty, category, wave, ctrl) = v.panel.osc_fields()?;
+    let (ty, category, wave, ctrl) = (ty.as_str(), category.as_str(), wave.as_str(), ctrl.as_str());
     let t = chosen(v, ty);
     let c = find(v, category).map_or(0, |p| p.plain.round().max(0.0) as usize);
     let w = find(v, wave).map_or(0, |p| p.plain.round().max(0.0) as usize);
@@ -566,7 +567,7 @@ fn registration(levels: &[f32]) -> String {
 fn draw(v: &S4View, g: &Graphic, w: f32, h: f32) -> (String, String, String, String, bool) {
     let none = String::new;
     match g {
-        Graphic::Osc => match osc_names(v) {
+        Graphic::Osc { .. } => match osc_names(v) {
             Some((t, _, _, _, _)) if t.to_lowercase().starts_with("sample") => {
                 // A sample has no shape to draw from its settings: the middle line only.
                 (format!("M0 {:.1} L{w:.1} {:.1}", h / 2.0, h / 2.0), none(), none(), none(), false)
@@ -577,9 +578,10 @@ fn draw(v: &S4View, g: &Graphic, w: f32, h: f32) -> (String, String, String, Str
             }
             None => (none(), none(), none(), none(), true),
         },
-        Graphic::Env { attack, decay, release, amount, .. } => {
+        Graphic::Env { attack, decay, release, amount, sustain, .. } => {
             let amt = amount.as_ref().map_or(1.0, |a| signed(v, a));
-            let (l, f, m) = s4draw::env(val(v, attack), val(v, decay), val(v, release), amt, amount.is_some(), w, h);
+            let s = sustain.as_ref().map_or(0.0, |s| val(v, s));
+            let (l, f, m) = s4draw::env_adsr(val(v, attack), val(v, decay), s, val(v, release), amt, amount.is_some(), w, h);
             (l, f, none(), m, amt.abs() < 0.01)
         }
         Graphic::Filter { on, kind, cutoff, resonance, env } => {
@@ -635,7 +637,11 @@ fn draw(v: &S4View, g: &Graphic, w: f32, h: f32) -> (String, String, String, Str
             let (l, tone, f) = s4draw::perc(lit, is_on(v, third), is_on(v, fast), is_on(v, soft), w, h);
             (l, f, tone, none(), !lit)
         }
-        Graphic::List => (s4draw::grand(w, h), none(), none(), none(), false),
+        Graphic::List { look } if look.as_deref() == Some("keys") => {
+            let (l, f) = s4draw::keyboard([true; 4], w, h);
+            (l, f, none(), none(), false)
+        }
+        Graphic::List { .. } => (s4draw::grand(w, h), none(), none(), none(), false),
         Graphic::Touch { touch, .. } => {
             let (l, g) = s4draw::touch(&chosen(v, touch), w, h);
             (l, none(), g, none(), false)
@@ -655,6 +661,21 @@ fn draw(v: &S4View, g: &Graphic, w: f32, h: f32) -> (String, String, String, Str
             let (l, g) = s4draw::comp(n, w, h);
             (l, none(), g, none(), n == 0)
         }
+        Graphic::Level { level, .. } => {
+            let x = val(v, level);
+            let (l, f) = s4draw::level(x, w, h);
+            (l, f, none(), none(), x < 0.01)
+        }
+        Graphic::Drive { amount, on } => {
+            let lit = on.as_ref().is_none_or(|o| is_on(v, o));
+            let (l, g) = s4draw::drive(val(v, amount), lit, w, h);
+            (l, none(), g, none(), !lit)
+        }
+        Graphic::Reverb { amount } => {
+            let x = val(v, amount);
+            let (l, f, g) = s4draw::reverb(x, w, h);
+            (l, f, g, none(), x < 0.01)
+        }
         Graphic::Rotary { speed, mic, .. } => {
             let sp = chosen(v, speed);
             let close = mic.as_ref().is_some_and(|m| chosen(v, m).to_lowercase().starts_with("close"));
@@ -667,7 +688,7 @@ fn draw(v: &S4View, g: &Graphic, w: f32, h: f32) -> (String, String, String, Str
 /// A tile's one line: what the section is set to now.
 fn tile_value(v: &S4View, g: &Graphic) -> String {
     match g {
-        Graphic::Osc => match osc_names(v) {
+        Graphic::Osc { .. } => match osc_names(v) {
             Some((t, ..)) if t.to_lowercase().starts_with("sample") => {
                 if v.playing.is_empty() { "Samples".into() } else { v.playing.clone() }
             }
@@ -718,7 +739,7 @@ fn tile_value(v: &S4View, g: &Graphic) -> String {
                 p.join(" · ")
             }
         }
-        Graphic::List => if v.playing.is_empty() { "Pick a sound".into() } else { v.playing.clone() },
+        Graphic::List { .. } => if v.playing.is_empty() { "Pick a sound".into() } else { v.playing.clone() },
         Graphic::Touch { touch, octave } => match octave {
             Some(o) => format!("{} · Oct {}", chosen(v, touch), chosen(v, o)),
             None => chosen(v, touch),
@@ -742,6 +763,12 @@ fn tile_value(v: &S4View, g: &Graphic) -> String {
             let c = chosen(v, amount);
             if c.eq_ignore_ascii_case("off") { "Off".into() } else { format!("Comp {c}") }
         }
+        Graphic::Level { level, .. } => disp(v, level),
+        Graphic::Drive { amount, on } => match on {
+            Some(o) if !is_on(v, o) => "Off".into(),
+            _ => format!("Drive {}", disp(v, amount)),
+        },
+        Graphic::Reverb { amount } => if val(v, amount) < 0.01 { "Dry".into() } else { format!("Reverb {}", disp(v, amount)) },
         Graphic::Rotary { speed, drive, .. } => match drive {
             Some(d) => format!("{} · Drive {}", chosen(v, speed), disp(v, d)),
             None => chosen(v, speed),
@@ -815,7 +842,7 @@ fn flow(v: &S4View, l: &mut Layout) {
 /// A tab's section: its display and the buttons its items make (numbers are on the Q-Links row).
 fn section(v: &S4View, t: &rig::panel::Tab, tab: i32) -> Section {
     let kind = match &t.graphic {
-        Some(Graphic::Osc) => "osc",
+        Some(Graphic::Osc { .. }) => "osc",
         Some(Graphic::Env { .. }) => "env",
         Some(Graphic::Filter { .. }) => "filter",
         Some(Graphic::Lfo { .. }) => "lfo",
@@ -827,17 +854,22 @@ fn section(v: &S4View, t: &rig::panel::Tab, tab: i32) -> Section {
         Some(Graphic::Vibrato { .. }) => "vibrato",
         Some(Graphic::Perc { .. }) => "perc",
         Some(Graphic::Rotary { .. }) => "rotary",
-        Some(Graphic::List) => "list",
+        Some(Graphic::List { .. }) => "list",
         Some(Graphic::Touch { .. }) => "touch",
         Some(Graphic::Release { .. }) => "release",
         Some(Graphic::Eq { .. }) => "eq",
         Some(Graphic::Comp { .. }) => "comp",
+        Some(Graphic::Level { .. }) => "level",
+        Some(Graphic::Drive { .. }) => "drive",
+        Some(Graphic::Reverb { .. }) => "reverb",
         None => "",
     };
     // Buttons: what the items make, but the oscillator's own (its picker) and the numbers. A
     // switch or a choice of a few the Q-Links row already shows as keys is not shown twice.
     let mut groups = Vec::new();
-    if kind != "osc" {
+    // A panel with an oscillator picker shows the type, category and wave there; one without
+    // shows them as keys here.
+    if kind != "osc" || v.panel.oscillator().is_none() {
         let pages = v.panel.knob_pages(if tab == 0 { "" } else { &t.name });
         let on_row = |f: &str| {
             pages.len() == 1
@@ -859,7 +891,7 @@ fn section(v: &S4View, t: &rig::panel::Tab, tab: i32) -> Section {
     let (w, h) = match kind {
         // FM: the wave shorter, the operators under it.
         "osc" if fm => (OSC_W, OSC_H),
-        "osc" => (OSC_W, DRAW_H),
+        "osc" if v.panel.oscillator().is_some() => (OSC_W, DRAW_H),
         "drawbars" => (REG_W, REG_H),
         // No keys left beside it: the display takes the whole width.
         _ if groups.is_empty() => (WIDE_W, DRAW_H),
@@ -868,7 +900,7 @@ fn section(v: &S4View, t: &rig::panel::Tab, tab: i32) -> Section {
     let (line, fill, ghost, marker, dim) = t.graphic.as_ref().map_or_else(Default::default, |g| draw(v, g, w, h));
     let mut s = Section { tab, kind: kind.into(), title: t.name.clone(), line, fill, ghost, marker, dim, groups, ..Default::default() };
     match &t.graphic {
-        Some(Graphic::Osc) => {
+        Some(Graphic::Osc { .. }) => {
             if let Some((ty, c, wv, _, hint)) = osc_names(v) {
                 if ty.to_lowercase().starts_with("fm") {
                     let (ops, wires) = s4draw::fm_diagram(&c, &wv, OSC_W, OPS_H);
@@ -891,8 +923,11 @@ fn section(v: &S4View, t: &rig::panel::Tab, tab: i32) -> Section {
                 _ => format!("Resonance {}", disp(v, resonance)),
             };
         }
-        Some(Graphic::Env { attack, decay, release, amount, dest }) => {
-            s.note = format!("A {}   D {}   R {}", disp(v, attack), disp(v, decay), disp(v, release));
+        Some(Graphic::Env { attack, decay, release, amount, dest, sustain }) => {
+            s.note = match sustain {
+                Some(su) => format!("A {}   D {}   S {}   R {}", disp(v, attack), disp(v, decay), disp(v, su), disp(v, release)),
+                None => format!("A {}   D {}   R {}", disp(v, attack), disp(v, decay), disp(v, release)),
+            };
             if let Some(a) = amount {
                 s.note.push_str(&format!("   ·   amount {}", disp(v, a)));
             }
@@ -906,7 +941,8 @@ fn section(v: &S4View, t: &rig::panel::Tab, tab: i32) -> Section {
         }
         Some(Graphic::Pitch { mode, glide, vibrato, vib_delay, .. }) => {
             let vib = chosen(v, vibrato);
-            s.note = format!("{} · glide {} · vibrato {} after {}", chosen(v, mode), disp(v, glide), vib, disp(v, vib_delay));
+            let after = if find(v, vib_delay).is_some() { format!(" after {}", disp(v, vib_delay)) } else { String::new() };
+            s.note = format!("{} · glide {} · vibrato {}{after}", chosen(v, mode), disp(v, glide), vib);
             if !s.ghost.is_empty() {
                 s.note.push_str(" (faint: by wheel or aftertouch)");
             }
@@ -965,7 +1001,7 @@ fn section(v: &S4View, t: &rig::panel::Tab, tab: i32) -> Section {
                 "Off".into()
             };
         }
-        Some(Graphic::List) => {
+        Some(Graphic::List { .. }) => {
             s.title = v.playing.clone();
             s.line.clear();
         }
@@ -996,6 +1032,20 @@ fn section(v: &S4View, t: &rig::panel::Tab, tab: i32) -> Section {
                 s.marks.push(Mark { x: (f / 20.0).log10() / 3.0 * w, y: h - 18.0, text: text.into() });
             }
             s.note = format!("{}: a sketch of the tone it shapes, not a measurement", chosen(v, timbre));
+        }
+        Some(Graphic::Level { level, note }) => {
+            s.marks.push(Mark { x: 4.0, y: 2.0, text: disp(v, level) });
+            s.note = note.clone().unwrap_or_else(|| "The level this sound leaves at, before the mixer".into());
+        }
+        Some(Graphic::Drive { amount, on }) => {
+            s.note = match on {
+                Some(o) if !is_on(v, o) => "Off: the clean wave passes as it is".into(),
+                _ => format!("Drive {} · a sine through it, the faint one clean", disp(v, amount)),
+            };
+        }
+        Some(Graphic::Reverb { amount }) => {
+            s.marks.push(Mark { x: w * 0.2 + 6.0, y: 4.0, text: "KEY UP".into() });
+            s.note = format!("Reverb {} · a note held, then the room ringing on (a sketch)", disp(v, amount));
         }
         Some(Graphic::Comp { amount }) => {
             s.marks.push(Mark { x: 4.0, y: 2.0, text: "OUT".into() });

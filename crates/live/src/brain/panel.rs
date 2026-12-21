@@ -12,6 +12,15 @@ impl Brain {
         Some((folder, skin))
     }
 
+    /// The plugin has a panel of its own: a device, or a plugin with a panel file in its folder.
+    pub(super) fn has_own_panel(&self, plugin: &str) -> bool {
+        if self.devtab.kind(plugin).is_some() {
+            return true;
+        }
+        let file = self.host_of(plugin).0.join(rig::panel::PANEL_FILE);
+        *self.panel_seen.borrow_mut().entry(file.clone()).or_insert_with(|| file.is_file())
+    }
+
     pub(super) fn has_skin(&self, plugin: &str) -> bool {
         let folder = self.host_of(plugin).0;
         if let Some(s) = self.skins.get(&folder) {
@@ -51,11 +60,11 @@ impl Brain {
         self.changed = true;
     }
 
-    /// A device's own panel for the sound in `slot`, when its plugin answers queries and the
-    /// device has a panel file (`rig::panel`).
+    /// The own panel for the sound in `slot`, when its plugin answers queries and has a panel
+    /// file (`rig::panel`): a device's, or one in the plugin's folder.
     pub(super) fn open_s4(&mut self, slot: usize, h: &mut dyn Hosts) -> Option<devpanel::S4Panel> {
         let plugin = self.sel_plugin()?;
-        if self.on_chain() || self.devtab.kind(&plugin).is_none() {
+        if self.on_chain() || !self.has_own_panel(&plugin) {
             return None;
         }
         let root = self.paths.sounds.parent().unwrap_or(Path::new(".")).to_path_buf();
@@ -66,18 +75,26 @@ impl Brain {
                 return None;
             }
         };
-        let (kind, layer) = match h.call(slot, Req::Query { q: r#"{"q":"hello"}"#.into() })? {
-            Resp::Answer { json } => devpanel::hello(&json)?,
-            _ => return None,
+        let hello = match h.call(slot, Req::Query { q: r#"{"q":"hello"}"#.into() }) {
+            Some(Resp::Answer { json }) => devpanel::hello(&json),
+            _ => None,
+        };
+        let plain = hello.is_none();
+        let (kind, layer) = match hello {
+            Some(kl) => kl,
+            // A plain plugin: its panel file says what its parameters are, and its title.
+            None if !panel.fields.is_empty() => (if panel.title.is_empty() { plugin.clone() } else { panel.title.clone() }, String::new()),
+            None => return None,
         };
         // The sound's own layer, from its state: a device plays the layer its sound asks for.
-        let layer = self
-            .sel_layer()
+        let layer = Some(())
+            .filter(|_| !plain)
+            .and_then(|_| self.sel_layer())
             .and_then(|l| l.state.chunk.as_ref().map(|c| String::from_utf8_lossy(c).into_owned()))
             .and_then(|t| t.lines().find_map(|l| l.strip_prefix("layer=").map(|x| x.trim().to_string())))
             .filter(|l| !l.is_empty())
             .unwrap_or(layer);
-        Some(devpanel::S4Panel { slot, view: rig::proto::S4View { kind, layer, panel, ..Default::default() }, cat_pick: None, osc: None, tab: String::new(), ticks: [0; 4] })
+        Some(devpanel::S4Panel { slot, view: rig::proto::S4View { kind, layer, panel, ..Default::default() }, cat_pick: None, osc: None, tab: String::new(), ticks: [0; 4], plain })
     }
 
     pub(super) fn ask(h: &mut dyn Hosts, s: usize, q: serde_json::Value) -> Option<String> {
@@ -85,6 +102,18 @@ impl Brain {
             Resp::Answer { json } => Some(json),
             _ => None,
         }
+    }
+
+    /// Answers a panel question for a plain plugin, which answers none itself: `params` from its
+    /// parameter list and the panel file's `fields`; nothing else (it has no lists to pick from).
+    fn ask_plain(h: &mut dyn Hosts, s: usize, fields: &std::collections::BTreeMap<String, rig::panel::Field>, q: &serde_json::Value) -> Option<String> {
+        if q["q"] != "params" {
+            return None;
+        }
+        let Some(Resp::Info { num_params, .. }) = h.call(s, Req::Info) else { return None };
+        let Some(Resp::Params { params }) = h.call(s, Req::Params { first: 0, count: num_params }) else { return None };
+        let list = params.iter().map(|p| (p.index, p.name.as_str(), p.value, p.display.as_str()));
+        Some(rig::s4::plain_params(fields, list, q["prefix"].as_str().unwrap_or("")))
     }
 
     /// Reads a native panel's parameters and lists, and sets its Q-Links; false when it closed.
@@ -105,7 +134,16 @@ impl Brain {
         }
         let cat_pick = p.cat_pick;
         let with_list = !std::mem::take(&mut self.s4_params_only);
-        devpanel::read(&mut p.view, cat_pick, &mut p.osc, with_list, |q| Self::ask(h, s, q));
+        if p.plain {
+            let fields = p.view.panel.fields.clone();
+            devpanel::read(&mut p.view, cat_pick, &mut p.osc, with_list, |q| Self::ask_plain(h, s, &fields, &q));
+            // What it plays: its program (an organ's registration), the way a device names its sound.
+            if let Some(Resp::Info { program_name, .. }) = h.call(s, Req::Info) {
+                p.view.playing = program_name;
+            }
+        } else {
+            devpanel::read(&mut p.view, cat_pick, &mut p.osc, with_list, |q| Self::ask(h, s, q));
+        }
         // The Q-Links: the tab's page of four (kept across refreshes, back to the first on a
         // new panel or tab).
         let pages = p.view.panel.knob_pages(&p.tab);

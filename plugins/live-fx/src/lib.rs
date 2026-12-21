@@ -14,14 +14,9 @@ pub mod dsp;
 pub mod types;
 pub mod units;
 
-use std::cell::UnsafeCell;
-use std::os::raw::c_void;
-use std::ptr;
-use std::sync::atomic::{AtomicU32, Ordering};
-
+use live_plugin::{export, Block, Host, Info, Params, Plugin};
 use types::{type_of, Algo, TYPES};
 use units::{Ctx, Unit};
-use vst2::abi::{flags, opcodes::*, time_flags, AEffect, HostCallback, VstIntPtr, VstTimeInfo, MAGIC};
 
 /// Units in the rack, and parameters per unit (Type and six knobs).
 pub const UNITS: usize = 8;
@@ -104,198 +99,56 @@ impl Rack {
     }
 }
 
-struct AudioState {
-    rack: Rack,
+pub struct LiveFx {
+    params: Params<PARAMS>,
 }
 
-#[repr(C)]
-struct Instance {
-    effect: AEffect, // first, so *mut AEffect == *mut Instance
-    host: HostCallback,
-    /// Shared parameter values (f32 bits), lock-free so control and audio threads never alias.
-    params: [AtomicU32; PARAMS],
-    sample_rate: AtomicU32,
-    /// Audio-thread-only state.
-    audio: UnsafeCell<AudioState>,
-}
+impl Plugin for LiveFx {
+    const INFO: Info = Info { name: "Live FX", id: *b"LvFx", params: PARAMS, name_len: MAX_TEXT, display_len: MAX_TEXT, ..Info::EFFECT };
+    type Audio = Rack;
 
-impl Instance {
-    fn load(&self, i: usize) -> f32 {
-        f32::from_bits(self.params[i].load(Ordering::Relaxed))
+    fn new(_host: Host) -> (Self, Rack) {
+        (LiveFx { params: Params::new(defaults()) }, Rack::new(48_000.0))
     }
-    fn load_all(&self) -> [f32; PARAMS] {
-        std::array::from_fn(|i| self.load(i))
-    }
-    fn store(&self, i: usize, v: f32) {
-        if i < PARAMS && v.is_finite() {
-            self.params[i].store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
-        }
-    }
-    /// The host's tempo, if it says.
-    unsafe fn tempo(&self) -> Option<f32> {
-        let e = &self.effect as *const AEffect as *mut AEffect;
-        let p = (self.host)(e, AM_GET_TIME, 0, time_flags::TEMPO_VALID as VstIntPtr, ptr::null_mut(), 0.0) as *const VstTimeInfo;
-        if p.is_null() {
-            return None;
-        }
-        let t = &*p;
-        (t.flags & time_flags::TEMPO_VALID != 0 && t.tempo.is_finite() && t.tempo > 0.0).then_some(t.tempo as f32)
-    }
-}
 
-unsafe fn inst<'a>(e: *mut AEffect) -> Option<&'a Instance> {
-    if e.is_null() {
-        None
-    } else {
-        Some(&*(e as *const Instance))
+    fn param(&self, i: usize) -> f32 {
+        self.params.get(i)
     }
-}
 
-/// The plugin's entry point.
-///
-/// # Safety
-/// Called by a VST2 host, which owns the returned effect until `effClose`.
-#[no_mangle]
-pub unsafe extern "C" fn VSTPluginMain(host: HostCallback) -> *mut AEffect {
-    let start = defaults();
-    let rate = 48_000.0f32;
-    let inst = Box::new(Instance {
-        effect: AEffect {
-            magic: MAGIC,
-            dispatcher: Some(dispatcher),
-            process: None,
-            setParameter: Some(set_parameter),
-            getParameter: Some(get_parameter),
-            numPrograms: 1,
-            numParams: PARAMS as i32,
-            numInputs: 2,
-            numOutputs: 2,
-            flags: flags::CAN_REPLACING,
-            resvd1: 0,
-            resvd2: 0,
-            initialDelay: 0,
-            realQualities: 0,
-            offQualities: 0,
-            ioRatio: 1.0,
-            object: ptr::null_mut(),
-            user: ptr::null_mut(),
-            uniqueID: i32::from_be_bytes(*b"LvFx"),
-            version: 100,
-            processReplacing: Some(process_replacing),
-            processDoubleReplacing: None,
-            future: [0; 56],
-        },
-        host,
-        params: std::array::from_fn(|i| AtomicU32::new(start[i].to_bits())),
-        sample_rate: AtomicU32::new(rate.to_bits()),
-        audio: UnsafeCell::new(AudioState { rack: Rack::new(rate) }),
-    });
-    let p = Box::into_raw(inst);
-    (*p).effect.object = p as *mut c_void;
-    p as *mut AEffect
-}
+    fn set_param(&self, i: usize, v: f32) {
+        self.params.set(i, v);
+    }
 
-unsafe fn put_str(p: *mut c_void, s: &str, cap: usize) {
-    if p.is_null() || cap == 0 {
-        return;
+    fn param_name(&self, i: usize) -> String {
+        param_name(&self.params.all(), i)
     }
-    let n = s.len().min(cap - 1);
-    ptr::copy_nonoverlapping(s.as_ptr(), p as *mut u8, n);
-    *(p as *mut u8).add(n) = 0;
-}
 
-unsafe extern "C" fn dispatcher(e: *mut AEffect, op: i32, idx: i32, _v: VstIntPtr, p: *mut c_void, opt: f32) -> VstIntPtr {
-    if e.is_null() {
-        return 0;
+    fn param_display(&self, i: usize) -> String {
+        param_display(&self.params.all(), i)
     }
-    if op == EFF_CLOSE {
-        drop(Box::from_raw(e as *mut Instance));
-        return 1;
+
+    /// The rack is built again for the rate (its pools are sized by it).
+    fn set_rate(&self, rack: &mut Rack, rate: f32) {
+        if rack.rate != rate {
+            *rack = Rack::new(rate);
+        }
     }
-    let Some(me) = inst(e) else { return 0 };
-    let idx = usize::try_from(idx).ok().filter(|&i| i < PARAMS);
-    match op {
-        EFF_SET_SAMPLE_RATE => {
-            // Hosts set the rate while the plugin is suspended, before any audio: the rack is
-            // built again for it (its pools are sized by the rate).
-            if opt.is_finite() && opt > 0.0 && f32::from_bits(me.sample_rate.load(Ordering::Relaxed)) != opt {
-                me.sample_rate.store(opt.to_bits(), Ordering::Relaxed);
-                (*me.audio.get()).rack = Rack::new(opt);
-            }
-            0
-        }
-        EFF_GET_PROGRAM => 0,
-        EFF_GET_PROGRAM_NAME | EFF_GET_PROGRAM_NAME_INDEXED if !p.is_null() => {
-            put_str(p, "Live FX", vst2::abi::MAX_PROG_NAME_LEN);
-            1
-        }
-        EFF_GET_PARAM_NAME if !p.is_null() => {
-            put_str(p, &idx.map(|i| param_name(&me.load_all(), i)).unwrap_or_default(), vst2::abi::MAX_PARAM_STR_LEN);
-            1
-        }
-        EFF_GET_PARAM_LABEL if !p.is_null() => {
-            put_str(p, "", 8);
-            1
-        }
-        EFF_GET_PARAM_DISPLAY if !p.is_null() => {
-            put_str(p, &idx.map(|i| param_display(&me.load_all(), i)).unwrap_or_default(), vst2::abi::MAX_PARAM_STR_LEN);
-            1
-        }
-        EFF_GET_EFFECT_NAME | EFF_GET_PRODUCT_STRING if !p.is_null() => {
-            put_str(p, "Live FX", vst2::abi::MAX_EFFECT_NAME_LEN);
-            1
-        }
-        EFF_GET_VENDOR_STRING if !p.is_null() => {
-            put_str(p, "Live OS", vst2::abi::MAX_VENDOR_STR_LEN);
-            1
-        }
-        EFF_GET_VENDOR_VERSION => 100,
-        EFF_GET_PLUG_CATEGORY => 1, // kPlugCategEffect
-        EFF_CAN_BE_AUTOMATED => 1,
-        EFF_GET_VST_VERSION => 2400,
-        // A reverb's tail, at most: the longest cathedral.
-        EFF_GET_TAIL_SIZE => (f32::from_bits(me.sample_rate.load(Ordering::Relaxed)) * 12.0) as VstIntPtr,
-        _ => 0,
+
+    /// A reverb's tail, at most: the longest cathedral.
+    fn tail(&self, rate: f32) -> usize {
+        (rate * 12.0) as usize
+    }
+
+    fn process(&self, rack: &mut Rack, block: &Block, l: &mut [f32], r: &mut [f32]) {
+        let bpm = block.host.tempo().unwrap_or(120.0);
+        rack.process(&self.params.all(), bpm, l, r);
     }
 }
 
-unsafe extern "C" fn set_parameter(e: *mut AEffect, i: i32, v: f32) {
-    let Some(me) = inst(e) else { return };
-    if let Ok(i) = usize::try_from(i) {
-        me.store(i, v);
-    }
-}
+/// The longest name and value text written.
+const MAX_TEXT: usize = live_plugin::vst2::abi::MAX_PARAM_STR_LEN;
 
-unsafe extern "C" fn get_parameter(e: *mut AEffect, i: i32) -> f32 {
-    let Some(me) = inst(e) else { return 0.0 };
-    usize::try_from(i).ok().filter(|&i| i < PARAMS).map(|i| me.load(i)).unwrap_or(0.0)
-}
-
-unsafe extern "C" fn process_replacing(e: *mut AEffect, input: *mut *mut f32, out: *mut *mut f32, frames: i32) {
-    let Some(me) = inst(e) else { return };
-    if out.is_null() || frames <= 0 {
-        return;
-    }
-    let (out_l, out_r) = (*out, *out.add(1));
-    if out_l.is_null() || out_r.is_null() {
-        return;
-    }
-    let n = frames as usize;
-    // The input to the output first (they may be the same buffers), then the rack in place.
-    let (in_l, in_r) = if input.is_null() { (ptr::null_mut(), ptr::null_mut()) } else { (*input, *input.add(1)) };
-    for (src, dst) in [(in_l, out_l), (in_r, out_r)] {
-        if src.is_null() {
-            ptr::write_bytes(dst, 0, n);
-        } else if src != dst {
-            ptr::copy(src, dst, n);
-        }
-    }
-    let l = std::slice::from_raw_parts_mut(out_l, n);
-    let r = std::slice::from_raw_parts_mut(out_r, n);
-    let bpm = me.tempo().unwrap_or(120.0);
-    let audio = &mut *me.audio.get();
-    audio.rack.process(&me.load_all(), bpm, l, r);
-}
+export!(LiveFx);
 
 #[cfg(test)]
 mod tests;

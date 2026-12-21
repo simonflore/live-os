@@ -188,7 +188,7 @@ impl Launcher {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        live_plugin::lock(&self.state)
     }
 
     pub fn screen(&self) -> Screen {
@@ -251,11 +251,11 @@ impl Launcher {
     /// Where AUTOSTART puts the start hook. Without it (a build run outside the plugin folder),
     /// AUTOSTART only sets the flag, which the Live OS tile reads.
     pub fn set_power_on(&self, p: PowerOn) {
-        *self.power_on.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
+        *live_plugin::lock(&self.power_on) = Some(p);
     }
 
     fn power_on(&self) -> Option<PowerOn> {
-        self.power_on.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        live_plugin::lock(&self.power_on).clone()
     }
 
     /// Turns Start at power-on on or off.

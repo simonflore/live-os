@@ -308,6 +308,19 @@ pub enum Ask {
         #[serde(default)]
         reset: bool,
     },
+    /// Level match (docs/set-levelling.md): every song of the set with what was measured of it,
+    /// the set's middle and each song's level (as `proto::LevelsView`).
+    Levels,
+    /// Level match: `match` proposes levels toward the set's middle (they play at once), `save`
+    /// keeps the proposals, `revert` drops them, `nudge` moves `song_id`'s level by `db`,
+    /// `forget` drops what was measured of `song_id`.
+    LevelMatch {
+        action: String,
+        #[serde(default)]
+        song_id: Option<String>,
+        #[serde(default)]
+        db: Option<f32>,
+    },
     // Editing.
     /// on: the current step lends itself empty as a scratch step for building sounds: nothing
     /// on it is ever written to the song. off: the step comes back as it was. Ours (2026-12-12).
@@ -536,7 +549,7 @@ fn ms() -> u32 {
 impl Ask {
     /// It changes something (refused by a read-only client).
     pub fn writes(&self) -> bool {
-        !matches!(self, Ask::Status | Ask::Set | Ask::Step { .. } | Ask::Params { .. } | Ask::Presets { .. } | Ask::Plugins | Ask::FxTypes | Ask::Library { .. } | Ask::Preset { .. } | Ask::ArpPatterns | Ask::Midi | Ask::DeviceSounds { .. } | Ask::Meters { .. } | Ask::PartFiles | Ask::SampleList)
+        !matches!(self, Ask::Status | Ask::Set | Ask::Step { .. } | Ask::Params { .. } | Ask::Presets { .. } | Ask::Plugins | Ask::FxTypes | Ask::Library { .. } | Ask::Preset { .. } | Ask::ArpPatterns | Ask::Midi | Ask::DeviceSounds { .. } | Ask::Meters { .. } | Ask::PartFiles | Ask::SampleList | Ask::Levels)
     }
 }
 

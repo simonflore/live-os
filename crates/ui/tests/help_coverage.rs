@@ -121,6 +121,7 @@ fn every_window_over_a_page_has_help() {
         ("help-open", "help itself"),
         ("store-detail-open", "a card inside Get plugins, which has its own help"),
         ("store-search-open", "the search keyboard inside Get plugins, which has its own help"),
+        ("sounds-search-open", "the search keyboard inside Get sounds, which has its own help"),
         ("play-open", "a sound row opened on Play, explained by the Play help"),
     ];
     let app = read("ui/app.slint");

@@ -11,7 +11,7 @@ lead: Every MPC button, knob and pedal in Live OS, by what you want to do. With 
 [NEXT SEQ] | The setlist. Tap a song to go there.
 [SHIFT] + [NEXT SEQ] | Jam: a blank song right after this one, with the sounds you play.
 [TC ON/OFF] | Scene I or II of this step (lit on II).
-[NOTE REPEAT] | Every organ's rotary speaker, slow or fast.
+[NOTE REPEAT] | Every rotary speaker (organs, Leslie effects), slow or fast.
 [FOOTSWITCH] | Tap: next step. Hold 0.7 s: back a step.
 [PEDAL] | A pedal learned in Settings: next step (held 0.7 s: next song), rotary or scene.
 

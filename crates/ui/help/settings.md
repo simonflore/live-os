@@ -22,6 +22,10 @@ Nothing leaves above -1 dBFS. On, it shows how hard it works.
 area: 332 442 296 76
 Makes the main out louder with the volume knob at max: Off, +6 dB, +12 dB and back. It comes after the sounds and FX and before the EQ and limiter, so with the limiter on nothing leaves above -1 dBFS; the loudest sounds get squeezed instead. Many plugins play 6-9 dB under full scale.
 
+## Level match
+area: 24 542 604 76
+Opens Level match: one level per song, so the set sounds even from song to song. It says how many songs were measured so far, and lights amber while proposed levels wait to be saved.
+
 ## More settings
 area: 690 192 566 500
 Each row says what its page holds now. [Pedals]: learn footswitches and the expression pedal. [Audio]: line in, audio in default, master EQ. [MIDI devices] opens the Rig page. [Features]: scenes, sequencer, chords, tempo follow, MIDI clock. [System]: Wi-Fi, updates, feedback, setups, the shortcut guide and the help key. A row lit amber needs a look.

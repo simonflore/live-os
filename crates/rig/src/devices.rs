@@ -130,9 +130,14 @@ impl DeviceTable {
     }
 
     /// The own panel of device `name`: its `panel` file (from `root`), else the panel file in
-    /// the folder it runs from. None when it has neither; an error when the file does not read.
+    /// the folder it runs from; of another plugin, the panel file in its folder. None when there
+    /// is none; an error when the file does not read.
     pub fn panel(&self, root: &Path, plugins: &Path, name: &str) -> Option<Result<crate::panel::Panel, String>> {
-        let d = self.device(name)?;
+        let Some(d) = self.device(name) else {
+            // Any other plugin: its own panel file, if its folder has one.
+            let path = plugins.join(name).join(crate::panel::PANEL_FILE);
+            return path.is_file().then(|| crate::panel::Panel::load(&path));
+        };
         let path = match &d.panel {
             Some(p) => root.join(p),
             None => self.host(plugins, name).0.join(crate::panel::PANEL_FILE),

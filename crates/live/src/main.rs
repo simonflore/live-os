@@ -451,6 +451,10 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
     let (mut usb_l, mut usb_r) = (vec![0.0f32; block], vec![0.0f32; block]);
     let mut limiter = engine::limiter::Limiter::new(SAMPLE_RATE as f32);
     let mut boost = engine::volume::Boost::new();
+    // Level match: the song's level, and the meter just before it (`engine::loudness`).
+    let mut song_level = engine::volume::SongLevel::new();
+    let mut loud = engine::loudness::HopMeter::new(SAMPLE_RATE as f32);
+    let mut loud_lost = false;
     let mut eq = engine::eq::Eq::new(SAMPLE_RATE as f32);
     // The FX units, their returns (gains) and the buffers their wet sound is built in.
     let mut reverb = engine::reverb::Reverb::new(SAMPLE_RATE as f32);
@@ -699,6 +703,7 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
                 ToRender::LineDirect(on) => line_direct = on,
                 ToRender::Limiter(on) => limiter.on = on,
                 ToRender::Boost(db) => boost.set_db(db),
+                ToRender::SongLevel(db) => song_level.set_db(db),
                 ToRender::Eq(db) => eq.set(db),
                 ToRender::Fx { reverb_gain: rg, reverb_decay, delay_gain: dg, delay_ms, delay_feedback } => {
                     reverb.set(reverb_decay);
@@ -1143,20 +1148,6 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
             meters.missed[i].store(engine.missed(i), Ordering::Relaxed);
             meters.missed_heard[i].store(engine.missed_heard(i), Ordering::Relaxed);
         }
-        // The line in (a keyboard or any source), at its level and the master volume, unless the step gives it
-        // only to a sound that takes it (a vocoder: its mic is not heard dry).
-        let mut usb_line_gain = 0.0f32;
-        if let Some(peak) = line_peak {
-            if line_direct {
-                let g = line_gain * engine.volume();
-                usb_line_gain = g;
-                for f in 0..block {
-                    l[f] += line_l[f] * g;
-                    r[f] += line_r[f] * g;
-                }
-            }
-            Meters::hold(&meters.line, peak);
-        }
         // The FX units: what the sounds sent, back in as reverb and echoes.
         // Each return is metered as what it added to the mix.
         {
@@ -1197,6 +1188,31 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
                 dly_r[f] = r[f] - dry_r[f];
             }
         }
+        // Level match: the sounds, the pads and their FX are measured, then take the song's level.
+        // The line in is neither (an outside keyboard keeps the level set on it), so it joins
+        // after; no FX unit takes it, so where it joins changes nothing else. A hop the brain had
+        // no room for marks the next one as not to be counted, so no block joins hops apart.
+        loud.process(&l, &r, engine.volume(), |mut hop| {
+            if loud_lost {
+                hop.ms = f32::NAN;
+            }
+            loud_lost = !meters.loud.push(hop);
+        });
+        song_level.process(&mut l, &mut r);
+        // The line in (a keyboard or any source), at its level and the master volume, unless the step gives it
+        // only to a sound that takes it (a vocoder: its mic is not heard dry).
+        let mut usb_line_gain = 0.0f32;
+        if let Some(peak) = line_peak {
+            if line_direct {
+                let g = line_gain * engine.volume();
+                usb_line_gain = g;
+                for f in 0..block {
+                    l[f] += line_l[f] * g;
+                    r[f] += line_r[f] * g;
+                }
+            }
+            Meters::hold(&meters.line, peak);
+        }
         // The output boost (Settings), before the meter so MIX shows what the limiter gets.
         boost.process(&mut l, &mut r);
         let mut peak = 0.0f32;
@@ -1230,11 +1246,13 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
         let xr = playback.as_ref().map_or(0, |p| p.xruns()) + capture.as_ref().map_or(0, |c| c.xruns());
         meters.xruns.store(xr, Ordering::Relaxed);
         if usb_out.is_open() {
-            // The FX returns are after the master volume already; the sounds get it here.
-            let master = engine.volume();
+            // The FX returns are after the master volume already; the sounds get it here. Both
+            // take the song's level, as in the main mix (the line in does not).
+            let level = song_level.gain();
+            let master = engine.volume() * level;
             let pairs: [(&[f32], &[f32], f32); engine::usbout::PAIRS] = std::array::from_fn(|p| match usb_strips[p] {
-                live::brain::USB_REVERB => (&rev_l[..], &rev_r[..], 1.0),
-                live::brain::USB_DELAY => (&dly_l[..], &dly_r[..], 1.0),
+                live::brain::USB_REVERB => (&rev_l[..], &rev_r[..], level),
+                live::brain::USB_DELAY => (&dly_l[..], &dly_r[..], level),
                 live::brain::USB_LINE => (&line_l[..], &line_r[..], usb_line_gain),
                 live::brain::USB_NONE => (&[][..], &[][..], 0.0),
                 s => {

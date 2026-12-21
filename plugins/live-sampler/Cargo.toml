@@ -1,0 +1,22 @@
+[package]
+name = "live-sampler"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "GPL-3.0-or-later"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "kit-get"
+path = "src/bin/kit-get.rs"
+
+[dependencies]
+live-plugin = { path = "../live-plugin" }
+live-kit = { path = "../live-kit", features = ["fetch"] }
+live-sampler-dsp = { path = "dsp" }
+serde_json = "1"
+
+[dev-dependencies]
+vst2 = { path = "../../crates/vst2" }

@@ -72,7 +72,8 @@ fn handle(stage: &mut Stage, cmd: Command) -> bool {
 }
 
 fn main() {
-    common::panic::abort_unless_caught(&[]);
+    // A kit from the network that fails to pack ends its job, not the screen.
+    common::panic::abort_unless_caught(&[SOUNDS_GET]);
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
         Some("--help") | Some("-h") => {
@@ -488,11 +489,12 @@ fn fetch_thumbs(app: &ui::App) {
     });
 }
 
-/// Fetches the catalog unless it is there or coming (the screen and the web page both ask).
+/// Fetches the catalog unless it is fresh or coming (`Store::wants_catalog`; the screen and the
+/// web page both ask).
 fn ensure_catalog(app: &ui::App) {
     let fetch = STORE.with(|st| {
         let mut st = st.borrow_mut();
-        let go = st.entries.is_empty() && !st.loading;
+        let go = st.wants_catalog(std::time::Instant::now());
         if go {
             st.loading = true;
             st.status.clear();
@@ -513,8 +515,11 @@ fn ensure_catalog(app: &ui::App) {
                 match got {
                     Ok(e) => {
                         st.entries = e;
+                        st.fetched = Some(std::time::Instant::now());
                         st.refresh_installed(&dir);
                     }
+                    // A list already shown stays (asked again next time); none: say why.
+                    Err(_) if !st.entries.is_empty() => {}
                     Err(e) => st.status = format!("No catalog: {e}"),
                 }
             });
@@ -525,7 +530,7 @@ fn ensure_catalog(app: &ui::App) {
     });
 }
 
-/// Opens Get plugins, fetching the catalog the first time (or after a failure).
+/// Opens Get plugins, fetching the catalog the first time, after a failure, or once it is old.
 /// Free bytes on the drive that holds `dir` (None when it can't be read).
 fn free_bytes(dir: &std::path::Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
@@ -666,6 +671,267 @@ fn store_remove(app: &ui::App, id: &str, confirmed: bool) -> Result<(), String> 
         });
     });
     Ok(())
+}
+
+// ---------------------------------------------------------------- get sounds
+// The sound library (live_kit::library) on the screen: catalogs fetched, kits got one at a time on
+// a worker thread, previews heard through the Samples desk. UI thread state, like Get plugins.
+
+thread_local! {
+    static SOUNDS: RefCell<ui::sounds::Sounds> = RefCell::new(Default::default());
+    // Each Hear's number (its timer clears only its own), and previews being fetched now.
+    static HEAR_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static PREVIEWS_COMING: RefCell<std::collections::HashSet<PathBuf>> = RefCell::new(Default::default());
+}
+
+fn show_sounds(app: &ui::App) {
+    SOUNDS.with(|st| ui::apply_sounds(app, &st.borrow()));
+}
+
+/// Free bytes where the library is (or would be: its nearest folder that is there).
+fn library_free(root: &Path) -> Option<u64> {
+    root.ancestors().find(|p| p.exists()).and_then(free_bytes)
+}
+
+fn sounds_refresh(st: &mut ui::sounds::Sounds) {
+    let root = live_kit::library::root();
+    st.installed = live_kit::library::installed(&root);
+    st.free = library_free(&root);
+}
+
+fn ensure_sound_catalog(app: &ui::App) {
+    let fetch = SOUNDS.with(|st| {
+        let mut st = st.borrow_mut();
+        let go = st.wants_catalog(Instant::now());
+        if go {
+            st.loading = true;
+            // The built-in catalog shows at once; the site's copy and other catalogs follow.
+            if st.kits.is_empty() {
+                st.kits = live_kit::catalog::Catalog::parse(live_kit::library::BUILT_IN).map(|c| c.kits).unwrap_or_default();
+            }
+        }
+        go
+    });
+    if !fetch {
+        return;
+    }
+    let weak = app.as_weak();
+    std::thread::spawn(move || {
+        let root = live_kit::library::root();
+        let (kits, failed) = live_kit::library::catalogs(&root, &mut |u| live_kit::catalog::http_get(u));
+        for f in &failed {
+            eprintln!("mpc-ui: sound catalog {f}");
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            SOUNDS.with(|st| {
+                let mut st = st.borrow_mut();
+                st.loading = false;
+                if !kits.is_empty() {
+                    st.set_kits(kits);
+                    st.fetched = Some(Instant::now());
+                }
+            });
+            if let Some(a) = weak.upgrade() {
+                show_sounds(&a);
+            }
+        });
+    });
+}
+
+fn open_sounds(app: &ui::App) {
+    app.set_sounds_open(true);
+    SOUNDS.with(|st| {
+        let mut st = st.borrow_mut();
+        st.status.clear();
+        st.confirm = None;
+        sounds_refresh(&mut st);
+    });
+    ensure_sound_catalog(app);
+    show_sounds(app);
+}
+
+/// Get tapped: gets the kit on a worker thread (or queues it behind the one coming); a queued
+/// kit tapped again leaves the queue.
+fn sounds_get(app: &ui::App, id: &str) {
+    let kit = SOUNDS.with(|st| {
+        let mut st = st.borrow_mut();
+        st.confirm = None;
+        if st.unqueue(id) {
+            return None;
+        }
+        let id = st.get_or_queue(id)?;
+        let kit = st.kit(&id).cloned()?;
+        st.busy = Some((id.clone(), 0.0));
+        st.failed.remove(&id);
+        st.status = format!("Getting {}…", kit.name);
+        Some(kit)
+    });
+    show_sounds(app);
+    let Some(kit) = kit else { return };
+    let weak = app.as_weak();
+    let spawned = std::thread::Builder::new().name(SOUNDS_GET.into()).spawn(move || {
+        let root = live_kit::library::root();
+        let id = kit.key().to_string();
+        // Progress reaches the screen at most every 1/4 s.
+        let mut last = Instant::now();
+        let mut progress = |f: f32| {
+            if last.elapsed().as_millis() < 250 {
+                return;
+            }
+            last = Instant::now();
+            let (weak, id) = (weak.clone(), id.clone());
+            let _ = slint::invoke_from_event_loop(move || {
+                SOUNDS.with(|st| {
+                    if let Some(b) = st.borrow_mut().busy.as_mut().filter(|b| b.0 == id) {
+                        b.1 = f;
+                    }
+                });
+                if let Some(a) = weak.upgrade() {
+                    show_sounds(&a);
+                }
+            });
+        };
+        // Catalog data is from the network: a panic packing it must still end the job.
+        let got = common::panic::catch(|| live_kit::library::get(&root, &kit, &mut |u| live_kit::catalog::http_get(u), &mut progress))
+            .unwrap_or_else(|_| Err(std::io::Error::other("the kit could not be packed")));
+        let _ = slint::invoke_from_event_loop(move || {
+            SOUNDS.with(|st| {
+                let mut st = st.borrow_mut();
+                st.busy = None;
+                match &got {
+                    Ok(_) => {
+                        let plugin = if kit.plays_in() == "piano" { "Live Piano" } else { "Live Sampler" };
+                        st.status = format!("{} is in your library: pick it in {plugin}'s Kit list", kit.name);
+                    }
+                    Err(e) => {
+                        eprintln!("mpc-ui: get sound {}: {e}", kit.key());
+                        st.status = format!("{}: {e}", kit.name);
+                        st.failed.insert(kit.key().to_string(), e.to_string());
+                    }
+                }
+                sounds_refresh(&mut st);
+            });
+            if let Some(a) = weak.upgrade() {
+                show_sounds(&a);
+                sounds_next_queued(&a);
+            }
+        });
+    });
+    if let Err(e) = spawned {
+        SOUNDS.with(|st| {
+            let mut st = st.borrow_mut();
+            st.busy = None;
+            st.status = format!("Could not start the get: {e}");
+        });
+        show_sounds(app);
+    }
+}
+
+/// The thread that fetches and packs a kit: a panic there is caught (see `main`).
+const SOUNDS_GET: &str = "sounds-get";
+
+fn sounds_next_queued(app: &ui::App) {
+    if let Some(next) = SOUNDS.with(|st| st.borrow_mut().next_queued()) {
+        sounds_get(app, &next);
+    }
+}
+
+/// Remove tapped: asks once, then deletes the kit file (a plugin playing it keeps its copy open
+/// until it picks another).
+fn sounds_remove(app: &ui::App, id: &str) {
+    let what = SOUNDS.with(|st| st.borrow_mut().remove_ask(id));
+    if let Some((kind, name)) = what {
+        let got = live_kit::library::remove(&live_kit::library::root(), &kind, &name);
+        SOUNDS.with(|st| {
+            let mut st = st.borrow_mut();
+            st.removing = None;
+            st.status = match got {
+                Ok(()) => format!("{name} is removed"),
+                Err(e) => format!("{name}: {e}"),
+            };
+            sounds_refresh(&mut st);
+            let pages = st.pages();
+            st.page = st.page.min(pages - 1);
+        });
+    }
+    show_sounds(app);
+}
+
+/// How long the screen shows a preview as playing (they are one note of about 8 s).
+const PREVIEW_SHOWN: std::time::Duration = std::time::Duration::from_secs(9);
+
+fn sounds_play_preview(app: &ui::App, id: &str, path: &Path) {
+    to_engine(&rig::proto::Cmd::Samples { op: rig::samples::SampleOp::Hear { path: path.to_string_lossy().into_owned() } });
+    let seq = HEAR_SEQ.with(|n| {
+        n.set(n.get() + 1);
+        n.get()
+    });
+    let (weak, id) = (app.as_weak(), id.to_string());
+    slint::Timer::single_shot(PREVIEW_SHOWN, move || {
+        SOUNDS.with(|st| {
+            let mut st = st.borrow_mut();
+            if st.hearing.as_deref() == Some(id.as_str()) && HEAR_SEQ.with(|n| n.get()) == seq {
+                st.hearing = None;
+            }
+        });
+        if let Some(a) = weak.upgrade() {
+            show_sounds(&a);
+        }
+    });
+}
+
+/// Hear tapped: plays the kit's preview, fetched into the library's `.previews` folder once.
+fn sounds_hear(app: &ui::App, id: &str) {
+    let found = SOUNDS.with(|st| {
+        let mut st = st.borrow_mut();
+        let k = st.kit(id).cloned()?;
+        let path = ui::sounds::preview_path(&live_kit::library::root(), &k)?;
+        st.hearing = Some(id.to_string());
+        Some((k, path))
+    });
+    let Some((kit, path)) = found else { return };
+    show_sounds(app);
+    if path.exists() {
+        sounds_play_preview(app, id, &path);
+        return;
+    }
+    // Already on its way: it plays when it comes, if this kit is still the one asked for.
+    if !PREVIEWS_COMING.with(|c| c.borrow_mut().insert(path.clone())) {
+        return;
+    }
+    let weak = app.as_weak();
+    let id = id.to_string();
+    std::thread::spawn(move || {
+        let url = live_kit::catalog::encode_url(kit.preview.as_deref().unwrap_or_default());
+        let got = live_kit::catalog::http_get(&url).and_then(|b| setlist::write_atomic(&path, &b));
+        let _ = slint::invoke_from_event_loop(move || {
+            PREVIEWS_COMING.with(|c| c.borrow_mut().remove(&path));
+            let Some(a) = weak.upgrade() else { return };
+            let still = SOUNDS.with(|st| {
+                let mut st = st.borrow_mut();
+                let still = st.hearing.as_deref() == Some(id.as_str());
+                if let Err(e) = &got {
+                    st.status = format!("No preview of {}: {e}", kit.name);
+                    if still {
+                        st.hearing = None;
+                    }
+                }
+                still
+            });
+            if got.is_ok() && still {
+                sounds_play_preview(&a, &id, &path);
+            }
+            show_sounds(&a);
+        });
+    });
+}
+
+fn sounds_stop(app: &ui::App) {
+    let was = SOUNDS.with(|st| st.borrow_mut().hearing.take());
+    if was.is_some() {
+        to_engine(&rig::proto::Cmd::Samples { op: rig::samples::SampleOp::Stop });
+    }
+    show_sounds(app);
 }
 
 fn api_route(path: &str) -> &str {
@@ -1343,6 +1609,104 @@ fn run(args: &[String]) -> i32 {
         STORE.with(|st| st.borrow_mut().set_filter(f));
         if let Some(a) = weak.upgrade() {
             show_store(&a);
+        }
+    });
+    // Get sounds (src/sounds.rs).
+    let weak = app.as_weak();
+    app.on_sounds_show(move || {
+        if let Some(a) = weak.upgrade() {
+            open_sounds(&a);
+        }
+    });
+    let weak = app.as_weak();
+    app.on_sounds_done(move || {
+        if let Some(a) = weak.upgrade() {
+            sounds_stop(&a);
+        }
+    });
+    let weak = app.as_weak();
+    app.on_sounds_set_tab(move |t| {
+        SOUNDS.with(|st| st.borrow_mut().set_tab(if t == 1 { ui::sounds::Tab::Mine } else { ui::sounds::Tab::Discover }));
+        if let Some(a) = weak.upgrade() {
+            show_sounds(&a);
+        }
+    });
+    let weak = app.as_weak();
+    app.on_sounds_next_category(move || {
+        SOUNDS.with(|st| st.borrow_mut().next_category());
+        if let Some(a) = weak.upgrade() {
+            show_sounds(&a);
+        }
+    });
+    let weak = app.as_weak();
+    app.on_sounds_turn(move |d| {
+        SOUNDS.with(|st| st.borrow_mut().turn(d));
+        if let Some(a) = weak.upgrade() {
+            show_sounds(&a);
+        }
+    });
+    let weak = app.as_weak();
+    app.on_sounds_get(move |id| {
+        if let Some(a) = weak.upgrade() {
+            sounds_get(&a, &id);
+        }
+    });
+    let weak = app.as_weak();
+    app.on_sounds_remove(move |id| {
+        if let Some(a) = weak.upgrade() {
+            sounds_remove(&a, &id);
+        }
+    });
+    let weak = app.as_weak();
+    app.on_sounds_hear(move |id| {
+        if let Some(a) = weak.upgrade() {
+            sounds_hear(&a, &id);
+        }
+    });
+    let weak = app.as_weak();
+    app.on_sounds_stop(move || {
+        if let Some(a) = weak.upgrade() {
+            sounds_stop(&a);
+        }
+    });
+    let sound_words = |f: fn(&mut String, &str)| {
+        move |a: &ui::App, t: &str| {
+            SOUNDS.with(|st| {
+                let mut st = st.borrow_mut();
+                let mut q = st.query.clone();
+                f(&mut q, t);
+                st.set_query(&q);
+            });
+            show_sounds(a);
+        }
+    };
+    app.on_sounds_type({
+        let weak = app.as_weak();
+        let add = sound_words(|q, t| q.push_str(t));
+        move |t| {
+            if let Some(a) = weak.upgrade() {
+                add(&a, &t);
+            }
+        }
+    });
+    app.on_sounds_erase({
+        let weak = app.as_weak();
+        let erase = sound_words(|q, _| {
+            q.pop();
+        });
+        move || {
+            if let Some(a) = weak.upgrade() {
+                erase(&a, "");
+            }
+        }
+    });
+    app.on_sounds_clear({
+        let weak = app.as_weak();
+        let clear = sound_words(|q, _| q.clear());
+        move || {
+            if let Some(a) = weak.upgrade() {
+                clear(&a, "");
+            }
         }
     });
     let weak = app.as_weak();

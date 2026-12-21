@@ -46,28 +46,31 @@ pub fn boost_step(db: f32) -> f32 {
     BOOSTS_DB.iter().copied().filter(|b| *b <= db + 0.01).fold(0.0, f32::max)
 }
 
-/// The output boost as it plays: a gain that ramps like the master volume (`RAMP_FRAMES` for a
-/// change of 1.0), so switching it never clicks.
-pub struct Boost {
+/// A gain that ramps like the master volume (`RAMP_FRAMES` for a change of 1.0), so a change
+/// never clicks: the output boost and a song's level (`SongLevel`).
+#[derive(Debug, Clone, Copy)]
+pub struct GainRamp {
     gain: f32,
     target: f32,
 }
 
-impl Boost {
-    pub fn new() -> Boost {
-        Boost { gain: 1.0, target: 1.0 }
+impl GainRamp {
+    pub fn new() -> GainRamp {
+        GainRamp { gain: 1.0, target: 1.0 }
     }
 
-    /// Ramps to `db` (taken as `boost_step`).
-    pub fn set_db(&mut self, db: f32) {
-        self.target = db_to_gain(boost_step(db));
+    /// Ramps to `gain` (a gain that is not a finite number is left out).
+    pub fn set(&mut self, gain: f32) {
+        if gain.is_finite() {
+            self.target = gain.max(0.0);
+        }
     }
 
     pub fn gain(&self) -> f32 {
         self.gain
     }
 
-    /// Applies the boost to a block. No allocation.
+    /// Applies the gain to a block. No allocation.
     pub fn process(&mut self, l: &mut [f32], r: &mut [f32]) {
         if self.gain == self.target && self.gain == 1.0 {
             return;
@@ -82,9 +85,70 @@ impl Boost {
     }
 }
 
-impl Default for Boost {
-    fn default() -> Boost {
-        Boost::new()
+impl Default for GainRamp {
+    fn default() -> GainRamp {
+        GainRamp::new()
+    }
+}
+
+/// The output boost as it plays (`GainRamp`), so switching it never clicks.
+#[derive(Default)]
+pub struct Boost(GainRamp);
+
+impl Boost {
+    pub fn new() -> Boost {
+        Boost(GainRamp::new())
+    }
+
+    /// Ramps to `db` (taken as `boost_step`).
+    pub fn set_db(&mut self, db: f32) {
+        self.0.set(db_to_gain(boost_step(db)));
+    }
+
+    pub fn gain(&self) -> f32 {
+        self.0.gain()
+    }
+
+    /// Applies the boost to a block. No allocation.
+    pub fn process(&mut self, l: &mut [f32], r: &mut [f32]) {
+        self.0.process(l, r)
+    }
+}
+
+/// A song's level, dB (Level match, `docs/set-levelling.md`): its sounds and their FX, never the
+/// line in. Ours (2026-12-16): within -24..+12 dB, enough for the 28 dB spread measured over a
+/// set, never so much up that a quiet plugin's noise is what fills the room.
+pub const SONG_LEVEL_DB: (f32, f32) = (-24.0, 12.0);
+
+/// `db` within `SONG_LEVEL_DB` (not a number: 0).
+pub fn song_level_db(db: f32) -> f32 {
+    if db.is_finite() {
+        db.clamp(SONG_LEVEL_DB.0, SONG_LEVEL_DB.1)
+    } else {
+        0.0
+    }
+}
+
+/// The song level as it plays (`GainRamp`): a song change moves it without a click.
+#[derive(Default)]
+pub struct SongLevel(GainRamp);
+
+impl SongLevel {
+    pub fn new() -> SongLevel {
+        SongLevel(GainRamp::new())
+    }
+
+    /// Ramps to `db` (taken as `song_level_db`).
+    pub fn set_db(&mut self, db: f32) {
+        self.0.set(db_to_gain(song_level_db(db)));
+    }
+
+    pub fn gain(&self) -> f32 {
+        self.0.gain()
+    }
+
+    pub fn process(&mut self, l: &mut [f32], r: &mut [f32]) {
+        self.0.process(l, r)
     }
 }
 
@@ -139,5 +203,22 @@ mod tests {
             b.process(&mut [0.5; 64], &mut [0.5; 64]);
         }
         assert_eq!(b.gain(), 1.0);
+    }
+
+    #[test]
+    fn song_level_stays_in_its_range_and_ramps() {
+        assert_eq!(song_level_db(-40.0), -24.0);
+        assert_eq!(song_level_db(20.0), 12.0);
+        assert_eq!(song_level_db(f32::NAN), 0.0);
+        assert_eq!(song_level_db(-3.5), -3.5);
+        let mut s = SongLevel::new();
+        s.set_db(-6.0);
+        let (mut l, mut r) = (vec![1.0f32; 64], vec![1.0f32; 64]);
+        s.process(&mut l, &mut r);
+        assert!(l[0] < 1.0 && l[0] > 0.99, "the first sample moves by one ramp step: {}", l[0]);
+        for _ in 0..100 {
+            s.process(&mut [1.0; 64], &mut [1.0; 64]);
+        }
+        assert!((s.gain() - db_to_gain(-6.0)).abs() < 1e-6);
     }
 }

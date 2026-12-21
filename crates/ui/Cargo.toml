@@ -35,6 +35,12 @@ serde_json = "1"
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
 # Skin images for the panel (src/panel.rs), decoded here: Slint's own image loader is not built in.
 png = "0.18"
+# Its controls, for the shots of its panel.
+live-piano = { path = "../../plugins/live-piano" }
+live-synth-dsp = { path = "../../plugins/live-synth/dsp" }
+live-sampler-dsp = { path = "../../plugins/live-sampler/dsp" }
+# Get sounds (src/sounds.rs): the sound library's catalogs, downloads and kits.
+live-kit = { path = "../../plugins/live-kit", features = ["fetch"] }
 # Catalog screenshots that are JPEGs (store thumbnails, src/thumbs.rs).
 jpeg-decoder = { version = "0.3", default-features = false }
 # Wi-Fi through connman over the system D-Bus (src/wifi.rs); blocking calls, run off the UI thread.

@@ -1,0 +1,15 @@
+{
+  "name": "Live Synth",
+  "manufacturer": "Live OS",
+  "version": "0.1.0",
+  "format": "vst2",
+  "kind": "instrument",
+  "uid": "LvSy",
+  "numInputs": 0,
+  "numOutputs": 2,
+  "category": "Synth",
+  "file64": "VST/live-synth-arm64.so",
+  "description": "The synth that ships with Live OS: one oscillator (analog, super, wave, FM) with unison, a filter, two envelopes and an LFO, on one panel. Comes with presets to start from.",
+  "author": "Live OS",
+  "license": "GPL-3.0-or-later"
+}

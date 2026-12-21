@@ -343,6 +343,13 @@ pub fn under(line: &str, w: f32, h: f32) -> String {
 /// zero line when `bipolar`; a plain one (an amp envelope) stands on the bottom at amount 1.
 /// Returns the curve, its area to the zero line, and the key-up marker.
 pub fn env(a: f32, d: f32, r: f32, amount: f32, bipolar: bool, w: f32, h: f32) -> (String, String, String) {
+    env_adsr(a, d, 0.0, r, amount, bipolar, w, h)
+}
+
+/// `env` with a sustain level (0..1) the decay falls to and holds while the key is down.
+#[allow(clippy::too_many_arguments)]
+pub fn env_adsr(a: f32, d: f32, s: f32, r: f32, amount: f32, bipolar: bool, w: f32, h: f32) -> (String, String, String) {
+    let s = s.clamp(0.0, 1.0);
     let zero = if bipolar { h / 2.0 } else { h - 3.0 };
     let span = if bipolar { h / 2.0 - 3.0 } else { h - 6.0 };
     let la = (a.clamp(0.0, 1.0) * 0.30 * w).max(1.5);
@@ -356,7 +363,7 @@ pub fn env(a: f32, d: f32, r: f32, amount: f32, bipolar: bool, w: f32, h: f32) -
         } else if hold {
             1.0
         } else {
-            (-3.0 * (x - la) / ld).exp()
+            s + (1.0 - s) * (-3.0 * (x - la) / ld).exp()
         }
     };
     let at_up = level(up);
@@ -827,6 +834,60 @@ pub fn comp(amount: u32, w: f32, h: f32) -> (String, String) {
         p.trim_end().to_string()
     };
     (pts(&|x| out(x) * gain.min(1.0 + 0.5 * amount as f32)), pts(&|x| x))
+}
+
+/// A level as a bar: a thin track across, filled to `x` (0..1). Returns the track to the fill's
+/// end and the fill.
+pub fn level(x: f32, w: f32, h: f32) -> (String, String) {
+    let (l, r) = (3.0, w - 3.0);
+    let end = l + x.clamp(0.0, 1.0) * (r - l);
+    let (top, bottom) = (h * 0.3, h * 0.7);
+    let line = format!("M{l:.1} {:.1} L{end:.1} {:.1}", h / 2.0, h / 2.0);
+    let fill = format!("M{l:.1} {top:.1} L{end:.1} {top:.1} L{end:.1} {bottom:.1} L{l:.1} {bottom:.1} Z");
+    (line, fill)
+}
+
+/// An overdrive: two cycles of a sine through a soft clipper that bends harder as `amount`
+/// (0..1) rises, around the middle line; off leaves it clean. Returns the driven wave and the
+/// clean one (faint).
+pub fn drive(amount: f32, on: bool, w: f32, h: f32) -> (String, String) {
+    let k = if on { 0.5 + 5.0 * amount.clamp(0.0, 1.0).powf(1.4) } else { 0.0 };
+    let shape = |x: f32| if k < 0.01 { x } else { (k * x).tanh() / k.tanh() };
+    let n = 160;
+    let wave = |f: &dyn Fn(f32) -> f32| -> String {
+        let mut p = String::new();
+        for i in 0..=n {
+            let t = i as f32 / n as f32;
+            let y = f((t * std::f32::consts::TAU * 2.0).sin()) * 0.8;
+            let _ = write!(p, "{}{:.1} {:.1} ", if i == 0 { "M" } else { "L" }, 3.0 + t * (w - 6.0), h / 2.0 - y * (h / 2.0 - 3.0));
+        }
+        p.trim_end().to_string()
+    };
+    (wave(&shape), if k < 0.01 { String::new() } else { wave(&|x| x) })
+}
+
+/// A struck note and the reverb after it: the note held for the first fifth, then the room
+/// ringing on, louder and longer as `amount` (0..1) rises. Returns the tail's outline, its area,
+/// and the dry note (faint), which stops at key up.
+pub fn reverb(amount: f32, w: f32, h: f32) -> (String, String, String) {
+    let a = amount.clamp(0.0, 1.0);
+    let (x0, top, floor) = (3.0, 6.0, h - 3.0);
+    let span = w - 6.0;
+    let up = x0 + span * 0.2;
+    let level = 0.15 + 0.6 * a;
+    let length = 0.08 + 0.72 * a; // of the width after key up
+    let n = 120;
+    let mut line = format!("M{x0:.1} {floor:.1} L{x0:.1} {:.1} L{up:.1} {:.1} ", floor - level * (floor - top), floor - level * (floor - top));
+    for i in 1..=n {
+        let t = i as f32 / n as f32;
+        let x = up + t * (w - 3.0 - up);
+        let y = level * (-(t / length.max(0.01)) * 4.0).exp();
+        let _ = write!(line, "L{x:.1} {:.1} ", floor - y * (floor - top));
+    }
+    let line = line.trim_end().to_string();
+    let fill = format!("{line} L{:.1} {floor:.1} Z", w - 3.0);
+    let dry = format!("M{x0:.1} {floor:.1} L{x0:.1} {top:.1} L{up:.1} {top:.1} L{:.1} {floor:.1}", up + 4.0);
+    (line, fill, dry)
 }
 
 #[cfg(test)]

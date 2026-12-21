@@ -84,6 +84,7 @@ impl Brain {
     /// Stops the shared sends' FX plugin hosts whose tails have rung out (`BUS_TAIL`). Called often.
     pub fn end_tails(&mut self, h: &mut dyn Hosts, o: &mut dyn Out, now: Instant) {
         self.end_rack_tails(h, o, now);
+        self.end_lingering(h, o, now);
         if self.bus_tails.iter().all(|(_, until)| now < *until) {
             return;
         }

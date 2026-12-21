@@ -23,7 +23,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use launcher::{Button, Launcher, Shell, TEXT_MAX};
-use vst2::abi::{flags, opcodes::*, AEffect, HostCallback, VstIntPtr, MAGIC};
+use live_plugin::vst2::abi::opcodes::{AM_AUTOMATE, AM_UPDATE_DISPLAY};
+use live_plugin::{export, lock, plugin_folder, Block, Host, Info, Plugin};
 
 pub const NAME: &str = "Live OS Launcher";
 pub const VENDOR: &str = "Live OS";
@@ -53,8 +54,7 @@ fn now_ms() -> u64 {
 }
 
 struct Shared {
-    effect: usize,
-    host: HostCallback,
+    host: Host,
     launcher: OnceLock<Arc<Launcher>>,
     /// Buttons pressed since the last tick (bit per button), and which to report back to 0.
     pressed: AtomicU8,
@@ -91,7 +91,7 @@ impl Shared {
             return;
         }
         unsafe {
-            (self.host)(self.effect as *mut AEffect, op, index, 0, ptr::null_mut(), opt);
+            self.host.call(op, index, 0, ptr::null_mut(), opt);
         }
     }
 
@@ -131,101 +131,10 @@ impl Shared {
     }
 }
 
-#[repr(C)]
-struct Instance {
-    effect: AEffect, // first, so *mut AEffect == *mut Instance
-    shared: Arc<Shared>,
-    ticker: Mutex<Option<std::thread::JoinHandle<()>>>,
-}
-
-unsafe fn inst<'a>(e: *mut AEffect) -> Option<&'a Instance> {
-    if e.is_null() {
-        None
-    } else {
-        Some(&*(e as *const Instance))
-    }
-}
-
-/// The plugin's entry point.
-///
-/// # Safety
-/// Called by a VST2 host, which owns the returned effect until `effClose`.
-#[no_mangle]
-pub unsafe extern "C" fn VSTPluginMain(host: HostCallback) -> *mut AEffect {
-    let inst = Box::new(Instance {
-        effect: AEffect {
-            magic: MAGIC,
-            dispatcher: Some(dispatcher),
-            process: None,
-            setParameter: Some(set_parameter),
-            getParameter: Some(get_parameter),
-            numPrograms: 1,
-            numParams: PARAM_NAMES.len() as i32,
-            numInputs: 0,
-            numOutputs: 2,
-            flags: flags::IS_SYNTH | flags::CAN_REPLACING | flags::PROGRAM_CHUNKS,
-            resvd1: 0,
-            resvd2: 0,
-            initialDelay: 0,
-            realQualities: 0,
-            offQualities: 0,
-            ioRatio: 1.0,
-            object: ptr::null_mut(),
-            user: ptr::null_mut(),
-            uniqueID: i32::from_be_bytes(UID),
-            version: 100,
-            processReplacing: Some(process_replacing),
-            processDoubleReplacing: None,
-            future: [0; 56],
-        },
-        shared: Arc::new(Shared {
-            effect: 0,
-            host,
-            launcher: OnceLock::new(),
-            pressed: AtomicU8::new(0),
-            spring: AtomicU8::new(0),
-            last_press: std::array::from_fn(|_| AtomicU64::new(0)),
-            want_autostart: AtomicU8::new(0),
-            autostart_on: AtomicBool::new(false),
-            stop: AtomicBool::new(false),
-        }),
-        ticker: Mutex::new(None),
-    });
-    let p = Box::into_raw(inst);
-    (*p).effect.object = p as *mut c_void;
-    // The effect's address is only known now.
-    Arc::get_mut(&mut (*p).shared).expect("not shared yet").effect = p as usize;
-    p as *mut AEffect
-}
-
-unsafe fn put_str(p: *mut c_void, s: &str, cap: usize) {
-    if p.is_null() || cap == 0 {
-        return;
-    }
-    let mut n = s.len().min(cap - 1);
-    while !s.is_char_boundary(n) {
-        n -= 1;
-    }
-    ptr::copy_nonoverlapping(s.as_ptr(), p as *mut u8, n);
-    *(p as *mut u8).add(n) = 0;
-}
-
-/// The folder this plugin was loaded from (`.../Live OS - VST - Live OS Launcher`, holding `VST/`).
-fn plugin_dir() -> Option<PathBuf> {
-    unsafe {
-        let mut info: libc::Dl_info = std::mem::zeroed();
-        if libc::dladdr(plugin_dir as *const c_void, &mut info) == 0 || info.dli_fname.is_null() {
-            return None;
-        }
-        let so = PathBuf::from(std::ffi::CStr::from_ptr(info.dli_fname).to_string_lossy().into_owned());
-        so.parent()?.parent().map(PathBuf::from)
-    }
-}
-
 /// AUTOSTART's start hook and Addin Restore, shipped in the plugin folder (`boot/liveos/`,
 /// `addin-restore/`). Missing (a bare build): AUTOSTART only sets the flag.
 fn power_on() -> Option<launcher::PowerOn> {
-    let dir = plugin_dir()?;
+    let dir = plugin_folder()?;
     let hook = dir.join("boot").join(launcher::HOOK);
     let restore = dir.join("addin-restore/addin-restore-patch.sh");
     if !launcher::HOOK_FILES.iter().all(|f| hook.join(f).is_file()) || !restore.is_file() {
@@ -248,125 +157,111 @@ fn pin_library() {
     });
 }
 
-fn start_ticker(me: &Instance) {
-    pin_library();
-    let mut t = me.ticker.lock().unwrap_or_else(|e| e.into_inner());
-    if t.is_none() {
-        let s = Arc::clone(&me.shared);
-        *t = std::thread::Builder::new().name("liveos-launcher-ui".into()).spawn(move || s.ticker()).ok();
-    }
+pub struct LiveOsLauncher {
+    shared: Arc<Shared>,
+    ticker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
-unsafe extern "C" fn dispatcher(e: *mut AEffect, op: i32, idx: i32, v: VstIntPtr, p: *mut c_void, _opt: f32) -> VstIntPtr {
-    if e.is_null() {
-        return 0;
-    }
-    if op == EFF_CLOSE {
-        let me = Box::from_raw(e as *mut Instance);
-        me.shared.stop.store(true, Ordering::Release);
-        if let Some(t) = me.ticker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+impl Drop for LiveOsLauncher {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+        if let Some(t) = lock(&self.ticker).take() {
             let _ = t.join();
         }
-        drop(me);
-        return 1;
     }
-    let Some(me) = inst(e) else { return 0 };
-    match op {
-        EFF_OPEN => {
-            start_ticker(me);
-            0
-        }
-        EFF_GET_CHUNK if !p.is_null() => {
-            *(p as *mut *const u8) = CHUNK.as_ptr();
-            CHUNK.len() as VstIntPtr
-        }
-        EFF_SET_CHUNK => {
-            let _ = v;
-            1
-        }
-        EFF_GET_PROGRAM => 0,
-        EFF_GET_PROGRAM_NAME | EFF_GET_PROGRAM_NAME_INDEXED if !p.is_null() => {
-            put_str(p, "Launcher", vst2::abi::MAX_PROG_NAME_LEN);
-            1
-        }
-        EFF_GET_PARAM_NAME if !p.is_null() => {
-            let name = usize::try_from(idx).ok().and_then(|i| PARAM_NAMES.get(i).copied()).unwrap_or("");
-            put_str(p, name, 8 + 1);
-            1
-        }
-        EFF_GET_PARAM_LABEL if !p.is_null() => {
-            put_str(p, "", 8);
-            1
-        }
-        EFF_GET_PARAM_DISPLAY if !p.is_null() => {
-            let text = match idx {
-                0 => me.shared.launcher().screen().status,
-                1 => me.shared.launcher().screen().detail,
-                _ => String::new(),
-            };
-            put_str(p, &text, TEXT_MAX);
-            1
-        }
-        EFF_GET_EFFECT_NAME | EFF_GET_PRODUCT_STRING if !p.is_null() => {
-            put_str(p, NAME, vst2::abi::MAX_EFFECT_NAME_LEN);
-            1
-        }
-        EFF_GET_VENDOR_STRING if !p.is_null() => {
-            put_str(p, VENDOR, vst2::abi::MAX_VENDOR_STR_LEN);
-            1
-        }
-        EFF_GET_VENDOR_VERSION => 100,
-        EFF_CAN_DO if !p.is_null() => {
-            let q = std::ffi::CStr::from_ptr(p as *const std::ffi::c_char).to_bytes();
-            matches!(q, b"receiveVstEvents" | b"receiveVstMidiEvent") as VstIntPtr
-        }
-        EFF_GET_PLUG_CATEGORY => 2, // kPlugCategSynth
+}
+
+impl Plugin for LiveOsLauncher {
+    const INFO: Info = Info {
+        name: NAME,
+        vendor: VENDOR,
+        id: UID,
+        params: PARAM_NAMES.len(),
         // Nothing: a recorded press would be replayed by automation (an install mid-song).
-        EFF_CAN_BE_AUTOMATED => 0,
-        EFF_GET_VST_VERSION => 2400,
-        _ => 0,
-    }
-}
+        automatable: false,
+        // The host cuts names at 8 characters; the two text lines are long.
+        name_len: 8 + 1,
+        display_len: TEXT_MAX,
+        ..Info::INSTRUMENT
+    };
+    type Audio = ();
 
-/// A press: recorded for the plugin's thread. The host calls this on its audio or UI thread, so
-/// it only touches atomics.
-unsafe extern "C" fn set_parameter(e: *mut AEffect, i: i32, v: f32) {
-    let Some(me) = inst(e) else { return };
-    let Some(b) = usize::try_from(i).ok().and_then(|i| i.checked_sub(FIRST_BUTTON)).filter(|&b| b < BUTTONS) else { return };
-    let s = &me.shared;
-    // AUTOSTART is a toggle: either value is a tap, asking for that state.
-    if b != AUTOSTART && !(v > 0.5) {
-        return;
+    fn new(host: Host) -> (Self, ()) {
+        let shared = Arc::new(Shared {
+            host,
+            launcher: OnceLock::new(),
+            pressed: AtomicU8::new(0),
+            spring: AtomicU8::new(0),
+            last_press: std::array::from_fn(|_| AtomicU64::new(0)),
+            want_autostart: AtomicU8::new(0),
+            autostart_on: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+        });
+        (LiveOsLauncher { shared, ticker: Mutex::new(None) }, ())
     }
-    s.spring.fetch_or(1 << b, Ordering::AcqRel);
-    let now = now_ms();
-    let last = s.last_press[b].load(Ordering::Acquire);
-    if last != 0 && now.saturating_sub(last) < launcher::DEBOUNCE.as_millis() as u64 {
-        return;
-    }
-    s.last_press[b].store(now, Ordering::Release);
-    if b == AUTOSTART {
-        s.want_autostart.store(if v > 0.5 { 2 } else { 1 }, Ordering::Release);
-    } else {
-        s.pressed.fetch_or(1 << b, Ordering::AcqRel);
-    }
-}
 
-unsafe extern "C" fn get_parameter(e: *mut AEffect, i: i32) -> f32 {
-    match inst(e) {
-        Some(me) if i as usize == FIRST_BUTTON + AUTOSTART && me.shared.autostart_on.load(Ordering::Acquire) => 1.0,
-        _ => 0.0,
-    }
-}
-
-unsafe extern "C" fn process_replacing(_e: *mut AEffect, _in: *mut *mut f32, out: *mut *mut f32, frames: i32) {
-    if out.is_null() || frames <= 0 {
-        return;
-    }
-    for c in 0..2 {
-        let ch = *out.add(c);
-        if !ch.is_null() {
-            std::slice::from_raw_parts_mut(ch, frames as usize).fill(0.0);
+    fn open(&self) {
+        pin_library();
+        let mut t = lock(&self.ticker);
+        if t.is_none() {
+            let s = Arc::clone(&self.shared);
+            *t = std::thread::Builder::new().name("liveos-launcher-ui".into()).spawn(move || s.ticker()).ok();
         }
     }
+
+    fn param(&self, i: usize) -> f32 {
+        if i == FIRST_BUTTON + AUTOSTART && self.shared.autostart_on.load(Ordering::Acquire) {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    /// A press: recorded for the plugin's thread. The host calls this on its audio or UI thread,
+    /// so it only touches atomics.
+    fn set_param(&self, i: usize, v: f32) {
+        let Some(b) = i.checked_sub(FIRST_BUTTON).filter(|&b| b < BUTTONS) else { return };
+        let s = &self.shared;
+        // AUTOSTART is a toggle: either value is a tap, asking for that state.
+        if b != AUTOSTART && v <= 0.5 {
+            return;
+        }
+        s.spring.fetch_or(1 << b, Ordering::AcqRel);
+        let now = now_ms();
+        let last = s.last_press[b].load(Ordering::Acquire);
+        if last != 0 && now.saturating_sub(last) < launcher::DEBOUNCE.as_millis() as u64 {
+            return;
+        }
+        s.last_press[b].store(now, Ordering::Release);
+        if b == AUTOSTART {
+            s.want_autostart.store(if v > 0.5 { 2 } else { 1 }, Ordering::Release);
+        } else {
+            s.pressed.fetch_or(1 << b, Ordering::AcqRel);
+        }
+    }
+
+    fn param_name(&self, i: usize) -> String {
+        PARAM_NAMES[i].to_string()
+    }
+
+    /// The two text lines; the buttons show nothing.
+    fn param_display(&self, i: usize) -> String {
+        match i {
+            0 => self.shared.launcher().screen().status,
+            1 => self.shared.launcher().screen().detail,
+            _ => String::new(),
+        }
+    }
+
+    fn program_name(&self, _i: usize) -> Option<String> {
+        Some("Launcher".into())
+    }
+
+    fn state(&self) -> Vec<u8> {
+        CHUNK.to_vec()
+    }
+
+    fn process(&self, _audio: &mut (), _block: &Block, _l: &mut [f32], _r: &mut [f32]) {}
 }
+
+export!(LiveOsLauncher);
