@@ -4,7 +4,7 @@
 //! Ours.
 
 use super::Ctx;
-use crate::dsp::{db, expo, flush, soft, Biquad, Follower, Shape, Smooth, Svf};
+use crate::dsp::{db, expo, flush, AdaaCubic, AdaaTanh, Biquad, Follower, Shape, Smooth, Svf};
 use crate::types::K;
 
 /// A feed-forward compressor, both sides linked so the image never moves. Amount sets the
@@ -34,7 +34,8 @@ impl Comp {
         let rel_ms = K::Ms(30.0, 800.0).value(k[2]);
         let coef = |ms: f32| (-1.0 / (self.rate * ms * 0.001)).exp();
         let (ca, cr) = (coef(att_ms), coef(rel_ms));
-        let makeup = -thr * (1.0 - 1.0 / ratio) * 0.4 + K::Db(12.0).value(k[3]);
+        // Tamed auto-makeup so quiet passages and idle noise don't jump +12 dB at high Amount.
+        let makeup = -thr * (1.0 - 1.0 / ratio) * 0.22 + K::Db(12.0).value(k[3]);
         let out_t = db(makeup);
         for n in 0..l.len() {
             let peak = l[n].abs().max(r[n].abs()).max(1e-6);
@@ -112,8 +113,8 @@ const MODELS: [Model; 7] = [
     Model { drive_db: 40.0, bias: 0.22, hard: false, hp: 90.0, lp: 4800.0, peak: (1800.0, 4.0) },
     Model { drive_db: 24.0, bias: 0.0, hard: true, hp: 80.0, lp: 6500.0, peak: (3000.0, 2.0) },
     Model { drive_db: 36.0, bias: 0.05, hard: true, hp: 80.0, lp: 6000.0, peak: (2600.0, 3.0) },
-    Model { drive_db: 30.0, bias: 0.1, hard: false, hp: 250.0, lp: 4000.0, peak: (1200.0, 6.0) },
-    Model { drive_db: 30.0, bias: 0.1, hard: false, hp: 500.0, lp: 3000.0, peak: (1500.0, 8.0) },
+    Model { drive_db: 30.0, bias: 0.1, hard: false, hp: 250.0, lp: 4000.0, peak: (1200.0, 4.0) },
+    Model { drive_db: 30.0, bias: 0.1, hard: false, hp: 500.0, lp: 3000.0, peak: (1500.0, 5.0) },
 ];
 
 /// A preamp that clips, a bass/mid/treble stack and a speaker cabinet.
@@ -123,6 +124,8 @@ pub struct Amp {
     stack: [[Biquad; 3]; 2],
     cab: [[Biquad; 4]; 2],
     dc: [Biquad; 2],
+    soft_sat: [AdaaTanh; 2],
+    hard_sat: [AdaaCubic; 2],
     drive: Smooth,
     level: Smooth,
 }
@@ -144,7 +147,17 @@ impl Amp {
         drive.set_time(rate, 20.0);
         let mut level = Smooth::new(1.0);
         level.set_time(rate, 20.0);
-        Amp { m, rate, stack: [[Biquad::default(); 3]; 2], cab, dc, drive, level }
+        Amp {
+            m,
+            rate,
+            stack: [[Biquad::default(); 3]; 2],
+            cab,
+            dc,
+            soft_sat: [AdaaTanh::new(md.bias); 2],
+            hard_sat: [AdaaCubic::new(md.bias); 2],
+            drive,
+            level,
+        }
     }
 
     /// Knobs: drive, bass, mid, treble, level.
@@ -160,19 +173,13 @@ impl Amp {
         }
         // The speaker's presence peak is not a level change: it is taken back out.
         let out = db(K::Db(12.0).value(k[4]) - md.peak.1 * 0.7);
-        let shape = |x: f32| {
-            if md.hard {
-                let x = x.clamp(-1.0, 1.0);
-                1.5 * x - 0.5 * x * x * x
-            } else {
-                soft(x)
-            }
-        };
-        let off = shape(md.bias);
+        let off = if md.hard { AdaaCubic::eval(md.bias) } else { md.bias.tanh() };
         for n in 0..l.len() {
             let (g, lv) = (self.drive.next(pre), self.level.next(out * comp.max(0.1)));
             for (x, s) in [(&mut l[n], 0), (&mut r[n], 1)] {
-                let mut y = self.dc[s].process(shape(*x * g + md.bias) - off);
+                let driven = *x * g + md.bias;
+                let shaped = if md.hard { self.hard_sat[s].process(driven) } else { self.soft_sat[s].process(driven) };
+                let mut y = self.dc[s].process(shaped - off);
                 for b in &mut self.stack[s] {
                     y = b.process(y);
                 }
@@ -191,6 +198,7 @@ pub struct Filter {
     high: bool,
     rate: f32,
     svf: [[Svf; 2]; 2],
+    sat: [AdaaTanh; 2],
     env: Follower,
     cut: Smooth,
 }
@@ -201,13 +209,13 @@ impl Filter {
         env.set(rate, 4.0, 160.0);
         let mut cut = Smooth::new(1000.0);
         cut.set_time(rate, 15.0);
-        Filter { high, rate, svf: [[Svf::default(); 2]; 2], env, cut }
+        Filter { high, rate, svf: [[Svf::default(); 2]; 2], sat: [AdaaTanh::default(); 2], env, cut }
     }
 
     /// Knobs: cutoff, resonance, env (±), drive.
     pub fn process(&mut self, k: &[f32; 6], _ctx: &Ctx, l: &mut [f32], r: &mut [f32]) {
         let base = K::Hz(40.0, 18_000.0).value(k[0]);
-        let res = k[1].clamp(0.0, 1.0) * 0.97;
+        let res = k[1].clamp(0.0, 1.0) * 0.94;
         let env_amt = K::Bi.value(k[2]);
         let drive = db(k[3].clamp(0.0, 1.0) * 24.0);
         let comp = 1.0 / drive.sqrt();
@@ -221,7 +229,7 @@ impl Filter {
                 }
             }
             for (x, s) in [(&mut l[n], 0), (&mut r[n], 1)] {
-                let d = soft(*x * drive) * comp;
+                let d = self.sat[s].process(*x * drive) * comp;
                 let (lo1, _, hi1) = self.svf[s][0].process(d);
                 let (lo2, _, hi2) = self.svf[s][1].process(if self.high { hi1 } else { lo1 });
                 *x = if self.high { hi2 } else { lo2 };

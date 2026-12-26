@@ -144,6 +144,8 @@ pub enum Cmd {
         from: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         letter: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
     },
     /// The next (`delta` 1) or previous (-1) preset while trying; it wraps around.
     TryMove { delta: i32 },
@@ -242,6 +244,10 @@ pub enum Cmd {
     ForgetPedals,
     /// Master EQ band 0 low, 1 mid, 2 high, by `delta_db`.
     Eq { band: u8, delta_db: f32 },
+    /// Master high-pass filter stepped through `sounds::HPF_STOPS` by `delta`.
+    Hpf { delta: i32 },
+    /// Master mono mode cycled: off -> sum -> left -> off.
+    Mono,
     /// The current step's FX unit (0 reverb, 1 delay): `param` "on" (switches it on or off),
     /// "level" (dB), "decay" (reverb), "time" (delay, note values), "feedback" (delay), by `delta`
     /// (dB, tenths, or places). Changing a setting switches the unit on.
@@ -333,6 +339,12 @@ pub enum Cmd {
     ExpressionHeel { delta_db: f32 },
     /// The selected sound takes the sustain pedal, or stops taking it.
     Sustain,
+    /// The selected sound takes pitch bend, or stops taking it.
+    Bend,
+    /// The selected sound takes the mod wheel (CC 1), or stops taking it.
+    Modwheel,
+    /// The selected sound takes channel and poly aftertouch, or stops taking it.
+    Aftertouch,
     /// The selected sound's split fade, by `delta` keys.
     Fade { delta: i32 },
     /// The current song's transpose, by `delta` semitones.
@@ -427,6 +439,9 @@ pub struct TryingView {
     pub total: usize,
     /// The letter it files under ('#' for the rest).
     pub letter: String,
+    /// Active source filter ("", "factory", "mine", "imported").
+    #[serde(default)]
+    pub source: String,
 }
 
 /// One preset of the library (`rig::library`) as the screen lists it.
@@ -730,6 +745,18 @@ pub struct LayerView {
     pub expression: Option<f32>,
     #[serde(default = "yes")]
     pub sustain: bool,
+    #[serde(default = "yes")]
+    pub bend: bool,
+    #[serde(default = "yes")]
+    pub modwheel: bool,
+    #[serde(default = "yes")]
+    pub aftertouch: bool,
+    /// True while a Wheel morph on this layer auto-suppresses raw CC 1 to its plugin.
+    #[serde(default)]
+    pub modwheel_morph: bool,
+    /// True while an Aftertouch morph on this layer auto-suppresses raw aftertouch to its plugin.
+    #[serde(default)]
+    pub aftertouch_morph: bool,
     #[serde(default)]
     pub fade: u8,
     /// Its plugin has an MPC skin: it can show its own panel.
@@ -914,6 +941,12 @@ pub struct View {
     /// Master EQ, dB: low, mid, high.
     #[serde(default)]
     pub eq: Vec<f32>,
+    /// Master high-pass filter before EQ and limiter, Hz (0 = off).
+    #[serde(default)]
+    pub hpf_hz: u16,
+    /// Master mono mode ("off", "sum", "left").
+    #[serde(default)]
+    pub mono: String,
     /// The current step's FX units (a step starts with both off): reverb on, its return dB and
     /// decay 0..1; delay on, its return dB, note ("1/8."), ms, feedback.
     #[serde(default)]

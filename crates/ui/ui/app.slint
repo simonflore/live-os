@@ -17,6 +17,7 @@ import { HelpOverlay, HelpTopic } from "help.slint";
 import { PlayPage } from "play.slint";
 import { LibrarySheet, LibItem } from "library.slint";
 import { SoundsSheet, SoundItem } from "sounds.slint";
+import { WelcomeSheet, PackItem } from "welcome.slint";
 export { SoundItem }
 import { SetupsSheet, SetupRow } from "setups.slint";
 import { ShortcutsSheet, ShortcutGroup, ShortcutRow, ShortcutPart } from "shortcuts.slint";
@@ -30,7 +31,7 @@ import { OsPanel } from "ospanel.slint";
 import { S4Panel, S4Opt, S4Group, S4Bar, S4Slider, S4Row, S4Cell, S4Tile, S4Sect, S4Mark, S4Op } from "s4panel.slint";
 export { S4Opt, S4Group, S4Bar, S4Slider, S4Row, S4Cell }
 export { Pointer, Palette, Type }
-import { SoundStep, MidiDevItem, MapItem, PatchItem, WifiNet, StepCell, Row, MedleyBand, ChordItem, LayerItem, MorphItem, KnobItem, SectionChip, FxPedal, FxType, FxFamily, SendItem, PluginItem, FxChip, PresetItem, PanelDraw, PanelZone, StoreItem, SelKeys, BoardItem, ZoneBar } from "types.slint";
+import { SoundStep, MidiDevItem, MapItem, PatchItem, WifiNet, StepCell, Row, MedleyBand, ChordItem, LayerItem, MorphItem, KnobItem, SectionChip, FxPedal, FxType, FxFamily, SendItem, PluginItem, FxChip, PresetItem, BankSource, PanelDraw, PanelZone, StoreItem, SelKeys, BoardItem, ZoneBar } from "types.slint";
 export { SoundStep, MidiDevItem, MapItem, PatchItem, WifiNet, StepCell, Row, MedleyBand, ChordItem, LayerItem, MorphItem, KnobItem, SectionChip, FxPedal, FxType, FxFamily, SendItem, PluginItem, PresetItem, PanelDraw, PanelZone, StoreItem, SelKeys, BoardItem, ZoneBar }
 import { Badge, KeyCap, Button, MidiField, IconButton, Keyboard, Swipe, Light, Meter, Knob, PerformTile, Keys, Splits, RowView, LayerRow, SendFader, FxRow, NotGapless } from "widgets.slint";
 
@@ -54,6 +55,7 @@ export component App inherits Window {
     out property <string> help-context: root.library-open ? "library"
         : root.sounds-open ? "sounds"
         : root.store-open ? "store"
+        : root.welcome-open && !root.wifi-open ? "welcome"
         : root.s4-open ? "s4-" + root.s4-device
         : root.panel-open ? "panel"
         : root.save-open ? "save"
@@ -406,7 +408,15 @@ export component App inherits Window {
     in property <bool> expr-on;
     in property <int> expr-heel: -30;
     in property <bool> sustain-on: true;
+    in property <bool> bend-on: true;
+    in property <bool> modwheel-on: true;
+    in property <bool> aftertouch-on: true;
+    in property <bool> modwheel-morph;
+    in property <bool> aftertouch-morph;
     in property <int> fade;
+    in property <int> hpf-hz: 0;
+    in property <string> mono-mode: "off";
+    in property <int> keybed-octave: 0;
     // The selected sound's scale lock (Touch page): on, how it reads now ("E minor"), and its
     // settings as the row shows them. `lock-notes`: the pitch classes it lets through (bit 0 = C).
     in property <bool> lock-has;
@@ -636,30 +646,31 @@ export component App inherits Window {
     in-out property <bool> picker-open;
     in-out property <bool> picker-replace;
     in-out property <bool> presets-open;
-    // My presets: the library's step presets and sound presets, its sheet, the tab (0 steps,
-    // 1 sounds) and a step preset tapped once over sounds the step has (tap again to replace).
-    // The sheet pages instead of scrolling and narrows to a letter (presets.rs): the tab's
-    // letters, the one picked ("" all), and this page's cards. bank-refresh asks for them again.
+    // My presets: the library's step presets and sound presets, filtered by source and letter
+    // (presets.rs). Tapping a card or turning the wheel auditions live without closing the sheet;
+    // Keep / Add to step commits and Cancel restores the step untouched.
     in property <int> step-presets-n;
     in property <int> sound-presets-n;
     in property <[PresetItem]> bank-shown;
+    in property <[BankSource]> bank-sources;
+    in-out property <string> bank-source;
     in property <[string]> bank-letters;
     in-out property <string> bank-letter;
     in-out property <int> bank-page;
     in property <int> bank-pages: 1;
     in-out property <bool> bank-open;
     in-out property <int> bank-tab;
-    in-out property <int> bank-confirm: -1;
     callback load-preset(int, string);
-    // Going through presets one by one (Cmd::TryPresets): tab, letter ("" any), from ("" first).
-    callback try-presets(int, string, string);
-    // The preset being tried ("" not trying), where it came from, its sounds, "12 / 370", its tab.
+    // Live audition (Cmd::TryPresets): tab, source ("" all), letter ("" any), from ("" first).
+    callback try-presets(int, string, string, string);
+    // The preset being auditioned ("" none), where it came from, its sounds, "12 / 29", its tab, letter, source.
     in property <string> trying-name;
     in property <string> trying-from;
     in property <string> trying-sounds;
     in property <string> trying-count;
     in property <int> trying-tab;
     in property <string> trying-letter;
+    in property <string> trying-source;
     callback bank-refresh();
     // Saving to the library (2026-12-09): the preset the selected sound and the step came
     // from, whether changed since, and the names offered for a new one. Tabs as the bank's: 0 the
@@ -814,6 +825,23 @@ export component App inherits Window {
     callback store-erase();
     callback store-clear();
     callback store-update-all();
+    // First setup (src/welcome.rs, ui/welcome.slint). Wi-Fi opens over it and comes back to it.
+    in-out property <bool> welcome-open;
+    in property <[PackItem]> welcome-packs;
+    in property <int> welcome-phase;
+    in property <string> welcome-status;
+    in property <string> welcome-install-label: "Install";
+    in property <bool> welcome-can-install;
+    in property <int> welcome-failed;
+    callback welcome-show();
+    callback welcome-toggle(int);
+    callback welcome-install();
+    callback welcome-stop();
+    callback welcome-again();
+    callback welcome-answered();
+    // A network joined, or the Wi-Fi window closed: look for the plugin list again.
+    changed wifi-name => { if (root.welcome-open && root.welcome-phase == 1 && root.wifi-name != "") { root.welcome-again(); } }
+    changed wifi-open => { if (!root.wifi-open && root.welcome-open && root.welcome-phase == 1 && root.wifi-name != "") { root.welcome-again(); } }
     // Get sounds (src/sounds.rs, ui/sounds.slint): kits for Live Sampler and Live Piano.
     in-out property <bool> sounds-open;
     in property <[SoundItem]> sounds-items;
@@ -877,7 +905,6 @@ export component App inherits Window {
         root.picker-unit = -1;
         root.presets-open = false;
         root.bank-open = false;
-        root.bank-confirm = -1;
         root.save-open = false;
         root.rename-open = false;
         root.touch-open = false;
@@ -896,6 +923,7 @@ export component App inherits Window {
         root.same-open = false;
         root.store-open = false;
         root.store-search-open = false;
+        root.welcome-open = false;
         if (root.sounds-open) {
             root.sounds-done();
         }
@@ -959,8 +987,12 @@ export component App inherits Window {
         // keys on aux, a KEYS keyboard plugged in). A tap swaps, as 16 LEVELS does.
         property <bool> keys-key: root.has-aux || root.keybed-aux || root.keybed-auto;
         property <length> keys-x: readout-x - 10px - 112px;
-        property <length> status-x: (keys-key ? keys-x : readout-x) - 10px - status-w;
-        property <length> title-w: (warns > 0 ? status-x : keys-key ? keys-x : readout-x) - 36px;
+        // Keybed octave shift badge: shown whenever OCT -/+ moved the keybed off 0. Tapping resets
+        // to 0; sits left of the fixed-X OLED telemetry bay so KEY/BPM/OUT/PANIC never shift.
+        property <bool> oct-key: root.keybed-octave != 0;
+        property <length> oct-x: (keys-key ? keys-x : readout-x) - 10px - 84px;
+        property <length> status-x: (oct-key ? oct-x : keys-key ? keys-x : readout-x) - 10px - status-w;
+        property <length> title-w: (warns > 0 ? status-x : oct-key ? oct-x : keys-key ? keys-x : readout-x) - 36px;
         Label {
             x: 24px;
             y: 10px;
@@ -1029,6 +1061,37 @@ export component App inherits Window {
                 if t.icon == "engine": TouchArea {
                     clicked => { root.engine-open = true; }
                 }
+            }
+        }
+        if oct-key: Pressable {
+            x: oct-x;
+            y: 8px;
+            width: 84px;
+            height: 56px;
+            border-radius: Shape.key;
+            clip: true;
+            background: Palette.oled-well;
+            border-width: 1px;
+            border-color: Palette.orange;
+            clicked => { root.send("{\"cmd\":\"keybed_octave\",\"delta\":" + (-root.keybed-octave) + "}"); }
+            Rectangle { x: 0; y: 0; width: parent.width; height: 3px; background: Palette.orange; }
+            Label {
+                x: 0;
+                y: 8px;
+                width: parent.width;
+                horizontal-alignment: center;
+                text: "OCT";
+                font-size: Type.sz(12px);
+                color: Palette.oled-label;
+            }
+            Mono {
+                x: 0;
+                y: 24px;
+                width: parent.width;
+                horizontal-alignment: center;
+                text: (root.keybed-octave > 0 ? "+" : "") + root.keybed-octave;
+                font-size: Type.sz(22px);
+                color: Palette.orange;
             }
         }
         if keys-key: Button {
@@ -3369,7 +3432,7 @@ export component App inherits Window {
                 background: Palette.amber-soft;
                 border-width: 2px;
                 border-color: Palette.amber;
-                clicked => { root.send("{\"cmd\":\"library\"}"); root.bank-tab = 0; root.bank-letter = ""; root.bank-page = 0; root.bank-confirm = -1; root.bank-open = true; root.bank-refresh(); }
+                clicked => { root.send("{\"cmd\":\"library\"}"); root.bank-tab = 0; root.bank-source = ""; root.bank-letter = ""; root.bank-page = 0; root.bank-open = true; root.bank-refresh(); }
                 Icon { x: (parent.width - 72px) / 2; y: 50px; width: 72px; height: 72px; name: "library"; tint: Palette.amber; }
                 Text { y: 150px; width: parent.width; horizontal-alignment: center; text: "From a preset"; font-size: Type.sz(28px); font-weight: 800; color: Palette.amber-ink; }
                 Text { y: 192px; width: parent.width; horizontal-alignment: center; text: root.step-presets-n + " saved steps"; font-size: Type.sz(17px); color: Palette.text2; }
@@ -3391,29 +3454,31 @@ export component App inherits Window {
         }
     }
 
-    // ---------------------------------------------------------------- trying presets one by one
-    // The preset playing on this step while going through the library (Cmd::TryPresets): the
-    // wheel, + and − (and a footswitch) move on, SHIFT+wheel to the next letter. Nothing is saved
-    // until Add to song; Done puts the step back. Ours (2026-12-10).
-    if root.trying-name != "": Rectangle {
+    // ---------------------------------------------------------------- minimized audition bar
+    // Shown when auditioning a library preset with the grid hidden (`Hide list`): wheel, + and −
+    // (and a footswitch) step through the active filter, SHIFT+wheel jumps letters. Nothing is
+    // saved until Keep / Add to step; Cancel puts the step back. Ours (2026-12-10, 2026-12-21).
+    if root.trying-name != "" && !root.bank-open: Rectangle {
         x: 0;
         y: 556px;
         width: parent.width;
         height: 180px;
         background: Palette.bg;
         border-width: 2px;
-        border-color: Palette.amber;
+        border-color: Palette.edit;
         TouchArea { mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none; }
         Label {
             x: 24px;
             y: 14px;
-            text: (root.trying-tab == 0 ? "TRYING STEP PRESETS" : "TRYING SOUND PRESETS") + "  ·  " + root.trying-count + "  ·  " + root.trying-letter + "  ·  NOT SAVED";
-            color: Palette.amber-ink;
+            text: (root.trying-tab == 0 ? "AUDITIONING STEPS" : "AUDITIONING SOUNDS")
+                + (root.trying-source != "" ? "  ·  " + root.trying-source.to-uppercase() : "")
+                + "  ·  " + root.trying-count + "  ·  NOT SAVED";
+            color: Palette.edit;
         }
         Text { x: 24px; y: 40px; width: 560px; text: root.trying-name; font-size: Type.sz(40px); font-weight: 800; color: Palette.text; overflow: elide; }
         Text { x: 24px; y: 96px; width: 560px; text: root.trying-sounds; font-size: Type.sz(17px); color: Palette.text2; overflow: elide; }
         Text { x: 24px; y: 124px; width: 560px; text: root.trying-from; font-size: Type.sz(14px); color: Palette.muted; overflow: elide; }
-        Text { x: 24px; y: 150px; width: 560px; text: root.locked ? "Wheel or + / − : next  ·  SHIFT + wheel: next letter" : "Wheel or + / − : next  ·  SHIFT + wheel: next letter  ·  push: add to song"; font-size: Type.sz(13px); color: Palette.muted; }
+        Text { x: 24px; y: 150px; width: 560px; text: root.locked ? "Wheel or + / − : next  ·  SHIFT + wheel: next letter" : "Wheel or + / − : next  ·  SHIFT + wheel: next letter  ·  push: keep"; font-size: Type.sz(13px); color: Palette.muted; }
         Pressable {
             x: 600px;
             y: 30px;
@@ -3443,13 +3508,13 @@ export component App inherits Window {
             y: 30px;
             width: 130px;
             height: 56px;
-            label: "List";
+            label: "Show list";
             clicked => {
                 root.send("{\"cmd\":\"library\"}");
                 root.bank-tab = root.trying-tab;
-                root.bank-letter = root.trying-letter;
-                root.bank-page = 0;
-                root.bank-confirm = -1;
+                root.bank-source = root.trying-source;
+                root.bank-letter = "";
+                root.bank-page = -1;
                 root.bank-open = true;
                 root.bank-refresh();
             }
@@ -3467,7 +3532,7 @@ export component App inherits Window {
             y: 30px;
             width: 262px;
             height: 56px;
-            label: "Add to song";
+            label: root.trying-tab == 0 ? "Keep step" : "Add to step";
             accent: Palette.amber;
             visible: !root.locked;
             clicked => { root.send("{\"cmd\":\"try_keep\"}"); }
@@ -3477,14 +3542,15 @@ export component App inherits Window {
             y: 94px;
             width: 262px;
             height: 56px;
-            label: "Done";
+            label: "Cancel";
             clicked => { root.send("{\"cmd\":\"try_end\"}"); }
         }
     }
 
     // ---------------------------------------------------------------- my presets: the library
-    // Step presets (a whole step's sounds and FX) and sound presets (one sound), saved from here
-    // or by Claude, and imported programs (2026-12-08).
+    // Step presets (a whole step's sounds and FX) and sound presets (one sound), filtered by source
+    // and letter. Tapping any card or turning the wheel auditions live while the grid stays open;
+    // Keep / Add to step commits and Cancel restores the step untouched (Ours, 2026-12-21).
     if root.bank-open: Rectangle {
         x: 0;
         y: 72px;
@@ -3495,69 +3561,165 @@ export component App inherits Window {
         TouchArea { mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none; }
         Label {
             x: 24px;
-            y: 18px;
-            text: root.bank-tab == 0 ? "MY PRESETS  ·  A WHOLE STEP ON STEP " + root.step-no : "MY PRESETS  ·  ADD A SOUND TO STEP " + root.step-no;
-            color: Palette.amber-ink;
+            y: 14px;
+            text: root.trying-name != ""
+                ? ("AUDITIONING  ·  " + root.trying-count + "  ·  NOT SAVED")
+                : (root.bank-tab == 0 ? "MY PRESETS  ·  STEP " + root.step-no : "MY PRESETS  ·  SOUNDS");
+            color: root.trying-name != "" ? Palette.edit : Palette.amber-ink;
         }
-        Text { x: 24px; y: 36px; text: root.trying-name != "" ? "Jump to a preset" : "Start from a preset"; font-size: Type.sz(30px); font-weight: 800; color: Palette.text; }
-        // One by one: the wheel, + and − step through them on this step; nothing is saved
-        // until Add to song (Ours, 2026-12-10).
-        if shown.length > 0 && root.trying-name == "": Button {
-            x: 330px;
-            y: 22px;
-            width: 180px;
-            label: "One by one ›";
-            accent: Palette.edit;
-            clicked => {
-                root.try-presets(root.bank-tab, root.bank-letter, root.bank-page > 0 ? shown[0].name : "");
-                root.bank-open = false;
-                root.bank-confirm = -1;
-            }
+        Text {
+            x: 24px;
+            y: 34px;
+            width: 436px;
+            text: root.trying-name != "" ? root.trying-name : "My presets";
+            font-size: Type.sz(28px);
+            font-weight: 800;
+            color: Palette.text;
+            overflow: elide;
         }
         IconButton {
-            x: 520px;
-            y: 16px;
+            x: 472px;
+            y: 14px;
             width: 120px;
-            height: 56px;
+            height: 54px;
             icon: "library";
             label: "STEPS  " + root.step-presets-n;
             active: root.bank-tab == 0;
-            clicked => { root.bank-tab = 0; root.bank-letter = ""; root.bank-page = 0; root.bank-confirm = -1; root.bank-refresh(); }
+            clicked => {
+                root.bank-tab = 0;
+                root.bank-source = "";
+                root.bank-letter = "";
+                root.bank-page = 0;
+                root.bank-refresh();
+                if root.trying-name != "" {
+                    if root.step-presets-n > 0 { root.try-presets(0, "", "", ""); } else { root.send("{\"cmd\":\"try_end\"}"); }
+                }
+            }
         }
         IconButton {
-            x: 648px;
-            y: 16px;
+            x: 598px;
+            y: 14px;
             width: 120px;
-            height: 56px;
+            height: 54px;
             icon: "sound";
             label: "SOUNDS  " + root.sound-presets-n;
             active: root.bank-tab == 1;
-            clicked => { root.bank-tab = 1; root.bank-letter = ""; root.bank-page = 0; root.bank-confirm = -1; root.bank-refresh(); }
+            clicked => {
+                root.bank-tab = 1;
+                root.bank-source = "";
+                root.bank-letter = "";
+                root.bank-page = 0;
+                root.bank-refresh();
+                if root.trying-name != "" {
+                    if root.sound-presets-n > 0 { root.try-presets(1, "", "", ""); } else { root.send("{\"cmd\":\"try_end\"}"); }
+                }
+            }
         }
-        // Saves what is here under a name made from where it is ("Song · Verse").
-        if root.layers.length > 0 && !root.locked: Button {
-            x: 790px;
-            y: 22px;
-            width: 200px;
+        // When auditioning: Hide list (minimize to bottom bar), Keep / Add to step, Cancel.
+        if root.trying-name != "": Button {
+            x: 736px;
+            y: 14px;
+            width: 132px;
+            height: 54px;
+            label: "Hide list";
+            clicked => {
+                root.bank-open = false;
+                root.send("{\"cmd\":\"wheel\",\"run\":\"\",\"step\":0}");
+            }
+        }
+        if root.trying-name != "" && !root.locked: Button {
+            x: 878px;
+            y: 14px;
+            width: 218px;
+            height: 54px;
+            label: root.trying-tab == 0 ? "Keep step" : "Add to step";
+            accent: Palette.amber;
+            clicked => {
+                root.bank-open = false;
+                root.send("{\"cmd\":\"wheel\",\"run\":\"\",\"step\":0}");
+                root.send("{\"cmd\":\"try_keep\"}");
+            }
+        }
+        if root.trying-name != "": Button {
+            x: 1106px;
+            y: 14px;
+            width: 150px;
+            height: 54px;
+            label: "Cancel";
+            clicked => {
+                root.bank-open = false;
+                root.send("{\"cmd\":\"wheel\",\"run\":\"\",\"step\":0}");
+                root.send("{\"cmd\":\"try_end\"}");
+            }
+        }
+        // When idle (nothing auditioned yet): Save current step/sound, Done.
+        if root.trying-name == "" && root.layers.length > 0 && !root.locked: Button {
+            x: 886px;
+            y: 14px;
+            width: 210px;
+            height: 54px;
             label: root.bank-tab == 0 ? "Save this step ›" : "Save sound " + (root.selected + 1) + " ›";
             accent: Palette.amber;
             clicked => {
                 root.save-tab = root.bank-tab;
                 root.save-name = root.bank-tab == 0 ? root.save-name-step : root.save-name-sound;
                 root.bank-open = false;
+                root.send("{\"cmd\":\"wheel\",\"run\":\"\",\"step\":0}");
                 root.save-open = true;
             }
         }
-        Button {
-            x: 1116px;
+        if root.trying-name == "": Button {
+            x: 1106px;
             y: 14px;
-            width: 140px;
-            height: 56px;
+            width: 150px;
+            height: 54px;
             label: "Done";
-            clicked => { root.bank-open = false; root.bank-confirm = -1; }
+            clicked => {
+                root.bank-open = false;
+                root.send("{\"cmd\":\"wheel\",\"run\":\"\",\"step\":0}");
+            }
+        }
+        // Source filter pills (All, Factory, Mine, Imported) + quick audition hint.
+        for src[k] in root.bank-sources: Pressable {
+            x: 24px + k * 144px;
+            y: 78px;
+            width: 136px;
+            height: 40px;
+            border-radius: Shape.key;
+            background: root.bank-source == src.id ? Palette.amber-soft : Palette.button;
+            border-width: 1px;
+            border-color: root.bank-source == src.id ? Palette.amber : Palette.button-border;
+            clicked => {
+                root.bank-source = src.id;
+                root.bank-letter = "";
+                root.bank-page = 0;
+                root.bank-refresh();
+                if root.trying-name != "" {
+                    root.try-presets(root.bank-tab, src.id, "", "");
+                }
+            }
+            Text {
+                width: parent.width;
+                height: parent.height;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                text: src.label;
+                font-size: Type.sz(15px);
+                font-weight: 700;
+                color: root.bank-source == src.id ? Palette.amber-ink : Palette.text;
+            }
+        }
+        Text {
+            x: 610px;
+            y: 88px;
+            width: 646px;
+            horizontal-alignment: right;
+            text: root.locked ? "Tap a card or turn Wheel to audition" : "Tap a card or turn Wheel to audition  ·  Push Wheel to keep";
+            font-size: Type.sz(14px);
+            color: Palette.muted;
         }
         if shown.length == 0: Text {
-            y: 300px;
+            y: 340px;
             width: parent.width;
             horizontal-alignment: center;
             text: root.bank-tab == 0 ? "No saved steps yet: Save this step keeps one" : "No saved sounds yet";
@@ -3565,13 +3727,12 @@ export component App inherits Window {
             color: Palette.past;
         }
         // A to Z: a letter shows only its presets, again shows all.
-        // As wide as the row allows (2026-12-09 review: 41 px was 5 mm under a finger).
         property <length> letter-w: min(96px, (1232px - (root.bank-letters.length - 1) * 6px) / max(1, root.bank-letters.length));
         for l[k] in root.bank-letters: Pressable {
             x: 24px + k * (parent.letter-w + 6px);
-            y: 88px;
+            y: 126px;
             width: parent.letter-w;
-            height: 58px;
+            height: 44px;
             border-radius: Shape.key;
             background: root.bank-letter == l ? Palette.amber-soft : Palette.button;
             border-width: 1px;
@@ -3579,28 +3740,27 @@ export component App inherits Window {
             clicked => {
                 root.bank-letter = root.bank-letter == l ? "" : l;
                 root.bank-page = 0;
-                root.bank-confirm = -1;
                 root.bank-refresh();
             }
-            Mono { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: l; font-size: Type.sz(18px); font-weight: 700; color: root.bank-letter == l ? Palette.amber-ink : Palette.text; }
+            Mono { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: l; font-size: Type.sz(17px); font-weight: 700; color: root.bank-letter == l ? Palette.amber-ink : Palette.text; }
         }
         // One page of sixteen cards; the arrows turn pages (no flicking: it ran to the bottom).
         if root.bank-pages > 1: Pressable {
             x: 1176px;
-            y: 156px;
+            y: 180px;
             width: 80px;
-            height: 212px;
+            height: 198px;
             border-radius: Shape.key;
             enabled: root.bank-page > 0;
             background: Palette.button;
             border-width: 1px;
             border-color: Palette.button-border;
-            clicked => { root.bank-page -= 1; root.bank-confirm = -1; root.bank-refresh(); }
+            clicked => { root.bank-page -= 1; root.bank-refresh(); }
             Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: "▲"; font-size: Type.sz(30px); color: root.bank-page > 0 ? Palette.text : Palette.past; }
         }
         if root.bank-pages > 1: Mono {
             x: 1176px;
-            y: 372px;
+            y: 382px;
             width: 80px;
             height: 40px;
             horizontal-alignment: center;
@@ -3611,48 +3771,39 @@ export component App inherits Window {
         }
         if root.bank-pages > 1: Pressable {
             x: 1176px;
-            y: 416px;
+            y: 426px;
             width: 80px;
-            height: 212px;
+            height: 198px;
             border-radius: Shape.key;
             enabled: root.bank-page < root.bank-pages - 1;
             background: Palette.button;
             border-width: 1px;
             border-color: Palette.button-border;
-            clicked => { root.bank-page += 1; root.bank-confirm = -1; root.bank-refresh(); }
+            clicked => { root.bank-page += 1; root.bank-refresh(); }
             Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: "▼"; font-size: Type.sz(30px); color: root.bank-page < root.bank-pages - 1 ? Palette.text : Palette.past; }
         }
         Rectangle {
             x: 24px;
-            y: 156px;
+            y: 180px;
             width: 1140px;
-            height: 472px;
+            height: 446px;
             for p[i] in shown: Pressable {
+                property <bool> active: root.trying-name != "" && root.trying-tab == root.bank-tab && p.name == root.trying-name;
                 x: Math.mod(i, 4) * 286px;
-                y: floor(i / 4) * 120px;
+                y: floor(i / 4) * 114px;
                 width: 274px;
-                height: 108px;
+                height: 104px;
                 border-radius: Shape.key;
-                background: root.bank-confirm == i ? Palette.amber-soft : Palette.card;
-                border-width: root.bank-confirm == i ? 2px : 1px;
-                border-color: root.bank-confirm == i ? Palette.amber : Palette.border;
+                background: self.active ? Palette.edit-soft : Palette.card;
+                border-width: self.active ? 2px : 1px;
+                border-color: self.active ? Palette.edit : Palette.border;
                 clicked => {
-                    if root.trying-name != "" {
-                        root.try-presets(root.bank-tab, "", p.name);
-                        root.bank-open = false;
-                        root.bank-confirm = -1;
-                    } else if root.bank-tab == 0 && root.layers.length > 0 && root.bank-confirm != i {
-                        root.bank-confirm = i;
-                    } else {
-                        root.load-preset(root.bank-tab, p.name);
-                        root.bank-open = false;
-                        root.bank-confirm = -1;
-                    }
+                    root.try-presets(root.bank-tab, root.bank-source, "", p.name);
                 }
-                Rectangle { x: 0; y: 0; width: 6px; height: parent.height; border-radius: 3px; background: Palette.over; }
-                Text { x: 20px; y: 12px; width: parent.width - 32px; text: p.name; font-size: Type.sz(21px); font-weight: 800; color: Palette.text; overflow: elide; }
-                Text { x: 20px; y: 44px; width: parent.width - 32px; text: root.bank-confirm == i ? "Tap again to replace this step" : p.sounds; font-size: Type.sz(15px); color: root.bank-confirm == i ? Palette.amber-ink : Palette.text2; overflow: elide; }
-                Text { x: 20px; y: 68px; width: parent.width - 32px; text: p.from; font-size: Type.sz(13px); color: Palette.muted; overflow: elide; }
+                Rectangle { x: 0; y: 0; width: 6px; height: parent.height; border-radius: 3px; background: parent.active ? Palette.edit : Palette.over; }
+                Text { x: 20px; y: 11px; width: parent.width - 32px; text: p.name; font-size: Type.sz(20px); font-weight: 800; color: Palette.text; overflow: elide; }
+                Text { x: 20px; y: 42px; width: parent.width - 32px; text: p.sounds; font-size: Type.sz(14px); color: parent.active ? Palette.edit : Palette.text2; overflow: elide; }
+                Text { x: 20px; y: 66px; width: parent.width - 32px; text: p.from; font-size: Type.sz(13px); color: Palette.muted; overflow: elide; }
             }
         }
     }
@@ -4067,7 +4218,7 @@ export component App inherits Window {
             width: 200px;
             label: "My presets ›";
             accent: Palette.amber;
-            clicked => { root.send("{\"cmd\":\"library\"}"); root.bank-tab = 1; root.bank-letter = ""; root.bank-page = 0; root.bank-confirm = -1; root.picker-open = false; root.bank-open = true; root.bank-refresh(); }
+            clicked => { root.send("{\"cmd\":\"library\"}"); root.bank-tab = 1; root.bank-source = ""; root.bank-letter = ""; root.bank-page = 0; root.picker-open = false; root.bank-open = true; root.bank-refresh(); }
         }
         // Scrolls by touch drag or the big wheel when there are more than five rows of them.
         Flickable {
@@ -4538,12 +4689,44 @@ export component App inherits Window {
             Button {
                 x: 690px;
                 y: 140px;
-                width: 279px;
+                width: 340px;
                 height: 56px;
                 label: root.limiter-on ? (root.limit-text != "" ? "On  ·  " + root.limit-text : "On") : "Off";
                 active: root.limiter-on;
                 accent: root.limiter-on ? Palette.green : Palette.red;
                 clicked => { root.send("{\"cmd\":\"limiter\"}"); }
+            }
+            Label { x: 690px; y: 224px; text: "MASTER HPF  ·  BEFORE EQ"; }
+            Rectangle {
+                x: 690px;
+                y: 244px;
+                width: 340px;
+                height: 80px;
+                border-radius: Shape.key;
+                background: Palette.card;
+                border-width: 1px;
+                border-color: root.hpf-hz > 0 ? Palette.edit : Palette.border;
+                Text { x: 18px; y: 10px; text: "High-pass"; font-size: Type.sz(18px); font-weight: 600; color: Palette.text2; }
+                Mono {
+                    x: 18px;
+                    y: 38px;
+                    text: root.hpf-hz > 0 ? root.hpf-hz + " Hz" : "Off";
+                    font-size: Type.sz(26px);
+                    color: root.hpf-hz > 0 ? Palette.edit : Palette.text;
+                }
+                Button { x: 204px; y: 12px; width: 58px; height: 56px; label: "−"; size: 24; clicked => { root.send("{\"cmd\":\"hpf\",\"delta\":-1}"); } }
+                Button { x: 270px; y: 12px; width: 58px; height: 56px; label: "+"; size: 24; clicked => { root.send("{\"cmd\":\"hpf\",\"delta\":1}"); } }
+            }
+            Label { x: 690px; y: 348px; text: "OUTPUT MONO  ·  BEFORE LIMITER"; }
+            Button {
+                x: 690px;
+                y: 368px;
+                width: 340px;
+                height: 56px;
+                label: root.mono-mode == "sum" ? "Mono  ·  L + R" : root.mono-mode == "left" ? "Mono  ·  Left only" : "Stereo";
+                active: root.mono-mode != "off";
+                accent: Palette.amber;
+                clicked => { root.send("{\"cmd\":\"mono\"}"); }
             }
         }
 
@@ -4624,6 +4807,7 @@ export component App inherits Window {
                 { id: "feedback", icon: "send", label: "FEEDBACK", on: root.reports-waiting > 0 },
                 { id: "setups", icon: "sd", label: "SETUPS", on: false },
                 { id: "shortcuts", icon: "library", label: "SHORTCUTS", on: false },
+                { id: "welcome", icon: "import", label: "FIRST SETUP", on: false },
                 { id: "help", icon: "help", label: "HELP KEY", on: root.help-key },
             ]: IconButton {
                 x: 24px + mod(i, 3) * 204px;
@@ -4638,6 +4822,7 @@ export component App inherits Window {
                     if (k.id == "feedback") { root.feedback-open = true; }
                     if (k.id == "setups") { root.setups-open = true; root.setups-refresh(); }
                     if (k.id == "shortcuts") { root.shortcuts-open = true; }
+                    if (k.id == "welcome") { root.welcome-show(); }
                     if (k.id == "help") { root.send("{\"cmd\":\"help_key\",\"on\":" + (root.help-key ? "false" : "true") + "}"); }
                 }
             }
@@ -5556,15 +5741,15 @@ export component App inherits Window {
             label: "Done";
             clicked => { root.touch-open = false; }
         }
-        Label { x: 24px; y: 120px; text: "CURVE"; }
+        Label { x: 24px; y: 84px; text: "CURVE"; }
         // Who plays it: the MPC's keys, or one MIDI channel from any input, MIDI IN too (an
         // external keyboard). Ours, 2026-12-08.
-        Label { x: 924px; y: 120px; text: "PLAYED BY"; }
+        Label { x: 924px; y: 84px; text: "PLAYED BY"; }
         Rectangle {
             x: 924px;
-            y: 140px;
+            y: 104px;
             width: 332px;
-            height: 96px;
+            height: 80px;
             border-radius: Shape.key;
             background: Palette.card;
             border-width: root.wheel-focus == "channel" ? 2px : 1px;
@@ -5579,9 +5764,9 @@ export component App inherits Window {
             }
             for d[j] in [-1, 1]: Pressable {
                 x: 200px + j * 66px;
-                y: 16px;
+                y: 10px;
                 width: 60px;
-                height: 64px;
+                height: 60px;
                 border-radius: Shape.key;
                 background: Palette.button;
                 clicked => {
@@ -5593,9 +5778,9 @@ export component App inherits Window {
         }
         for c[i] in [{ id: "soft", name: "Soft", path: "M 0 60 Q 4 4 90 0" }, { id: "normal", name: "Normal", path: "M 0 60 L 90 0" }, { id: "hard", name: "Hard", path: "M 0 60 Q 86 56 90 0" }]: Pressable {
             x: 24px + i * 300px;
-            y: 140px;
+            y: 104px;
             width: 288px;
-            height: 96px;
+            height: 80px;
             border-radius: Shape.key;
             background: root.curve == c.id ? Palette.edit-soft : Palette.card;
             border-width: 1px;
@@ -5613,9 +5798,9 @@ export component App inherits Window {
             // The curve itself: soft, straight, hard.
             Path {
                 x: parent.width - 116px;
-                y: 18px;
+                y: 12px;
                 width: 90px;
-                height: 60px;
+                height: 56px;
                 viewbox-width: 90;
                 viewbox-height: 60;
                 commands: c.path;
@@ -5623,23 +5808,23 @@ export component App inherits Window {
                 stroke-width: 3px;
             }
         }
-        Label { x: 24px; y: 270px; text: "VELOCITY RANGE"; }
+        Label { x: 24px; y: 198px; text: "VELOCITY RANGE"; }
         for v[i] in [{ name: "Softest", val: root.vel-lo }, { name: "Hardest", val: root.vel-hi }]: Rectangle {
             x: 24px + i * 450px;
-            y: 290px;
+            y: 218px;
             width: 438px;
-            height: 96px;
+            height: 84px;
             border-radius: Shape.key;
             background: Palette.card;
             border-width: 1px;
             border-color: Palette.border;
-            Text { x: 18px; y: 16px; text: v.name; font-size: Type.sz(20px); font-weight: 600; color: Palette.text2; }
-            Mono { x: 18px; y: 44px; text: v.val; font-size: Type.sz(30px); }
+            Text { x: 18px; y: 12px; text: v.name; font-size: Type.sz(20px); font-weight: 600; color: Palette.text2; }
+            Mono { x: 18px; y: 38px; text: v.val; font-size: Type.sz(30px); }
             for d[j] in [-10, -1, 1, 10]: Pressable {
                 x: 150px + j * 70px;
-                y: 16px;
+                y: 12px;
                 width: 64px;
-                height: 64px;
+                height: 60px;
                 border-radius: Shape.key;
                 background: Palette.button;
                 clicked => {
@@ -5654,22 +5839,22 @@ export component App inherits Window {
         }
         // Which device plays it (any input, or one by name), and whether it is an aux layer:
         // played by the aux keyboard, or by the MPC's keys when Keys → Aux is on. Ours, 2026-12-09.
-        Label { x: 924px; y: 250px; text: "FROM DEVICE  ·  AUX  ·  KEYS → AUX"; }
+        Label { x: 924px; y: 198px; text: "FROM DEVICE  ·  AUX  ·  KEYS → AUX"; }
         Key {
             x: 924px;
-            y: 270px;
+            y: 218px;
             width: 150px;
-            height: 64px;
+            height: 56px;
             on: root.layer-input != "Any input";
             tone: Palette.edit;
             clicked => { root.send("{\"cmd\":\"midi_layer\",\"field\":\"input\",\"delta\":1}"); }
-            Text { x: 14px; width: parent.width - 28px; height: parent.height; vertical-alignment: center; y: 6px; text: root.layer-input; font-size: Type.body; font-weight: 700; overflow: elide; color: Palette.text; }
+            Text { x: 14px; width: parent.width - 28px; height: parent.height; vertical-alignment: center; y: 4px; text: root.layer-input; font-size: Type.body; font-weight: 700; overflow: elide; color: Palette.text; }
         }
         Button {
             x: 1082px;
-            y: 270px;
+            y: 218px;
             width: 83px;
-            height: 64px;
+            height: 56px;
             label: "AUX";
             active: root.layer-aux;
             accent: Palette.edit;
@@ -5679,9 +5864,9 @@ export component App inherits Window {
         // (building presets at home). Ours, 2026-12-09: per sound, not per step.
         Button {
             x: 1173px;
-            y: 270px;
+            y: 218px;
             width: 83px;
-            height: 64px;
+            height: 56px;
             label: "KEYS";
             active: root.layer-aux-keys;
             enabled: root.layer-aux;
@@ -5692,7 +5877,7 @@ export component App inherits Window {
         // tap moves on: default, line in, USB mic, auto.
         if root.layer-takes-audio: Button {
             x: 1094px;
-            y: 342px;
+            y: 282px;
             width: 162px;
             height: 48px;
             label: root.layer-audio-in == "line" ? "In: line in" : root.layer-audio-in == "usb" ? "In: USB mic" : root.layer-audio-in == "auto" ? "In: auto" : "In: default";
@@ -5702,26 +5887,26 @@ export component App inherits Window {
         }
         Button {
             x: 924px;
-            y: 342px;
+            y: 282px;
             width: root.layer-takes-audio ? 162px : 332px;
             height: 48px;
             label: "All velocities";
             clicked => { root.send("{\"cmd\":\"velocity\",\"lo\":1,\"hi\":127}"); }
         }
-        // Gapless (2026-12-13) is the song's: off, a song change ends the held notes and the
-        // song shares the device instances of the songs beside it.
-        Label { x: 24px; y: 420px; text: "PEDALS, SPLIT, SONG"; }
+        // Pedals and per-layer controller filtering (sustain, pitch bend, mod wheel, aftertouch).
+        // Wheel / AT morphs on this layer auto-suppress raw CC 1 / AT so they don't double-mod.
+        Label { x: 24px; y: 342px; text: "PEDALS & CONTROLS"; }
         for p[i] in [
             { name: "Expression", val: root.expr-on ? "heel " + root.expr-heel + " dB" : "off", on: root.expr-on, steps: root.expr-on, cmd: "expression_heel", unit: "delta_db", d: 6, x: 0px, w: 284px },
-            { name: "Sustain", val: root.sustain-on ? "on" : "off", on: !root.sustain-on, steps: false, cmd: "", unit: "", d: 0, x: 292px, w: 160px },
-            { name: "Split fade", val: root.fade == 0 ? "off" : root.fade + " keys", on: root.fade > 0, steps: true, cmd: "fade", unit: "delta", d: 1, x: 460px, w: 284px },
-            { name: "Song key", val: (root.song-transpose > 0 ? "+" : "") + root.song-transpose, on: root.song-transpose != 0, steps: true, cmd: "song_transpose", unit: "delta", d: 1, x: 752px, w: 284px },
-            { name: "Gapless", val: root.song-gapless ? "on" : "off", on: !root.song-gapless, steps: false, cmd: "", unit: "", d: 0, x: 1044px, w: 188px },
+            { name: "Sustain", val: root.sustain-on ? "on" : "off", on: !root.sustain-on, steps: false, cmd: "sustain", unit: "", d: 0, x: 292px, w: 180px },
+            { name: "Pitch bend", val: root.bend-on ? "on" : "off", on: !root.bend-on, steps: false, cmd: "bend", unit: "", d: 0, x: 480px, w: 244px },
+            { name: "Mod wheel", val: !root.modwheel-on ? "off" : root.modwheel-morph ? "morph" : "on", on: !root.modwheel-on || root.modwheel-morph, steps: false, cmd: "modwheel", unit: "", d: 0, x: 732px, w: 246px },
+            { name: "Aftertouch", val: !root.aftertouch-on ? "off" : root.aftertouch-morph ? "morph" : "on", on: !root.aftertouch-on || root.aftertouch-morph, steps: false, cmd: "aftertouch", unit: "", d: 0, x: 986px, w: 246px },
         ]: Rectangle {
             x: 24px + p.x;
-            y: 440px;
+            y: 362px;
             width: p.w;
-            height: 80px;
+            height: 76px;
             border-radius: Shape.key;
             background: Palette.card;
             border-width: root.wheel-focus == p.cmd && p.steps ? 2px : 1px;
@@ -5733,23 +5918,63 @@ export component App inherits Window {
                 border-radius: Shape.key;
                 clicked => {
                     if (i == 0) { root.send("{\"cmd\":\"expression\"}"); }
-                    if (i == 1) { root.send("{\"cmd\":\"sustain\"}"); }
-                    if (i == 4) { root.send("{\"cmd\":\"song_gapless\"}"); }
-                    if (i >= 2 && i <= 3) { root.focus-wheel(p.cmd, "{\"cmd\":\"" + p.cmd + "\",\"" + p.unit + "\":%D}", 1); }
+                    if (i >= 1) { root.send("{\"cmd\":\"" + p.cmd + "\"}"); }
                 }
-                Text { x: 16px; y: 10px; width: (p.steps ? 134px : parent.width - 24px); text: p.name; font-size: Type.sz(18px); font-weight: 600; color: Palette.text2; overflow: elide; }
-                Text { x: 16px; y: 40px; width: (p.steps ? 134px : parent.width - 24px); text: p.val; font-size: Type.sz(22px); font-weight: 700; color: p.on ? Palette.edit : Palette.text; overflow: elide; }
+                Text { x: 16px; y: 8px; width: (p.steps ? 134px : parent.width - 24px); text: p.name; font-size: Type.sz(18px); font-weight: 600; color: Palette.text2; overflow: elide; }
+                Text { x: 16px; y: 36px; width: (p.steps ? 134px : parent.width - 24px); text: p.val; font-size: Type.sz(22px); font-weight: 700; color: p.on ? Palette.edit : Palette.text; overflow: elide; }
             }
             for d[j] in [-1, 1]: Pressable {
                 x: parent.width - 126px + j * 66px;
-                y: 10px;
+                y: 8px;
                 width: 60px;
                 height: 60px;
                 visible: p.steps;
                 border-radius: Shape.key;
                 background: Palette.button;
                 clicked => {
-                    root.focus-wheel(p.cmd, "{\"cmd\":\"" + p.cmd + "\",\"" + p.unit + "\":%D}", i == 0 ? 1 : p.d);
+                    root.focus-wheel(p.cmd, "{\"cmd\":\"" + p.cmd + "\",\"" + p.unit + "\":%D}", 1);
+                    root.send("{\"cmd\":\"" + p.cmd + "\",\"" + p.unit + "\":" + (d * p.d) + "}");
+                }
+                Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: (d > 0 ? "+" : "−") + p.d; font-size: Type.sz(18px); color: Palette.text; }
+            }
+        }
+        // Split fade and song-level settings (transpose and Gapless).
+        Label { x: 24px; y: 452px; text: "SPLIT & SONG"; }
+        for p[i] in [
+            { name: "Split fade", val: root.fade == 0 ? "off" : root.fade + " keys", on: root.fade > 0, steps: true, cmd: "fade", unit: "delta", d: 1, x: 0px, w: 400px },
+            { name: "Song key", val: (root.song-transpose > 0 ? "+" : "") + root.song-transpose, on: root.song-transpose != 0, steps: true, cmd: "song_transpose", unit: "delta", d: 1, x: 416px, w: 400px },
+            { name: "Gapless", val: root.song-gapless ? "on" : "off", on: !root.song-gapless, steps: false, cmd: "song_gapless", unit: "", d: 0, x: 832px, w: 400px },
+        ]: Rectangle {
+            x: 24px + p.x;
+            y: 472px;
+            width: p.w;
+            height: 76px;
+            border-radius: Shape.key;
+            background: Palette.card;
+            border-width: root.wheel-focus == p.cmd && p.steps ? 2px : 1px;
+            border-color: root.wheel-focus == p.cmd && p.steps ? Palette.edit : (p.on ? Palette.edit.transparentize(40%) : Palette.border);
+            Pressable {
+                x: 0;
+                width: p.steps ? 260px : parent.width;
+                height: parent.height;
+                border-radius: Shape.key;
+                clicked => {
+                    if (i == 2) { root.send("{\"cmd\":\"song_gapless\"}"); }
+                    if (i < 2) { root.focus-wheel(p.cmd, "{\"cmd\":\"" + p.cmd + "\",\"" + p.unit + "\":%D}", 1); }
+                }
+                Text { x: 16px; y: 8px; width: (p.steps ? 240px : parent.width - 24px); text: p.name; font-size: Type.sz(18px); font-weight: 600; color: Palette.text2; overflow: elide; }
+                Text { x: 16px; y: 36px; width: (p.steps ? 240px : parent.width - 24px); text: p.val; font-size: Type.sz(22px); font-weight: 700; color: p.on ? Palette.edit : Palette.text; overflow: elide; }
+            }
+            for d[j] in [-1, 1]: Pressable {
+                x: parent.width - 126px + j * 66px;
+                y: 8px;
+                width: 60px;
+                height: 60px;
+                visible: p.steps;
+                border-radius: Shape.key;
+                background: Palette.button;
+                clicked => {
+                    root.focus-wheel(p.cmd, "{\"cmd\":\"" + p.cmd + "\",\"" + p.unit + "\":%D}", p.d);
                     root.send("{\"cmd\":\"" + p.cmd + "\",\"" + p.unit + "\":" + (d * p.d) + "}");
                 }
                 Text { width: parent.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; text: (d > 0 ? "+" : "−") + p.d; font-size: Type.sz(18px); color: Palette.text; }
@@ -5758,7 +5983,7 @@ export component App inherits Window {
         // Scale lock (2026-12-11): wrong keys play the right note, before it sounds. Each card
         // steps on with a tap; LOCK goes Off, Scale, Chord, Chord + scale, Off; KEY steps its own key up
         // a semitone (and makes it this sound's own).
-        Label { x: 24px; y: 540px; text: "SCALE LOCK  ·  " + (root.lock-has ? root.lock-label.to-uppercase() : "EVERY KEY PLAYS AS IT IS"); }
+        Label { x: 24px; y: 562px; text: "SCALE LOCK  ·  " + (root.lock-has ? root.lock-label.to-uppercase() : "EVERY KEY PLAYS AS IT IS"); }
         for c[i] in [
             { name: "Lock", val: root.lock-mode, on: root.lock-has, f: !root.lock-has ? "add" : root.lock-mode == "Chord + scale" ? "remove" : "mode", shown: true },
             { name: "Key from", val: root.lock-key-from, on: root.lock-has && root.lock-key-from != "Song", f: "key_from", shown: root.lock-has },
@@ -5769,9 +5994,9 @@ export component App inherits Window {
             { name: "White keys", val: root.lock-white ? "Scale" : "Off", on: root.lock-white, f: "white_keys", shown: root.lock-has },
         ]: Pressable {
             x: 24px + i * 176px;
-            y: 560px;
+            y: 582px;
             width: 168px;
-            height: 80px;
+            height: 76px;
             visible: c.shown;
             border-radius: Shape.key;
             background: Palette.card;
@@ -6603,7 +6828,7 @@ export component App inherits Window {
 
     // ---------------------------------------------------------------- edge swipes between pages
     // In from the right edge: the next page (Perform, Sound, Setlist); in from the left: back.
-    out property <bool> edges-free: !root.engine-open && !root.levels-open && !root.library-open && !root.rename-open && !root.setups-open && !root.shortcuts-open && !root.bank-open && !root.save-open && !root.mixer-open && !root.samples-open && !root.pedals-open && !root.fx-open && !root.picker-open && !root.fx-picker-open && !root.presets-open && !root.touch-open && !root.pads-open && !root.morphs-open && !root.updates-open && !root.feedback-open && !root.wifi-open && !root.midi-open && !root.store-open && !root.sounds-open && !root.same-open && !root.help-open && !root.s4-open && !root.panel-open;
+    out property <bool> edges-free: !root.engine-open && !root.levels-open && !root.library-open && !root.rename-open && !root.setups-open && !root.shortcuts-open && !root.bank-open && !root.save-open && !root.mixer-open && !root.samples-open && !root.pedals-open && !root.fx-open && !root.picker-open && !root.fx-picker-open && !root.presets-open && !root.touch-open && !root.pads-open && !root.morphs-open && !root.updates-open && !root.feedback-open && !root.wifi-open && !root.midi-open && !root.store-open && !root.welcome-open && !root.sounds-open && !root.same-open && !root.help-open && !root.s4-open && !root.panel-open;
     if root.edges-free && !root.simple: Swipe {
         x: 0;
         y: 72px;
@@ -7275,6 +7500,8 @@ export component App inherits Window {
             reduction: root.reduction;
             reduction-text: root.reduction-text;
             limiter-on: root.limiter-on;
+            hpf-hz: root.hpf-hz;
+            mono-mode: root.mono-mode;
             spectrum: root.spectrum;
             load-pct: root.load-pct;
             dropouts: root.dropouts;
@@ -7435,6 +7662,42 @@ export component App inherits Window {
         choose(i) => { root.library-choose(i); }
         go-auto => { root.library-auto-pick(); }
         close => { root.library-open = false; }
+    }
+
+    if root.welcome-open && !root.wifi-open: WelcomeSheet {
+        x: 0;
+        y: 72px;
+        width: parent.width;
+        height: 664px;
+        packs: root.welcome-packs;
+        phase: root.welcome-phase;
+        status: root.welcome-status;
+        install-label: root.welcome-install-label;
+        can-install: root.welcome-can-install;
+        failed: root.welcome-failed;
+        wifi-name: root.wifi-name;
+        toggle(i) => { root.welcome-toggle(i); }
+        install => { root.welcome-install(); }
+        stop => { root.welcome-stop(); }
+        wifi => { root.wifi-open = true; root.wifi-pick = -1; root.wifi-refresh(); }
+        again => { root.welcome-again(); }
+        close(answered) => {
+            if (answered) { root.welcome-answered(); }
+            root.welcome-open = false;
+        }
+        // My presets on the factory steps; without a song yet, on a Jam.
+        presets => {
+            root.welcome-answered();
+            root.welcome-open = false;
+            if (root.rows.length == 0) { root.jam(); }
+            root.send("{\"cmd\":\"library\"}");
+            root.bank-tab = 0;
+            root.bank-source = "factory";
+            root.bank-letter = "";
+            root.bank-page = 0;
+            root.bank-open = true;
+            root.bank-refresh();
+        }
     }
 
     if root.setups-open: SetupsSheet {

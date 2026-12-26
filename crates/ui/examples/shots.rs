@@ -32,6 +32,11 @@ fn main() {
     if std::env::var("SHOTS_SAMPLES").is_ok() {
         return sample_shots(&set, &source, &out);
     }
+    // First setup (src/welcome.rs). SHOTS_WELCOME=1: only these.
+    welcome_shots(&out);
+    if std::env::var("SHOTS_WELCOME").is_ok() {
+        return;
+    }
     // Get sounds (src/sounds.rs). SHOTS_SOUNDS=1: only these.
     sounds_shots(&set, &source, &out);
     if std::env::var("SHOTS_SOUNDS").is_ok() {
@@ -818,7 +823,9 @@ fn main() {
         let snap = ui::render_extra(&st6, Page::Sound, move |app| {
             app.set_bank_open(true);
             app.set_bank_tab(0);
-            app.set_bank_confirm(1);
+            app.set_trying_tab(0);
+            app.set_trying_name(library.first().map(|p| p.name.as_str()).unwrap_or("").into());
+            app.set_trying_count("1 / 4".into());
             ui::apply_presets(app, &library);
         })
         .expect("render");
@@ -1633,7 +1640,7 @@ fn synth_shots(set: &setlist::Set, source: &Source, out: &std::path::Path) {
     use live_synth_dsp::presets::{values, PRESETS};
     let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/live-synth/liveos-panel.json");
     let panel = rig::panel::Panel::load(&file).expect("Live Synth's panel file");
-    let preset = PRESETS.iter().position(|p| p.name == "Sync Lead").unwrap_or(0);
+    let preset = PRESETS.iter().position(|p| p.name == "Cars Unison").unwrap_or(0);
     let all = values(&PRESETS[preset]);
     let ask = |q: serde_json::Value| -> Option<String> { Some(live_synth_dsp::panel_answer(&q, &all, preset).to_string()) };
     let mut view = rig::proto::S4View { kind: "live synth".into(), layer: String::new(), panel: panel.clone(), ..Default::default() };
@@ -1711,5 +1718,83 @@ fn sounds_shots(set: &setlist::Set, source: &Source, out: &std::path::Path) {
         let p = out.join(format!("{name}.png"));
         write_png(&snap, &p);
         println!("{}", p.display());
+    }
+}
+
+/// First setup in each of its steps. Sizes as the catalogs had them on 2026-12-22.
+fn welcome_shots(out: &std::path::Path) {
+    use ui::store::{Job, Store};
+    use ui::welcome::{Welcome, PACKS};
+    let sizes: [(&str, &str, u64); 16] = [
+        ("frodhes", "Frodhes", 10_206_003),
+        ("sonix", "Sonix", 134_905_868),
+        ("setbfree-organ", "setBfree Organ", 458_364),
+        ("setbfree-leslie", "setBfree Leslie", 207_137),
+        ("obxdmpc", "OB-Xd MPC", 15_418_128),
+        ("dexed-dx7", "Dexed", 7_545_983),
+        ("dragonfly-hall", "Dragonfly Hall", 2_552_412),
+        ("dragonfly-plate", "Dragonfly Plate", 1_217_595),
+        ("poli-delay", "Poli-delay", 5_530_484),
+        ("triphase-chorus", "TriPhase Chorus", 308_613),
+        ("phs-103", "Phaser PHS-103", 8_982_619),
+        ("wobblez", "Wobblez", 3_863_158),
+        ("rodent-drive", "Rodent Drive", 1_915_673),
+        ("liminal-amp", "Liminal Amp", 5_858_251),
+        ("segeda-fet-compressor", "FET Compressor", 5_488_391),
+        ("eq-artist", "EQ Artist", 546_894),
+    ];
+    let entries: Vec<rig::catalog::Entry> = sizes.iter().map(|(id, name, size)| rig::catalog::Entry { id: (*id).into(), name: (*name).into(), size: *size, version: "1.0".into(), ..Default::default() }).collect();
+    let store = || Store { entries: entries.clone(), free: Some(41_300_000_000), ..Default::default() };
+    let sounds = || ui::sounds::Sounds { kits: live_kit::catalog::Catalog::parse(live_kit::library::BUILT_IN).expect("built-in catalog").kits, ..Default::default() };
+    let have = |so: &mut ui::sounds::Sounds, n: usize| {
+        for id in &PACKS[3].kits[..n] {
+            let name = live_kit::catalog::file_name(&so.kit(id).expect("kit").name);
+            so.installed.push(live_kit::library::Installed { name, kind: "sampler".into(), category: String::new(), credit: String::new(), path: Default::default(), bytes: 1 });
+        }
+    };
+    let mut shots: Vec<(&str, Welcome, Store, ui::sounds::Sounds, &str)> = Vec::new();
+    shots.push(("welcome-offline", Welcome::default(), Store::default(), sounds(), ""));
+    let mut w = Welcome::default();
+    shots.push(("welcome-pick", w.clone(), store(), sounds(), "Rehearsal room"));
+    w.toggle(1);
+    w.started = true;
+    let (mut st, mut so) = (store(), sounds());
+    for id in PACKS[0].plugins.iter().chain(&PACKS[2].plugins[..3]) {
+        st.installed.insert((*id).into(), "1.0".into());
+    }
+    st.busy = Some((PACKS[2].plugins[3].into(), Job::Install));
+    st.queue = PACKS[2].plugins[4..].iter().map(|x| x.to_string()).collect();
+    have(&mut so, 5);
+    so.busy = Some((PACKS[3].kits[5].into(), 0.42));
+    so.queue = PACKS[3].kits[6..].iter().map(|x| x.to_string()).collect();
+    shots.push(("welcome-installing", w.clone(), st, so, "Rehearsal room"));
+    let (mut st, mut so) = (store(), sounds());
+    for (id, _, _) in sizes {
+        st.installed.insert(id.into(), "1.0".into());
+    }
+    have(&mut so, 17);
+    let all = Welcome { started: true, ..Default::default() };
+    let installed = st.installed.clone();
+    shots.push(("welcome-failed", all.clone(), st, so, "Rehearsal room"));
+    let (mut st, mut so) = (store(), sounds());
+    st.installed = installed;
+    have(&mut so, 20);
+    shots.push(("welcome-done", all, st, so, "Rehearsal room"));
+    let stage = Stage::new(setlist::Set::empty("No set yet"), Source::Demo, Position::start());
+    for (name, w, st, so, wifi) in shots {
+        let v = w.view(&st, &so);
+        for light in [false, true] {
+            let v = v.clone();
+            let snap = ui::render_extra(&stage, Page::Setlist, move |app| {
+                slint::ComponentHandle::global::<ui::Palette>(app).set_light(light);
+                ui::apply_welcome(app, &v);
+                app.set_wifi_name(wifi.into());
+                app.set_welcome_open(true);
+            })
+            .expect("render");
+            let p = out.join(format!("{name}{}.png", if light { "-light" } else { "" }));
+            write_png(&snap, &p);
+            println!("{}", p.display());
+        }
     }
 }

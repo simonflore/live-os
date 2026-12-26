@@ -712,20 +712,15 @@ fn spawn(base: &Path, vsthost: &Path, m: &mut Managed, caps: Option<&crate::cgro
     m.busy_since = None;
     m.spawned_at = Instant::now();
     let mut cmd = Command::new(vsthost);
-    // Its own memory cap, joined before it runs: all it maps while loading counts.
+    // Its own memory cap, joined by `vsthost` at the very start of `main()` via `--cgroup` before
+    // opening SHM or loading the plugin: all it maps counts, while avoiding `CommandExt::pre_exec`
+    // so Rust uses `posix_spawn()` instead of full `fork()` inside `mlockall()` `lived` (which
+    // otherwise triggers `mmap_write_lock` stalls and COW faults on the FIFO 80 render thread).
     // Kills counted before (an earlier engine, an earlier host) are not this one's.
     m.cap_kills = caps.map_or(0, |c| c.oom_kills(m.id.0 as usize));
-    let procs = caps.and_then(|c| c.slot(m.id.0 as usize).map_err(|e| eprintln!("engine: slot {} starts without a memory cap: {e}", m.id.0)).ok());
+    let procs = caps.and_then(|c| c.slot_procs_path(m.id.0 as usize).map_err(|e| eprintln!("engine: slot {} starts without a memory cap: {e}", m.id.0)).ok());
     if let Some(procs) = procs {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: `join` only writes to an open descriptor (async-signal-safe). A refusal leaves
-        // the host outside its cap, still started.
-        unsafe {
-            cmd.pre_exec(move || {
-                let _ = crate::cgroup::join(&procs);
-                Ok(())
-            });
-        }
+        cmd.arg("--cgroup").arg(&procs);
     }
     let child = cmd
         .arg("--region")

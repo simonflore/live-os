@@ -1,23 +1,23 @@
 # My presets
-lead: Your library: whole steps and single sounds saved with PRESET, and programs imported from other instruments. Loading one copies it into the song; the song keeps its own copy after that.
-
-## One by one
-area: 330 94 180 44
-Tries the presets on this step one after another, from the letter you picked: the wheel, + and − (or the footswitch) go on to the next. Nothing is saved until Add to song.
-try: Tap One by one, then turn the wheel.
+lead: Your library of whole steps and single sounds. Tap any card or turn the wheel to audition live without touching your song; push the wheel (or tap Keep / Add to step) to keep it, or Cancel to put the step back.
 
 ## Steps or sounds
-area: 520 88 248 56
-[STEPS]: a whole step, every sound with its zones and effects. [SOUNDS]: one sound, added to the step.
+area: 472 86 246 54
+[STEPS]: a whole step, every sound with its zones and effects. [SOUNDS]: one sound, previewed solo and added to your step's existing layers when you tap Add to step.
+
+## Sources
+area: 24 150 570 40
+Filter by where presets came from (All, Factory, Mine, Imported). The wheel and + / − step only through the active source.
 
 ## Letters
-area: 24 160 1232 58
-Narrow the list to names starting with a letter.
+area: 24 198 1232 44
+Narrow the grid to names starting with a letter.
 
 ## The presets
-area: 24 228 1132 468
-Tap one to load it. A step preset over a step that has sounds asks first: tap it again to replace them.
+area: 24 252 1140 446
+hands: WHEEL | WHEEL PUSH | + | − | SHIFT
+Tap any card to audition it live while the grid stays open. Turn the wheel (or press + / −) to step through cards; SHIFT + wheel jumps letters. Tap Hide list to drop to the compact bottom bar while keeping the keys live.
 
 ## Pages
-area: 1176 228 80 472
+area: 1176 252 80 446
 ▲ ▼ turn the pages.

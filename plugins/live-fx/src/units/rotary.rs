@@ -7,7 +7,7 @@
 //! their own inertia, the horn quickly, the heavy drum slowly; Stop lets them coast to rest.
 
 use super::Ctx;
-use crate::dsp::{blend, db, expo, soft, Biquad, Carve, Line, Shape, Smooth};
+use crate::dsp::{blend, db, expo, AdaaTanh, Biquad, Carve, Line, Shape, Smooth};
 use crate::types::K;
 use std::f32::consts::TAU;
 
@@ -41,12 +41,14 @@ impl Rotor {
         self.angle += self.speed / rate;
         self.angle -= self.angle.floor();
         self.line.push(pool, x);
-        let (s, c) = (TAU * self.angle).sin_cos();
+        let (s0, c0) = (TAU * self.angle).sin_cos();
+        // Second mic offset by 105 deg (not 180 deg) so stereo stays wide while summing to mono
+        // keeps classic Leslie AM pulse instead of cancelling out completely.
+        let (s1, c1) = (TAU * (self.angle + 105.0 / 360.0)).sin_cos();
         let ms = 0.001 * rate;
         let mut out = [0.0; 2];
         for (m, o) in out.iter_mut().enumerate() {
-            // The microphones face each other across the cabinet.
-            let (sm, cm) = if m == 0 { (s, c) } else { (-s, -c) };
+            let (sm, cm) = if m == 0 { (s0, c0) } else { (s1, c1) };
             let d = (self.centre_ms + self.swing_ms * depth * sm) * ms;
             *o = self.line.tap_cubic(pool, d + 2.0) * (1.0 - self.am * depth * (0.5 - 0.5 * cm));
         }
@@ -64,6 +66,9 @@ pub struct Rotary {
     horn: Rotor,
     drum: Rotor,
     xo: [Biquad; 2],
+    /// Leslie 122 horn driver roll-off (~5.5 kHz) so driven overdrive stays warm on PA tweeters.
+    horn_lp: Biquad,
+    sat: AdaaTanh,
     drive: Smooth,
 }
 
@@ -72,9 +77,11 @@ impl Rotary {
         let mut xo = [Biquad::default(); 2];
         xo[0].set(Shape::Low, rate, 800.0, 0.6, 0.0);
         xo[1].set(Shape::High, rate, 800.0, 0.6, 0.0);
+        let mut horn_lp = Biquad::default();
+        horn_lp.set(Shape::Low, rate, 5500.0, 0.707, 0.0);
         let mut drive = Smooth::new(1.0);
         drive.set_time(rate, 20.0);
-        Rotary { rate, horn: Rotor::new(c, rate, 0.9, 1.6, 0.55), drum: Rotor::new(c, rate, 0.35, 1.0, 0.3), xo, drive }
+        Rotary { rate, horn: Rotor::new(c, rate, 0.9, 1.6, 0.55), drum: Rotor::new(c, rate, 0.35, 1.0, 0.3), xo, horn_lp, sat: AdaaTanh::default(), drive }
     }
 
     /// Knobs: speed (stop, slow, fast), drive, balance (±: drum..horn), accel, width.
@@ -92,9 +99,9 @@ impl Rotary {
         let width = k[4].clamp(0.0, 1.0);
         for n in 0..l.len() {
             let g = self.drive.next(pre);
-            let x = soft(0.5 * (l[n] + r[n]) * g) * comp;
+            let x = self.sat.process(0.5 * (l[n] + r[n]) * g) * comp;
             let lo = self.xo[0].process(x);
-            let hi = self.xo[1].process(x);
+            let hi = self.horn_lp.process(self.xo[1].process(x));
             let (h0, h1) = self.horn.process(pool, hi, ht, hk, rate, 1.0);
             let (d0, d1) = self.drum.process(pool, lo, dt, dk, rate, 1.0);
             let (a, b) = (h0 * hg + d0 * dg, h1 * hg + d1 * dg);

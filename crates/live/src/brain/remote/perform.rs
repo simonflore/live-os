@@ -54,10 +54,10 @@ impl Brain {
             Ask::ArpPatterns => (json!({ "patterns": rig::arp_lib::PATTERNS.iter().map(|p| json!({ "name": p.name, "style": p.style })).collect::<Vec<_>>() }), None),
             Ask::SetArp { layer, remove, pattern, settings, replace } => self.remote_set_arp(layer, remove, pattern, settings, replace, o)?,
             Ask::SetScaleLock { layer, remove, settings, replace } => self.remote_set_scale_lock(layer, remove, settings, replace, o)?,
-            Ask::SetMorph { target, source, param, from, to } => self.remote_set_morph(target, &source, &param, from, Some(to), h)?,
-            Ask::RemoveMorph { target, source, param } => self.remote_set_morph(target, &source, &param, None, None, h)?,
+            Ask::SetMorph { target, source, param, from, to } => self.remote_set_morph(target, &source, &param, from, Some(to), h, o)?,
+            Ask::RemoveMorph { target, source, param } => self.remote_set_morph(target, &source, &param, None, None, h, o)?,
             Ask::RestoreMorphs { target, morphs } => {
-                self.set_morphs(target, morphs, h)?;
+                self.set_morphs(target, morphs, h, o)?;
                 (json!({ "restored": true }), None)
             }
             Ask::SetStep(e) => (self.remote_set_step(e, h, o)?, None),
@@ -206,7 +206,7 @@ impl Brain {
 
     /// Target `t`'s morph list becomes `list`: a parameter whose morph went stays where its
     /// source at rest left it; the rest go where their sources are.
-    fn set_morphs(&mut self, t: Target, list: Vec<Morph>, h: &mut dyn Hosts) -> Result<(), String> {
+    fn set_morphs(&mut self, t: Target, list: Vec<Morph>, h: &mut dyn Hosts, o: &mut dyn Out) -> Result<(), String> {
         let old = self.morph_list(t)?;
         if !self.step_is_own() {
             return Err(format!("This step plays the sounds of {}: give it its own first (set_step own)", self.shared_name().unwrap_or_default()));
@@ -227,6 +227,7 @@ impl Brain {
             Target::Rack { .. } => self.edit_step_fx(|fx| fx.morphs = list),
         }
         self.apply_morphs_of(true, h);
+        self.refresh_midi(o);
         self.refresh(h);
         self.refresh_perform(h);
         self.changed = true;
@@ -234,7 +235,7 @@ impl Brain {
     }
 
     /// A morph set (`to`) or taken away (None), with how to take it back.
-    fn remote_set_morph(&mut self, t: Target, source: &str, param: &ParamRef, from: Option<f32>, to: Option<f32>, h: &mut dyn Hosts) -> Result<(Value, Option<Ask>), String> {
+    fn remote_set_morph(&mut self, t: Target, source: &str, param: &ParamRef, from: Option<f32>, to: Option<f32>, h: &mut dyn Hosts, o: &mut dyn Out) -> Result<(Value, Option<Ask>), String> {
         super::finite(&[("from", from), ("to", to)])?;
         let src = MorphSource::from_label(&source.to_lowercase()).ok_or_else(|| format!("A morph source is wheel, aftertouch, pedal, q1..q4 or cc<port>.<controller>, not '{source}'"))?;
         if let (Some(_), MorphSource::Knob(k)) = (to, src) {
@@ -267,7 +268,7 @@ impl Brain {
             }
             (None, None) => return Err(format!("{name} has no {} morph here", src.label())),
         }
-        self.set_morphs(t, list.clone(), h)?;
+        self.set_morphs(t, list.clone(), h, o)?;
         self.message = match to {
             Some(_) => format!("Claude set a {} morph on {name}", src.label()),
             None => format!("Claude removed the {} morph on {name}", src.label()),
@@ -606,6 +607,8 @@ impl Brain {
             eq_low_db: e.eq_low_db.map(|_| self.eq[0]),
             eq_mid_db: e.eq_mid_db.map(|_| self.eq[1]),
             eq_high_db: e.eq_high_db.map(|_| self.eq[2]),
+            hpf_hz: e.hpf_hz.map(|_| self.hpf_hz),
+            mono: e.mono.as_ref().map(|_| self.mono.name().to_string()),
             limiter: e.limiter.map(|_| self.limiter),
             boost_db: e.boost_db.map(|_| self.boost_db),
             line_db: e.line_db.map(|_| self.line_db),
@@ -613,6 +616,10 @@ impl Brain {
             scenes: e.scenes.map(|_| self.scenes),
             chord_detect: e.chord_detect.map(|_| self.chord_detect),
             tempo_source: e.tempo_source.as_ref().map(|_| self.tempo_source.as_str().to_string()),
+        };
+        let mono = match e.mono.as_deref() {
+            Some(s) => Some(sounds::MonoMode::from_name(&s.to_lowercase()).ok_or_else(|| format!("mono is off, sum or left, not '{s}'"))?),
+            None => None,
         };
         let source = match e.tempo_source.as_deref() {
             Some(s) => Some(sounds::TempoSource::parse(s).ok_or_else(|| format!("tempo_source is one of {}", sounds::TempoSource::ALL.map(|t| t.as_str()).join(", ")))?),
@@ -627,6 +634,14 @@ impl Brain {
         }
         if eq {
             o.render(ToRender::Eq(self.eq));
+        }
+        if let Some(hz) = e.hpf_hz {
+            self.hpf_hz = sounds::snap_hpf_hz(hz);
+            o.render(ToRender::Hpf(self.hpf_hz as f32));
+        }
+        if let Some(m) = mono {
+            self.mono = m;
+            o.render(ToRender::Mono(mono_code(m)));
         }
         if let Some(on) = e.limiter {
             self.limiter = on;
@@ -664,6 +679,7 @@ impl Brain {
     pub(super) fn settings_json(&self) -> Value {
         json!({
             "eq_low_db": r2(self.eq[0]), "eq_mid_db": r2(self.eq[1]), "eq_high_db": r2(self.eq[2]),
+            "hpf_hz": self.hpf_hz, "mono": self.mono.name(),
             "limiter": self.limiter, "boost_db": self.boost_db, "line_db": r2(self.line_db), "clock_out": self.clock_out, "scenes": self.scenes,
             "chord_detect": self.chord_detect, "heard_key": self.harmony_view().1, "chord": self.harmony_view().2,
             "tempo_source": self.tempo_source.as_str(), "tempo_followed": self.followed_bpm().map(|b| (b * 10.0).round() / 10.0), "follow": self.follow_label(),

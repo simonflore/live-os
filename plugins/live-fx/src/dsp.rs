@@ -70,6 +70,102 @@ pub fn soft(x: f32) -> f32 {
     x * (27.0 + x * x) / (27.0 + 9.0 * x * x)
 }
 
+/// Sanitizes a sample for ADAA evaluation in `f64`: NaN -> 0, ±Inf -> finite saturated rail so
+/// `(f - f1) / d` never produces `inf / inf = NaN` and poisons downstream IIR filters.
+#[inline]
+fn adaa_in(x: f32) -> f64 {
+    if x.is_finite() {
+        x as f64
+    } else if x.is_nan() {
+        0.0
+    } else {
+        x.signum() as f64 * 1e4
+    }
+}
+
+/// First-order antiderivative antialiasing (ADAA) for `tanh(x)` in `f64`: cuts high-frequency
+/// aliasing on driven amps, filters and rotary speakers at 44.1 kHz without oversampling latency
+/// or `f32` catastrophic cancellation on quiet tails.
+#[derive(Clone, Copy, Default)]
+pub struct AdaaTanh {
+    x1: f64,
+    f1: f64,
+}
+
+impl AdaaTanh {
+    /// Starts primed at DC level `init_x` (e.g. an amp's bias), avoiding a sample-0 pop on silence.
+    pub fn new(init_x: f32) -> AdaaTanh {
+        let x1 = adaa_in(init_x);
+        AdaaTanh { x1, f1: Self::anti(x1) }
+    }
+
+    #[inline]
+    fn anti(x: f64) -> f64 {
+        // ln(cosh(x)) = |x| + ln(1 + exp(-2|x|)) - ln(2), overflow-free for all finite x.
+        let a = x.abs();
+        a + (-2.0 * a).exp().ln_1p() - std::f64::consts::LN_2
+    }
+
+    #[inline]
+    pub fn process(&mut self, x: f32) -> f32 {
+        let x = adaa_in(x);
+        let f = Self::anti(x);
+        let d = x - self.x1;
+        let y = if d.abs() < 1e-4 { (0.5 * (x + self.x1)).tanh() } else { (f - self.f1) / d };
+        self.x1 = x;
+        self.f1 = f;
+        y as f32
+    }
+}
+
+/// First-order ADAA for cubic hard clip (`1.5x - 0.5x^3` on `[-1, 1]`, clamped outside) in `f64`.
+#[derive(Clone, Copy, Default)]
+pub struct AdaaCubic {
+    x1: f64,
+    f1: f64,
+}
+
+impl AdaaCubic {
+    /// Starts primed at DC level `init_x`, avoiding a sample-0 pop on biased amp models.
+    pub fn new(init_x: f32) -> AdaaCubic {
+        let x1 = adaa_in(init_x);
+        AdaaCubic { x1, f1: Self::anti(x1) }
+    }
+
+    #[inline]
+    pub fn eval(x: f32) -> f32 {
+        Self::eval_f64(adaa_in(x)) as f32
+    }
+
+    #[inline]
+    fn eval_f64(x: f64) -> f64 {
+        let x = x.clamp(-1.0, 1.0);
+        1.5 * x - 0.5 * x * x * x
+    }
+
+    #[inline]
+    fn anti(x: f64) -> f64 {
+        let a = x.abs();
+        if a <= 1.0 {
+            let x2 = a * a;
+            0.75 * x2 - 0.125 * x2 * x2
+        } else {
+            a - 0.375
+        }
+    }
+
+    #[inline]
+    pub fn process(&mut self, x: f32) -> f32 {
+        let x = adaa_in(x);
+        let f = Self::anti(x);
+        let d = x - self.x1;
+        let y = if d.abs() < 1e-4 { Self::eval_f64(0.5 * (x + self.x1)) } else { (f - self.f1) / d };
+        self.x1 = x;
+        self.f1 = f;
+        y as f32
+    }
+}
+
 /// A one-pole smoother for a value set per block and used per sample.
 #[derive(Clone, Copy, Default)]
 pub struct Smooth {
@@ -455,5 +551,48 @@ mod tests {
         assert_eq!(division(0.0).1, "1/32");
         assert_eq!(division(1.0).1, "2/1");
         assert_eq!(division(0.6).1, "1/4");
+    }
+
+    #[test]
+    fn adaa_is_quiet_clean_bounded_at_high_drive_and_inf_safe() {
+        // Quiet -60 dBFS sine: f64 ADAA keeps quantization error far below -100 dBFS.
+        let mut s = AdaaTanh::default();
+        let amp = 1e-3f32;
+        let mut max_err = 0.0f32;
+        let mut prev = 0.0f32;
+        for i in 0..4096 {
+            let x = amp * (TAU * 440.0 * i as f32 / 44_100.0).sin();
+            let y = s.process(x);
+            if i > 1 {
+                // Linear region: 1st-order ADAA equals 0.5*(x + prev) within tiny cubic term.
+                max_err = max_err.max((y - 0.5 * (x + prev)).abs());
+            }
+            prev = x;
+        }
+        assert!(max_err < 1e-7, "quiet signal cancellation error too large: {max_err}");
+
+        // High drive across step sizes near 1e-4 must never overshoot ±1.0.
+        let mut s = AdaaTanh::new(10.0);
+        for i in 0..2000 {
+            let x = 10.0 + i as f32 * 0.000105;
+            let y = s.process(x);
+            assert!(y.is_finite() && y.abs() <= 1.000001, "overshoot at x={x}: y={y}");
+        }
+
+        // ±Inf and NaN never produce NaN or poison subsequent samples.
+        let mut st = AdaaTanh::default();
+        let mut sc = AdaaCubic::default();
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 0.25, -0.25] {
+            let yt = st.process(bad);
+            let yc = sc.process(bad);
+            assert!(yt.is_finite() && yt.abs() <= 1.000001, "AdaaTanh({bad}) = {yt}");
+            assert!(yc.is_finite() && yc.abs() <= 1.000001, "AdaaCubic({bad}) = {yc}");
+        }
+
+        // Primed at bias: sample 0 on DC bias gives exact tanh(bias) / eval(bias) (no pop).
+        let mut sb = AdaaTanh::new(0.22);
+        assert!((sb.process(0.22) - 0.22f32.tanh()).abs() < 1e-6);
+        let mut cb = AdaaCubic::new(0.05);
+        assert!((cb.process(0.05) - AdaaCubic::eval(0.05)).abs() < 1e-6);
     }
 }

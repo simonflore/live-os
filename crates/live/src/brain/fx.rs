@@ -59,20 +59,33 @@ impl Brain {
     }
 
     /// Starts the sound on slot `s` its own chain with `state`'s units, or gives the chain it
-    /// has those units if it holds others.
+    /// has those units if it holds others. When an existing chain is still ringing with another
+    /// sound, it is moved to `bus_tails` to ring out and a fresh chain takes `state` (when a
+    /// slot and bus are free), avoiding an in-place SetState glitch on Own FX.
     pub(super) fn give_insert(&mut self, s: usize, state: &PluginState, h: &mut dyn Hosts, o: &mut dyn Out) {
         let mut state = state.clone();
         fxunits::with_clocks(&mut state); // a chain given before keeps no Clock of its old units
         let state = &state;
-        if let Some(&(r, _)) = self.inserts.get(&s) {
-            if self.insert_given.get(&r) != Some(state) {
-                h.remember(r, state); // first: a host restarted mid-call comes back with this sound
-                if h.call(r, Req::SetState { state: state.clone() }) == Some(Resp::Ok) {
-                    self.insert_given.insert(r, state.clone());
-                    self.read_insert_name(r, h);
-                }
+        if let Some(&(r, bus)) = self.inserts.get(&s) {
+            if self.inputs.get().get(r).copied().flatten() != Some(bus as u8) {
+                self.set_input(r, Some(bus as u8), o);
             }
-            return;
+            if self.insert_given.get(&r) != Some(state) {
+                let now = Instant::now();
+                let ringing = self.keys_held & 1 << s != 0 || self.sounding(s, now) || self.sounding(r, now);
+                if ringing && self.retire_ringing_insert(s, r, bus, now) {
+                    // Retired the ringing insert to `bus_tails`; fall through to start a fresh one.
+                } else {
+                    h.remember(r, state); // first: a host restarted mid-call comes back with this sound
+                    if h.call(r, Req::SetState { state: state.clone() }) == Some(Resp::Ok) {
+                        self.insert_given.insert(r, state.clone());
+                        self.read_insert_name(r, h);
+                    }
+                    return;
+                }
+            } else {
+                return;
+            }
         }
         let taken = self.chain_buses_taken();
         let (Some(r), Some(bus)) = (self.slot_for_sound(h), CHAIN_BUSES.clone().find(|b| !taken.contains(b))) else {
@@ -89,6 +102,63 @@ impl Brain {
         self.set_input(r, Some(bus as u8), o);
         self.inserts.insert(s, (r, bus));
         self.insert_given.insert(r, state.clone());
+        self.insert_names.insert(r, String::new());
+        self.insert_at.insert(r, Instant::now());
+        self.unit_kinds.remove(&r);
+    }
+
+    /// Moves a still-ringing Own FX insert on slot `r` (bus `bus`) into `bus_tails` so its tail
+    /// finishes cleanly while a fresh host takes `s`'s new chain. Returns false if no free slot or
+    /// chain bus exists to replace it (caller falls back to in-place SetState).
+    fn retire_ringing_insert(&mut self, s: usize, r: usize, bus: usize, now: Instant) -> bool {
+        let Some(rack) = self.devtab.rack_name().map(str::to_string) else { return false };
+        let taken = self.chain_buses_taken();
+        if self.free_slot().is_none() || !CHAIN_BUSES.clone().any(|b| !taken.contains(&b)) {
+            return false;
+        }
+        let given = self.insert_given.remove(&r).unwrap_or_else(fxunits::clean_state);
+        self.inserts.remove(&s);
+        self.insert_at.remove(&r);
+        self.insert_names.remove(&r);
+        self.unit_kinds.remove(&r);
+        self.bus_tails.push((fxplugins::FxHost { slot: r, bus, plugin: rack, given }, now + BUS_TAIL));
+        true
+    }
+
+    /// Preloads the Own FX insert of idle slot `s` ahead of a transition (`ready_ahead`) so the
+    /// host is already running and loaded before the player steps onto the song. Its input bus
+    /// and silence are applied on the next `quiet_idle` (and `apply`).
+    pub(super) fn preload_insert(&mut self, s: usize, state: &PluginState, h: &mut dyn Hosts) {
+        let Some(rack) = self.devtab.rack_name().map(str::to_string) else { return };
+        if !self.devtab.installed(&self.paths.plugins, &rack) {
+            return;
+        }
+        let mut state = state.clone();
+        fxunits::with_clocks(&mut state);
+        if let Some(&(r, _)) = self.inserts.get(&s) {
+            if self.insert_given.get(&r) != Some(&state) && h.status(r) == SlotStatus::Ok {
+                h.remember(r, &state);
+                if h.call(r, Req::SetState { state: state.clone() }) == Some(Resp::Ok) {
+                    self.insert_given.insert(r, state);
+                    self.read_insert_name(r, h);
+                }
+            }
+            return;
+        }
+        // Leave headroom for instruments and spares.
+        let free = (0..NO_SLOT).filter(|&x| !self.used[x]).count();
+        if free <= 2 || !self.room_for(&rack, h) {
+            return;
+        }
+        let taken = self.chain_buses_taken();
+        let (Some(r), Some(bus)) = (self.free_slot(), CHAIN_BUSES.clone().find(|b| !taken.contains(b))) else {
+            return;
+        };
+        self.used[r] = true;
+        self.assign(h, r, &rack, &state);
+        h.remember(r, &state);
+        self.inserts.insert(s, (r, bus));
+        self.insert_given.insert(r, state);
         self.insert_names.insert(r, String::new());
         self.insert_at.insert(r, Instant::now());
         self.unit_kinds.remove(&r);

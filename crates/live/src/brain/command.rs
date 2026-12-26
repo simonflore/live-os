@@ -126,6 +126,9 @@ impl Brain {
             Cmd::Transpose { delta } => self.edit_layer(o, |l| l.transpose = (l.transpose as i32 + delta).clamp(-48, 48) as i8),
             Cmd::Level { delta_db } => self.edit_layer(o, |l| l.level_db = (l.level_db + delta_db).clamp(-40.0, 12.0)),
             Cmd::Mute => {
+                if let Some(s) = self.layer_slot().filter(|&s| s < 64) {
+                    self.scene_ringing &= !(1u64 << s);
+                }
                 let ii = self.on_ii();
                 self.edit_layer(o, move |l| if ii { l.mute_ii = !l.mute_ii } else { l.mute = !l.mute })
             }
@@ -133,6 +136,7 @@ impl Brain {
             Cmd::ForgetScene => self.forget_scene(h, o),
             Cmd::SceneLayer { layer } => self.scene_layer(layer, h, o),
             Cmd::LayerSolo { layer } => {
+                self.scene_ringing = 0;
                 let key = self.cur_layers().and_then(|(ls, slots)| Some(solo_key(layer, ls.get(layer)?, *slots.get(layer)?)));
                 if let Some(s) = key.filter(|&s| s != NO_SLOT) {
                     if !self.solo.remove(&s) {
@@ -143,6 +147,9 @@ impl Brain {
             }
             Cmd::LayerLevel { layer, delta_db } => self.edit_layer_at(layer, o, |l| l.level_db = (l.level_db + delta_db).clamp(-40.0, 12.0)),
             Cmd::LayerMute { layer } => {
+                if let Some(&s) = self.cur_layers().and_then(|(_, slots)| slots.get(layer)).filter(|&&s| s < 64) {
+                    self.scene_ringing &= !(1u64 << s);
+                }
                 let ii = self.on_ii();
                 self.edit_layer_at(layer, o, move |l| if ii { l.mute_ii = !l.mute_ii } else { l.mute = !l.mute })
             }
@@ -181,6 +188,9 @@ impl Brain {
                 }
             }),
             Cmd::Sustain => self.edit_layer(o, |l| l.sustain = !l.sustain),
+            Cmd::Bend => self.edit_layer(o, |l| l.bend = !l.bend),
+            Cmd::Modwheel => self.edit_layer(o, |l| l.modwheel = !l.modwheel),
+            Cmd::Aftertouch => self.edit_layer(o, |l| l.aftertouch = !l.aftertouch),
             Cmd::Fade { delta } => self.edit_layer(o, |l| l.fade = (l.fade as i32 + delta).clamp(0, sounds::MAX_FADE as i32) as u8),
             Cmd::SongTranspose { delta } => {
                 if let Some(g) = self.song().map(|s| s.song_id.clone()) {
@@ -220,6 +230,7 @@ impl Brain {
                         };
                         self.edited();
                         self.refresh_perform(h);
+                        self.refresh_midi(o);
                     }
                 }
             }
@@ -248,11 +259,11 @@ impl Brain {
             Cmd::MorphLearn { source } => {
                 self.morph_learn_cc = false;
                 let src = sounds::MorphSource::from_label(&source);
-                self.morph_learn(src, h);
+                self.morph_learn(src, h, o);
             }
-            Cmd::MorphRemove { index } => self.morph_remove(index, h),
+            Cmd::MorphRemove { index } => self.morph_remove(index, h, o),
             Cmd::MorphEdit { index, field, delta } => self.morph_nudge(index, &field, delta, h),
-            Cmd::MorphCopy { index, source, all } => self.morph_copy(index, &source, all, h),
+            Cmd::MorphCopy { index, source, all } => self.morph_copy(index, &source, all, h, o),
             Cmd::MorphSource { .. } | Cmd::MorphEnd { .. } => {}
             Cmd::Rotary => {
                 self.rotary(h);
@@ -291,6 +302,20 @@ impl Brain {
                     self.changed = true;
                 }
             }
+            Cmd::Hpf { delta } => {
+                self.hpf_hz = sounds::step_hpf_hz(self.hpf_hz, delta);
+                o.render(ToRender::Hpf(self.hpf_hz as f32));
+                self.message = if self.hpf_hz == 0 { "Master HPF off".into() } else { format!("Master HPF {} Hz", self.hpf_hz) };
+                self.save_global();
+                self.changed = true;
+            }
+            Cmd::Mono => {
+                self.mono = self.mono.next();
+                o.render(ToRender::Mono(mono_code(self.mono)));
+                self.message = format!("Output: {}", self.mono.label());
+                self.save_global();
+                self.changed = true;
+            }
             Cmd::ForgetPedals => {
                 self.pedals.bindings.clear();
                 self.pedals.learning = None;
@@ -307,6 +332,7 @@ impl Brain {
                         self.mark = Mark::Nothing;
                         self.edited();
                         self.refresh_perform(h);
+                        self.refresh_midi(o);
                     }
                 }
             }
@@ -434,7 +460,7 @@ impl Brain {
                     self.message = e;
                 }
             }
-            Cmd::TryPresets { kind, from, letter } => self.try_presets(&kind, from, letter, h, o),
+            Cmd::TryPresets { kind, from, letter, source } => self.try_presets(&kind, from, letter, source, h, o),
             Cmd::TryMove { delta } => self.try_move(delta, h, o),
             Cmd::TryLetter { delta } => self.try_letter(delta, h, o),
             Cmd::TryKeep => self.try_keep(h, o),

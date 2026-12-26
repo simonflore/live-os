@@ -73,6 +73,43 @@ pub fn plan_when_tight(hosts: &[Host], cores: &[usize], period_us: u32, held: &[
     plan_holding(hosts, cores, period_us / 10, held)
 }
 
+/// How many of `group`'s hosts are on core `c`.
+fn count_on(hosts: &[Host], group: &[bool], c: usize) -> usize {
+    hosts.iter().zip(group).filter(|(h, &g)| g && h.cpu == c).count()
+}
+
+/// The hosts of one step (`group`) spread by number over `cores`: one move, (index in `hosts`,
+/// core), from a core with at least two more of them than another; None when they are spread or
+/// the ones to move are `held` (playing). By number, not by time: a step just loaded has not
+/// played yet, and once it plays its hosts stay where they are. Seen 2026-12-23: a step's three
+/// synths all on core 5 (61% of a block) while core 4 did nothing.
+pub fn spread_step(hosts: &[Host], group: &[bool], cores: &[usize], held: &[bool]) -> Option<(usize, usize)> {
+    let load = |c: usize| hosts.iter().filter(|h| h.cpu == c).map(|h| h.weight_us as u64).sum::<u64>();
+    let to = cores.iter().copied().min_by_key(|&c| (count_on(hosts, group, c), load(c)))?;
+    let few = count_on(hosts, group, to);
+    let i = (0..hosts.len())
+        .filter(|&i| group[i] && !held[i] && cores.contains(&hosts[i].cpu))
+        .filter(|&i| count_on(hosts, group, hosts[i].cpu) >= few + 2)
+        .max_by_key(|&i| (count_on(hosts, group, hosts[i].cpu), std::cmp::Reverse(hosts[i].weight_us)))?;
+    Some((i, to))
+}
+
+/// As `plan_when_tight`, never a move that puts more of a step's hosts (`groups`) together than
+/// there were on the core the host leaves: the balancer sees only what played lately, and would
+/// put a step's silent synth beside its others (seen 2026-12-23, slot 21 from core 4 to 5).
+pub fn plan_keeping_apart(hosts: &[Host], cores: &[usize], period_us: u32, held: &[bool], groups: &[Vec<bool>]) -> Option<Vec<usize>> {
+    let mut held = held.to_vec();
+    loop {
+        let next = plan_when_tight(hosts, cores, period_us, &held)?;
+        let i = (0..hosts.len()).find(|&i| next[i] != hosts[i].cpu)?;
+        let stacks = groups.iter().any(|g| g[i] && count_on(hosts, g, next[i]) + 1 > count_on(hosts, g, hosts[i].cpu));
+        if !stacks {
+            return Some(next);
+        }
+        held[i] = true; // this one stays: is there another move that helps?
+    }
+}
+
 /// The busiest of `cores` cores when hosts of these times per block are spread at best
 /// (heaviest first, each on the core with the least so far).
 pub fn spread_worst(weights_us: &[u32], cores: usize) -> u32 {
@@ -174,6 +211,58 @@ mod tests {
         assert_eq!(plan_when_tight(&calm, &[4, 5, 6], period, &[false; 4]), None);
         let full = [h(4, 1000), h(4, 300), h(5, 900), h(6, 200)]; // core 4 at 90%
         assert!(plan_when_tight(&full, &[4, 5, 6], period, &[false; 4]).is_some());
+    }
+
+    /// Runs `spread_step` until it settles.
+    fn spread_all(hosts: &mut [Host], group: &[bool], held: &[bool]) -> usize {
+        let mut moves = 0;
+        while let Some((i, c)) = spread_step(hosts, group, &[4, 5, 6], held) {
+            hosts[i].cpu = c;
+            moves += 1;
+            assert!(moves < 20, "it settles");
+        }
+        moves
+    }
+
+    /// Seen 2026-12-23: a jam's three synths (slots 7, 19, 21) all on core 5, core 4 idle.
+    #[test]
+    fn a_steps_silent_synths_get_a_core_each() {
+        // The last two are other songs' hosts.
+        let mut hosts = [h(5, 0), h(5, 0), h(5, 0), h(6, 40), h(4, 10)];
+        let step = [true, true, true, false, false];
+        assert_eq!(spread_all(&mut hosts, &step, &[false; 5]), 2);
+        let mut cores: Vec<usize> = hosts[..3].iter().map(|x| x.cpu).collect();
+        cores.sort_unstable();
+        assert_eq!(cores, [4, 5, 6]);
+        assert_eq!((hosts[3].cpu, hosts[4].cpu), (6, 4), "the others stay");
+    }
+
+    #[test]
+    fn a_step_already_spread_or_playing_is_left_alone() {
+        let step = [true; 5];
+        assert_eq!(spread_step(&[h(4, 9), h(4, 9), h(5, 9), h(5, 9), h(6, 9)], &step, &[4, 5, 6], &[false; 5]), None);
+        let stacked = [h(5, 300), h(5, 300), h(5, 0)];
+        assert_eq!(spread_step(&stacked, &[true; 3], &[4, 5, 6], &[true; 3]), None, "all play");
+        assert_eq!(spread_step(&stacked, &[true; 3], &[4, 5, 6], &[true, true, false]).map(|m| m.0), Some(2), "the silent one goes");
+        assert_eq!(spread_step(&[h(2, 0), h(2, 0)], &[true; 2], &[4, 5, 6], &[false; 2]), None, "hosts on other cores stay");
+    }
+
+    #[test]
+    fn among_equal_cores_the_calmest_is_taken() {
+        let hosts = [h(5, 0), h(5, 0), h(4, 500), h(6, 100)];
+        assert_eq!(spread_step(&hosts, &[true, true, false, false], &[4, 5, 6], &[false; 4]).map(|m| m.1), Some(6));
+    }
+
+    /// Seen 2026-12-23: with core 4 full of another song's piano, the balancer put the step's third
+    /// synth, silent just then, on core 5 beside the other two.
+    #[test]
+    fn a_full_core_does_not_put_a_steps_synths_together() {
+        let hosts = [h(4, 1100), h(4, 300), h(5, 100), h(5, 100), h(6, 900)];
+        let held = [true, false, false, false, false];
+        assert_eq!(plan_when_tight(&hosts, &[4, 5, 6], 1450, &held).map(|n| n[1]), Some(5), "by time alone it goes there");
+        let step = vec![false, true, true, true, false];
+        assert_eq!(plan_keeping_apart(&hosts, &[4, 5, 6], 1450, &held, &[step]), None);
+        assert!(plan_keeping_apart(&hosts, &[4, 5, 6], 1450, &held, &[vec![false; 5]]).is_some(), "no step's: it goes");
     }
 
     #[test]

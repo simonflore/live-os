@@ -1,21 +1,21 @@
-# Trying presets
-lead: Presets from your library played on this step one after another, to find the right one by ear. Nothing is saved until Add to song; Done puts the step back as it was.
+# Auditioning presets
+lead: Minimized bar while auditioning library presets by ear. Nothing is saved until Keep step / Add to step; Cancel puts the step back untouched.
 
 ## The preset
 area: 0 556 590 180
 hands: WHEEL | + | − | SHIFT
-Which preset plays now, how far you are in the list, its sounds and where it came from. The wheel, + and − (or the footswitch) go to the next or the one before; SHIFT + wheel jumps to the next letter.
+Which preset plays now, its source filter, how far you are in the list, its sounds and where it came from. The wheel, + and − (or the footswitch) step through presets; SHIFT + wheel jumps to the next letter.
 try: Turn the wheel one click and play.
 
 ## Before and after
 area: 600 586 228 120
 The preset before, the next one.
 
-## List and letter
+## Show list and letter
 area: 846 586 130 120
-[List] opens your presets to jump to one. [Letter ›] goes on to the next letter.
+[Show list] brings back the My presets grid on the active preset. [Letter ›] jumps to the next letter.
 
-## Add to song or done
+## Keep or cancel
 area: 994 586 262 120
 hands: WHEEL PUSH
-[Add to song] keeps the preset on this step (a push of the wheel does the same). [Done] stops trying and puts the step back.
+[Keep step] or [Add to step] commits the preset (a push of the wheel does the same). [Cancel] stops auditioning and restores the step.

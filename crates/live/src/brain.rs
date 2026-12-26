@@ -124,6 +124,15 @@ pub const USB_LINE: u8 = 252;
 /// What else a kit depends on: the song's bar (its bits) and the ports of the MIDI pads' devices.
 pub(crate) type PadTimeKey = (u64, Vec<(String, Option<u8>)>);
 
+/// Converts `sounds::MonoMode` into `engine::eq::Mono`'s wire code.
+pub(super) fn mono_code(m: sounds::MonoMode) -> u8 {
+    match m {
+        sounds::MonoMode::Off => engine::eq::Mono::OFF,
+        sounds::MonoMode::Sum => engine::eq::Mono::SUM,
+        sounds::MonoMode::Left => engine::eq::Mono::LEFT,
+    }
+}
+
 /// What the render thread is told.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum ToRender {
@@ -149,6 +158,10 @@ pub enum ToRender {
     SongLevel(f32),
     /// The master EQ, dB: low, mid, high.
     Eq([f32; 3]),
+    /// Master high-pass filter before EQ and limiter, Hz (0 = off).
+    Hpf(f32),
+    /// Master mono mode (`engine::eq::Mono`: 0 off, 1 sum, 2 left).
+    Mono(u8),
     /// The FX units: returns as gains, the reverb's decay, the delay's time and feedback.
     Fx { reverb_gain: f32, reverb_decay: f32, delay_gain: f32, delay_ms: f32, delay_feedback: f32 },
     /// The step's reverb and delay before a change ring out (`racktails::FxTail`). `swap`: the
@@ -158,6 +171,9 @@ pub enum ToRender {
     FxTail { swap: bool, reverb_bus: Option<u8>, delay_bus: Option<u8> },
     /// A slot's sends to the buses, gains: reverb, delay, then the racks.
     Sends { slot: u8, sends: [f32; SENDS] },
+    /// Atomically transfers a slot's send (value and target) from bus `from` to bus `to`, with no
+    /// 50 ms ramp dip or cross-bus splash (`Engine::move_slot_send`).
+    MoveSend { slot: u8, from: u8, to: u8 },
     /// A gain on a slot's sound before its level and sends: the expression pedal.
     Trim { slot: u8, gain: f32 },
     /// A slot is an FX rack that takes this bus as its audio in (None: an instrument).
@@ -325,6 +341,9 @@ pub trait Hosts {
     /// Where the slot's host stands when the kernel must stop one for memory (its
     /// `oom_score_adj`): the higher, the sooner. Set again every few seconds and on each move.
     fn kill_order(&mut self, _slot: usize, _score: i32) {}
+    /// The slots whose sounds play together, a bit each: the step playing now, and the next one.
+    /// Their hosts go on different cores (`engine::balance::spread_step`).
+    fn together(&mut self, _now: u64, _next: u64) {}
     /// The engine stats as they are now (None: not known here).
     fn engine_stats(&self) -> Option<RawStats> {
         None
@@ -515,6 +534,8 @@ pub struct Brain {
     line_db: f32,
     limiter: bool,
     boost_db: f32,
+    hpf_hz: u16,
+    mono: sounds::MonoMode,
     light: bool,
     text_size: u8,
     /// Scenes in use (`sounds::Global::scenes`).
@@ -708,6 +729,9 @@ pub struct Brain {
     /// Per rack, a spare host holding the next position's units (slot, units), and the old rack
     /// hosts ringing out with sounds that left (`racktails`).
     rack_spare: Vec<Option<(usize, PluginState)>>,
+    /// Earliest time a recycled rack spare may take `SetState` after being muted (`end_rack_tail`),
+    /// so its 50 ms ramp-down finishes before `SetState` pauses its audio thread.
+    rack_spare_ready_at: HashMap<usize, Instant>,
     rack_tails: Vec<racktails::RackTail>,
     /// The sounds of the step being left, noted at a move (`note_leaving`); empty otherwise.
     leaving: Vec<racktails::Leaving>,
@@ -718,6 +742,10 @@ pub struct Brain {
     fx_tail: Option<racktails::FxTail>,
     /// The sends of sounds that left and feed tails: slot -> (last stage, sends).
     left_sends: HashMap<usize, (usize, [f32; SENDS])>,
+    /// Slots `ready_ahead` wants muted before calling `SetState`, drained by `quiet_idle`, and
+    /// the earliest time each may take `SetState` after muting (twice the 50 ms gain ramp).
+    pending_mute: u64,
+    device_ready_at: HashMap<usize, Instant>,
     /// When the last move was: a rack's spare starts only once it has settled (`ready_racks`).
     moved_at: Option<Instant>,
     fx_sent: std::cell::Cell<Option<racktails::FxSent>>,
@@ -726,6 +754,10 @@ pub struct Brain {
     unit_kinds: HashMap<usize, Vec<usize>>,
     /// Whose sound each device holds now: (song, step).
     device_owner: HashMap<usize, (String, String)>,
+    /// The initial `PluginState` each freshly assigned slot was spawned with: consumed by
+    /// `give_device` so a newly spawned host does not reload the exact same 80–170 MB program a
+    /// second time via `SetState` the moment it reaches `HostState::Running`.
+    assigned_state: HashMap<usize, PluginState>,
     /// Devices edited since they took their owner's sound: read back before they move on.
     device_dirty: std::collections::HashSet<usize>,
     /// Devices and FX racks whose host could not take their state yet (still loading): it is
@@ -734,6 +766,9 @@ pub struct Brain {
     /// When each slot was last heard above `HEARD_LEVEL` (`hold_meters`): a device still
     /// sounding keeps its sound (`gapless`).
     sounded: Vec<Option<Instant>>,
+    /// Slots of the current step muted by a Scene I/II switch while held or sounding: they stop
+    /// taking new notes (`keyed`) but keep their gain and sends until released and quiet.
+    scene_ringing: u64,
     load_pct: u32,
     /// The song the Perform Q-Links were last read in (Keep value works within a song).
     perform_song: Option<usize>,
@@ -899,6 +934,8 @@ impl Brain {
             line_db: global.line_db,
             limiter: global.limiter,
             boost_db: engine::volume::boost_step(global.boost_db),
+            hpf_hz: sounds::snap_hpf_hz(global.hpf_hz),
+            mono: global.mono,
             light: global.light,
             text_size: global.text_size.min(2),
             scenes: global.scenes,
@@ -997,18 +1034,23 @@ impl Brain {
             bus_hosts: Vec::new(),
             bus_tails: Vec::new(),
             rack_spare: Vec::new(),
+            rack_spare_ready_at: HashMap::new(),
             rack_tails: Vec::new(),
             leaving: Vec::new(),
             leaving_db: Vec::new(),
             fx_tail: None,
             left_sends: HashMap::new(),
+            pending_mute: 0,
+            device_ready_at: HashMap::new(),
             moved_at: None,
             fx_sent: Default::default(),
             unit_kinds: HashMap::new(),
             device_owner: HashMap::new(),
+            assigned_state: HashMap::new(),
             device_dirty: std::collections::HashSet::new(),
             pending_state: HashMap::new(),
             sounded: vec![None; SLOTS],
+            scene_ringing: 0,
             load_pct: 0,
             perform_song: None,
             learning_cc: false,
@@ -1102,6 +1144,8 @@ impl Brain {
         o.render(ToRender::Limiter(self.limiter));
         o.render(ToRender::Boost(self.boost_db));
         o.render(ToRender::Eq(self.eq));
+        o.render(ToRender::Hpf(self.hpf_hz as f32));
+        o.render(ToRender::Mono(mono_code(self.mono)));
         o.render(ToRender::KeybedOctave(self.keybed_oct));
         self.tell_port_roles(o);
         self.start_devices(h);
@@ -1157,6 +1201,11 @@ impl Brain {
     /// chain, all of it into the chain, whose output then has the level's sends.
     fn route(&self, s: usize, layer: &Layer, o: &mut dyn Out) {
         let mut layer = layer.on_scene(self.on_ii());
+        // A layer muted by a Scene I/II switch while notes were held or sounding keeps its audio
+        // routing until released and quiet (`quiet_idle`), while `keyed` stops sending new notes.
+        if layer.mute && s < 64 && self.scene_ringing & (1u64 << s) != 0 {
+            layer.mute = false;
+        }
         if self.soloing() && !self.solo.contains(&s) {
             layer.mute = true;
         }
@@ -1352,6 +1401,7 @@ impl Brain {
             self.note_leaving(); // a rack that changes keeps those still ringing (`swap_rack`)
             self.moved_at = Some(Instant::now());
             self.scene_ii = false;
+            self.scene_ringing = 0;
             self.solo.clear();
             self.browse = None;
             if self.screen == "play" {
@@ -1388,7 +1438,8 @@ impl Brain {
                 }
             }
         }
-        if !cut && song_changed {
+        if !cut && (song_changed || p != self.pos) {
+            self.dodge_held_devices(h); // rapid A -> B -> C while A is still held: keep A uncut
             self.cut_shared_held(o); // a device shared for want of memory: the same, for it alone
         }
         if song_changed {
@@ -1396,6 +1447,7 @@ impl Brain {
         }
         self.apply(h, o);
         self.tell_song_level(o);
+        self.remember_leaving();
         self.leaving.clear();
         if here_held {
             self.hold_around(p, &keep, h, o);
@@ -1446,6 +1498,7 @@ impl Brain {
     /// Takes every sound the step does not play off the mix now, tails included (PANIC, ERASE).
     pub(super) fn quiet_left(&mut self, o: &mut dyn Out) {
         self.keys_held = 0; // the panic let every key go
+        self.scene_ringing = 0;
         self.quiet_rack_tails(o);
         // Send tails too: silent now, stopped at the next `end_tails`.
         let at = Instant::now();
@@ -1485,6 +1538,55 @@ impl Brain {
                 o.render(ToRender::Sends { slot: s as u8, sends: [0.0; SENDS] });
             }
         }
+        // Preloaded Own FX inserts (`preload_insert`): wire their bus and keep them silent until
+        // their song plays.
+        let pending_inserts: Vec<(usize, usize)> = self.inserts.values().copied().filter(|&(r, _)| unset & (1 << r) != 0 && keep & (1 << r) == 0 && self.used[r]).collect();
+        for (r, bus) in pending_inserts {
+            self.set_input(r, Some(bus as u8), o);
+            o.render(ToRender::Gain { slot: r as u8, gain: 0.0 });
+            o.render(ToRender::Sends { slot: r as u8, sends: [0.0; SENDS] });
+            self.muted |= 1u64 << r;
+        }
+        // Idle devices/inserts queued by `ready_ahead` to be muted before `SetState` runs on them.
+        let mut to_mute = self.pending_mute & !keep;
+        self.pending_mute = 0;
+        while to_mute != 0 {
+            let s = to_mute.trailing_zeros() as usize;
+            let bit = 1u64 << s;
+            to_mute &= to_mute - 1;
+            if !self.used[s] || self.muted & bit != 0 || self.keys_held & bit != 0 {
+                continue;
+            }
+            o.render(ToRender::Gain { slot: s as u8, gain: 0.0 });
+            o.render(ToRender::Sends { slot: s as u8, sends: [0.0; SENDS] });
+            self.left_sends.remove(&s);
+            self.muted |= bit;
+        }
+        // Layers muted by a Scene I/II switch while held or sounding: keep them unmuted until
+        // their keys/pedal let go and their natural release tail falls silent, then mute them.
+        let mut check_scene = self.scene_ringing;
+        while check_scene != 0 {
+            let s = check_scene.trailing_zeros() as usize;
+            let bit = 1u64 << s;
+            check_scene &= check_scene - 1;
+            if self.current_mask & bit == 0 {
+                self.scene_ringing &= !bit;
+                continue;
+            }
+            if self.keys_held & bit != 0 {
+                self.heard_at.insert(s, now);
+                continue;
+            }
+            if self.sounding(s, now) || self.heard_at.get(&s).is_some_and(|t| now.saturating_duration_since(*t) < Duration::from_millis(500)) {
+                continue;
+            }
+            self.scene_ringing &= !bit;
+            if let Some((ls, slots)) = self.cur_layers() {
+                if let Some((layer, _)) = ls.iter().zip(slots).find(|(_, &x)| x == s) {
+                    self.route(s, layer, o);
+                }
+            }
+        }
         // A sound's own chain and FX plugins come after it: they stay while it rings (seen
         // 16 Dec 2026: held notes over a change stopped when their chain was muted).
         let ringing = |s: usize| self.keys_held & 1 << s != 0 || self.heard_at.get(&s).is_some_and(|t| now.saturating_duration_since(*t) < TIDY_QUIET);
@@ -1510,6 +1612,7 @@ impl Brain {
             }
             o.render(ToRender::Gain { slot: s as u8, gain: 0.0 });
             o.render(ToRender::Sends { slot: s as u8, sends: [0.0; SENDS] });
+            self.left_sends.remove(&s);
             self.muted |= bit;
         }
     }
@@ -1536,11 +1639,28 @@ impl Brain {
         let mut sounds = sounds;
         let seeded = self.seed_extra(song, &mut sounds);
         let edited = edited || seeded;
-        let first = if first_only { sounds.source_step(&Self::sequence(song), 0).map(str::to_string) } else { None };
+        let seq = Self::sequence(song);
+        let first = if first_only { sounds.source_step(&seq, 0).map(str::to_string) } else { None };
         let mut slots = HashMap::new();
         let mut waiting = Vec::new();
         self.loading_song = Some(song.song_id.clone());
-        for (step, st) in sounds.steps.iter_mut() {
+        // Order distinct steps by the song's sequence so adjacent steps within a multi-step song
+        // (e.g. Intro -> Drop -> Chorus) take alternating devices instead of colliding on one.
+        let mut ordered: Vec<String> = Vec::new();
+        for s in &seq {
+            if sounds.steps.contains_key(s) && !ordered.contains(s) {
+                ordered.push(s.clone());
+            }
+        }
+        for k in sounds.steps.keys() {
+            if !ordered.contains(k) {
+                ordered.push(k.clone());
+            }
+        }
+        let multi = ordered.len() > 1;
+        let mut prev_devices: HashSet<u8> = HashSet::new();
+        for (idx, step) in ordered.iter().enumerate() {
+            let Some(st) = sounds.steps.get_mut(step) else { continue };
             if first_only && first.as_deref() != Some(step.as_str()) {
                 // Placed once the song plays (`complete_song`): no host, no device yet.
                 for l in st.layers.iter_mut() {
@@ -1550,7 +1670,20 @@ impl Brain {
                 waiting.push(step.clone());
                 continue;
             }
-            let v = self.place_step(&song.song_id, &mut st.layers, h);
+            let avoid = if multi {
+                let mut a = prev_devices.clone();
+                if idx == 0 {
+                    a.extend(self.neighbour_song_devices(&song.song_id, -1));
+                }
+                if idx + 1 == ordered.len() {
+                    a.extend(self.neighbour_song_devices(&song.song_id, 1));
+                }
+                a
+            } else {
+                self.neighbour_devices(&song.song_id)
+            };
+            let v = self.place_step(&song.song_id, &mut st.layers, &avoid, h);
+            prev_devices = st.layers.iter().filter_map(|l| l.device).collect();
             slots.insert(step.clone(), v);
         }
         self.loading_song = None;
@@ -1559,14 +1692,15 @@ impl Brain {
     }
 
     /// Places the layers of one step of song `g`: each device layer takes a device of its kind
-    /// the step does not use yet, each other layer a slot (shared or started). The step's slots.
-    fn place_step(&mut self, g: &str, layers: &mut [Layer], h: &mut dyn Hosts) -> Vec<usize> {
+    /// the step does not use yet (keeping off `avoid`), each other layer a slot (shared or
+    /// started). The step's slots.
+    fn place_step(&mut self, g: &str, layers: &mut [Layer], avoid: &HashSet<u8>, h: &mut dyn Hosts) -> Vec<usize> {
         for i in 0..layers.len() {
             let plugin = layers[i].plugin.clone();
             if self.devtab.kind(&plugin).is_some() {
                 let taken: Vec<Layer> = layers[..i].to_vec();
                 let state = layers[i].state.clone();
-                layers[i].device = match self.free_device(&plugin, &state, &taken, g, h) {
+                layers[i].device = match self.free_device_avoiding(&plugin, &state, &taken, avoid, g, h) {
                     Ok(d) => {
                         self.claimed.extend(d.map(usize::from));
                         d
@@ -1597,6 +1731,20 @@ impl Brain {
             return;
         }
         let mut waiting = std::mem::take(&mut l.waiting);
+        let ordered: Vec<String> = self
+            .set
+            .songs()
+            .find(|s| s.song_id == g)
+            .map(|song| {
+                let mut v = Vec::new();
+                for s in Self::sequence(song) {
+                    if !v.contains(&s) {
+                        v.push(s);
+                    }
+                }
+                v
+            })
+            .unwrap_or_default();
         if let Some(song) = self.set.songs().find(|s| s.song_id == g).cloned() {
             let seq = Self::sequence(&song);
             let here = if self.song().is_some_and(|s| s.song_id == g) { self.pos.step } else { 0 };
@@ -1606,7 +1754,8 @@ impl Brain {
         self.loading_song = Some(g.to_string());
         for step in waiting {
             let Some(mut layers) = self.loaded.get(g).and_then(|l| l.sounds.steps.get(&step)).map(|st| st.layers.clone()) else { continue };
-            let v = self.place_step(g, &mut layers, h);
+            let avoid = self.step_avoid_devices(g, &step, &ordered);
+            let v = self.place_step(g, &mut layers, &avoid, h);
             if let Some(l) = self.loaded.get_mut(g) {
                 if let Some(st) = l.sounds.steps.get_mut(&step) {
                     for (own, new) in st.layers.iter_mut().zip(&layers) {
@@ -1767,7 +1916,8 @@ impl Brain {
             }
         }
         let out_mask = self.apply_midi(o);
-        o.render(ToRender::Current(self.keyed(mask) | out_mask));
+        // Set up racks, rack/FX tail swaps, bus plugins and morphs BEFORE switching Current, so
+        // the very first notes of the new step never hit the old racks, FX or morph positions.
         self.give_racks(h, o);
         self.give_bus_plugins(h, o);
         o.render(ToRender::UsbStrips(self.usb_strips())); // after the racks: one may have swapped
@@ -1775,6 +1925,7 @@ impl Brain {
         self.apply_morphs_of(true, h);
         self.swap_fx(o); // the reverb and delay of the step left ring out with what still holds
         self.render_fx(o);
+        o.render(ToRender::Current(self.keyed(mask) | out_mask));
         self.tell_tempo(h);
         self.tell_clock(o);
         o.footswitch_reversed(self.footswitch_reversed);
@@ -1787,7 +1938,11 @@ impl Brain {
             }
         }
         self.current_mask = mask;
-        self.muted &= !self.playing_mask(); // `route` gave them their level again
+        self.tell_together(h);
+        let playing_now = self.playing_mask();
+        self.muted &= !playing_now; // `route` gave them their level again
+        self.pending_mute &= !playing_now;
+        self.device_ready_at.retain(|&s, _| playing_now & (1u64 << s) == 0);
         o.render(ToRender::LineDirect(line_direct));
         let n = self.cur_layers().map_or(0, |(l, _)| l.len());
         if self.selected >= n {

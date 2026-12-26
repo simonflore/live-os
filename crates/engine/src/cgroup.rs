@@ -77,9 +77,11 @@ impl Caps {
         self.max_mb
     }
 
-    /// Slot `slot`'s cgroup with its cap set, and its `cgroup.procs` open for writing: a host
-    /// started with `join` on it is in there before it runs (`pre_exec`), so all it maps counts.
-    pub fn slot(&self, slot: usize) -> io::Result<fs::File> {
+    /// Prepares slot `slot`'s cgroup with its memory cap and returns the path to its
+    /// `cgroup.procs` file. Passing this path to `vsthost --cgroup` lets the child join its own
+    /// cgroup at startup before loading any plugin, so `HostManager::spawn` can use `posix_spawn`
+    /// instead of `fork()` (avoiding COW faults and `mmap_write_lock` stalls in `mlockall()` `lived`).
+    pub fn slot_procs_path(&self, slot: usize) -> io::Result<PathBuf> {
         let dir = self.base.join(format!("host-{slot}"));
         match fs::create_dir(&dir) {
             Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
@@ -88,7 +90,13 @@ impl Caps {
         fs::write(dir.join("memory.max"), (self.max_mb * 1024 * 1024).to_string())?;
         // Over its cap, the whole host goes (not one of its threads).
         let _ = fs::write(dir.join("memory.oom.group"), "1");
-        fs::OpenOptions::new().write(true).open(dir.join("cgroup.procs"))
+        Ok(dir.join("cgroup.procs"))
+    }
+
+    /// Slot `slot`'s cgroup with its cap set, and its `cgroup.procs` open for writing.
+    pub fn slot(&self, slot: usize) -> io::Result<fs::File> {
+        let procs = self.slot_procs_path(slot)?;
+        fs::OpenOptions::new().write(true).open(procs)
     }
 
     /// How often slot `slot`'s host was stopped out of memory in its cgroup since Live OS
@@ -182,6 +190,8 @@ mod tests {
         assert!(u.join("live").is_dir(), "a leaf for the unit's processes");
         fs::create_dir_all(u.join("host-3")).unwrap();
         fs::write(u.join("host-3/cgroup.procs"), "").unwrap();
+        let procs = caps.slot_procs_path(3).unwrap();
+        assert_eq!(procs, u.join("host-3/cgroup.procs"));
         caps.slot(3).unwrap();
         assert_eq!(fs::read_to_string(u.join("host-3/memory.max")).unwrap(), (1300u64 << 20).to_string());
         assert_eq!(fs::read_to_string(u.join("host-3/memory.oom.group")).unwrap(), "1");

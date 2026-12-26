@@ -231,6 +231,43 @@ fn a_hall_decay_reads_in_seconds() {
     assert_eq!(param_display(&p, 1), "1.0 s");
 }
 
+#[test]
+fn hall_reverb_cuts_sub_bass_mud_from_its_wet_tail() {
+    // 100% wet Hall reverb: 45 Hz sub-bass should feed far less tail energy than 1 kHz.
+    let p = params(by_name("Reverb Hall"), [Some(0.6), Some(0.8), Some(0.0), Some(1.0), None, None]);
+    let (low_l, _) = run(&p, &sine(45.0, 24_000, 0.5));
+    let (mid_l, _) = run(&p, &sine(1000.0, 24_000, 0.5));
+    assert!(energy(&low_l[8000..]) < energy(&mid_l[8000..]) * 0.25, "sub-bass mud should be high-passed");
+}
+
+#[test]
+fn rotary_keeps_am_throb_when_summed_to_mono() {
+    // Fast rotary, zero drive, full width: summing (L+R)*0.5 must still show clear AM modulation.
+    let p = params(by_name("Rotary"), [Some(1.0), Some(0.0), Some(0.5), Some(1.0), Some(1.0), None]);
+    let (l, r) = run(&p, &sine(1200.0, 48_000, 0.5));
+    let mono: Vec<f32> = l[24_000..].iter().zip(&r[24_000..]).map(|(a, b)| 0.5 * (a + b)).collect();
+    // Measure RMS in 20 ms chunks (about 1/7 of a fast horn cycle): peak chunk must clearly exceed trough chunk.
+    let chunks: Vec<f32> = mono.chunks(960).map(|c| (energy(c) / c.len() as f32).sqrt()).collect();
+    let hi = chunks.iter().copied().fold(0.0f32, f32::max);
+    let lo = chunks.iter().copied().fold(f32::MAX, f32::min);
+    assert!(hi > lo * 1.15, "mono rotary should keep AM modulation, got hi={hi} lo={lo}");
+}
+
+#[test]
+fn every_amp_model_starts_silent_without_cold_start_pop_and_survives_inf() {
+    let silence = vec![0.0f32; 512];
+    for name in ["Amp Clean", "Amp Twin Type I", "Amp Twin Type II", "Amp JC Type I", "Amp JC Type II", "Amp Small Speaker", "Amp Very Small Speaker"] {
+        let p = params(by_name(name), [Some(0.8), None, None, None, None, None]);
+        let (l, r) = run(&p, &silence);
+        assert!(peak(&l).max(peak(&r)) < 1e-6, "{name} popped on silence: peak={}", peak(&l).max(peak(&r)));
+        let mut spike = vec![0.0f32; 512];
+        spike[0] = f32::INFINITY;
+        spike[1] = f32::NEG_INFINITY;
+        let (sl, sr) = run(&p, &spike);
+        assert!(sl.iter().chain(&sr).all(|v| v.is_finite()), "{name} leaked NaN/Inf");
+    }
+}
+
 mod ffi {
     use super::*;
     use live_plugin::vst2::abi::{opcodes::*, time_flags, AEffect, VstIntPtr, VstTimeInfo};

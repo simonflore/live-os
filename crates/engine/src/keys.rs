@@ -32,6 +32,9 @@ pub struct Router {
     cc11: [Option<u8>; 16],
     /// Slots that have been current through `set_current`, for panic.
     known: u64,
+    /// Slots silenced externally (`forget_slot`) since they were last made current, so a
+    /// subsequent `set_current` containing the same slot re-sends held sustain and controllers.
+    silenced: u64,
     /// Channels that have received notes or sustain since the last panic, for panic.
     used_channels: u16,
 }
@@ -64,6 +67,7 @@ impl Router {
             cc1: [None; 16],
             cc11: [None; 16],
             known: 0,
+            silenced: 0,
             used_channels: 0,
         }
     }
@@ -108,9 +112,11 @@ impl Router {
                 self.pedal_value[ch] = msg[2];
                 match (msg[2] >= 64, self.pedal_down[ch]) {
                     (true, false) => {
+                        let held_now = self.held[ch].iter().fold(0u64, |m, &h| m | h);
+                        let to = cur | held_now;
                         self.pedal_down[ch] = true;
-                        self.sustained[ch] = cur;
-                        cur
+                        self.sustained[ch] = to;
+                        to
                     }
                     (true, true) => self.sustained[ch],
                     (false, down) => {
@@ -144,12 +150,32 @@ impl Router {
         r
     }
 
+    /// Forgets held notes and sustain for one slot that was silenced externally
+    /// (`ToRender::Silence`), and marks it so a following `set_current` that keeps this slot
+    /// current re-sends any held sustain pedal and controllers.
+    pub fn forget_slot(&mut self, slot: usize) {
+        if slot >= MAX_SLOTS {
+            return;
+        }
+        let bit = 1u64 << slot;
+        let keep = !bit;
+        for ch in 0..16 {
+            for h in &mut self.held[ch] {
+                *h &= keep;
+            }
+            self.sustained[ch] &= keep;
+            self.half[ch] &= keep;
+        }
+        self.silenced |= bit;
+    }
+
     /// Makes `mask` the current slots, as a step change: held notes and a held pedal stay with the
-    /// slots that got them; slots new to the keys get the current bend, mod wheel and expression,
-    /// and the sustain pedal when it is down.
+    /// slots that got them; slots new to the keys (or silenced since last made current) get the
+    /// current bend, mod wheel and expression, and the sustain pedal when it is down.
     /// Panic reaches every slot that has been current since.
     pub fn set_current(&mut self, mask: u64, out: &mut impl FnMut(usize, [u8; 3])) {
-        let fresh = mask & !self.current();
+        let fresh = mask & (!self.current() | self.silenced);
+        self.silenced &= !mask;
         self.known |= mask;
         self.steps[self.step] = mask;
         self.send_controllers(fresh, out);
@@ -219,6 +245,7 @@ impl Router {
         self.sustained = [0; 16];
         self.pedal_down = [false; 16];
         self.half = [0; 16];
+        self.silenced = 0;
         self.used_channels = 0;
     }
 }
@@ -276,11 +303,46 @@ mod tests {
         run(&mut r, ON60);
         r.set_current(0b10, &mut |s, m| v.push((s, m)));
         assert_eq!(r.held_mask(), 0b01, "the old slot rings with the held key");
-        run(&mut r, [0xB0, 64, 127]);
+        // Pressing the pedal while the old key is still physically held catches it too.
+        assert_eq!(run(&mut r, [0xB0, 64, 127]), vec![(0, [0xB0, 64, 127]), (1, [0xB0, 64, 127])]);
         run(&mut r, OFF60);
-        assert_eq!(r.held_mask(), 0b10, "a pedal pressed after the change holds the new slot; the old note ended");
-        run(&mut r, [0xB0, 64, 0]);
+        assert_eq!(r.held_mask(), 0b11, "pedal caught the still-held old key and also sustains the new slot");
+        assert_eq!(run(&mut r, [0xB0, 64, 0]), vec![(0, [0xB0, 64, 0]), (1, [0xB0, 64, 0])]);
         assert_eq!(r.held_mask(), 0, "pedal up: nothing held");
+    }
+
+    #[test]
+    fn pedal_pressed_after_old_key_released_holds_only_new_step() {
+        let mut r = Router::live();
+        let mut v = Vec::new();
+        r.set_current(0b01, &mut |s, m| v.push((s, m)));
+        run(&mut r, ON60);
+        r.set_current(0b10, &mut |s, m| v.push((s, m)));
+        run(&mut r, OFF60);
+        assert_eq!(run(&mut r, [0xB0, 64, 127]), vec![(1, [0xB0, 64, 127])]);
+        assert_eq!(r.held_mask(), 0b10, "old key was already released before pedal press");
+        run(&mut r, [0xB0, 64, 0]);
+        assert_eq!(r.held_mask(), 0);
+    }
+
+    #[test]
+    fn forget_slot_clears_held_and_rearms_sustain_when_shared_slot_stays_current() {
+        let mut r = Router::live();
+        let mut v = Vec::new();
+        r.set_current(0b01, &mut |s, m| v.push((s, m)));
+        run(&mut r, ON60);
+        run(&mut r, [0xB0, 64, 127]);
+        assert_eq!(r.held_mask(), 0b01);
+        // External Silence on a shared slot (e.g. cut_held / cut_shared_held): Router forgets
+        // its old note/sustain, and keeping slot 0 in the next set_current re-sends held CC 64.
+        r.forget_slot(0);
+        assert_eq!(r.held_mask(), 0);
+        v.clear();
+        r.set_current(0b01, &mut |s, m| v.push((s, m)));
+        assert_eq!(v, vec![(0, [0xB0, 64, 127])], "shared slot regains held sustain after silence");
+        assert_eq!(r.held_mask(), 0b01);
+        assert_eq!(run(&mut r, [0xB0, 64, 0]), vec![(0, [0xB0, 64, 0])]);
+        assert_eq!(r.held_mask(), 0);
     }
 
     #[test]

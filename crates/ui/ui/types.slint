@@ -224,6 +224,12 @@ export struct PresetItem {
     from: string,
 }
 
+// One source filter pill on the My presets sheet (All, Factory, Mine, Imported).
+export struct BankSource {
+    id: string,
+    label: string,
+}
+
 // One shape of a sound's panel (its plugin's MPC skin), in the skin's 1280 x 628 pixels.
 // kind 0: an image (its clip in the image's pixels, clip-w 0 for all of it); 1: a box; 2: a dial
 // (a circle); 3: text.

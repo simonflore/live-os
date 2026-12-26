@@ -77,6 +77,7 @@ pub const FILES: &[(&str, &str)] = &[
     ("wifi", include_str!("../help/wifi.md")),
     ("library", include_str!("../help/library.md")),
     ("store", include_str!("../help/store.md")),
+    ("welcome", include_str!("../help/welcome.md")),
     ("sounds", include_str!("../help/sounds.md")),
     ("samples-import", include_str!("../help/samples-import.md")),
     ("samples-chop", include_str!("../help/samples-chop.md")),

@@ -34,6 +34,10 @@ for p in synth:Synth sampler:Sampler; do
 done
 mkdir -p "$OUT/Launchers"
 cp -R tools/launchers/live-os "$OUT/Launchers/live-os"
+if [ -d presets/library ]; then
+    mkdir -p "$OUT/library"
+    cp -R presets/library/. "$OUT/library/"
+fi
 cp tools/release/install.sh tools/release/uninstall.sh docs/INSTALL.md LICENSE THIRD-PARTY.md "$OUT/"
 tools/release/third-party.sh "$OUT/THIRD-PARTY-LICENSES.txt"
 echo "$VER" > "$OUT/VERSION"

@@ -35,9 +35,9 @@ setting is on the panel; nothing hides in menus.
 
 ## Presets
 
-24 to start from in Bass, Lead, Pad, Brass, Strings, Keys, Pluck and FX, plus Init (`dsp/src/presets.rs`).
+32 classic-inspired sounds across Bass, Lead, Pad, Brass, Strings, Keys, Pluck and FX, plus Init (`dsp/src/presets.rs`).
 Each names only what it moves from the defaults, in the panel's own units. Levels are matched: every preset's
-demo phrase peaks at -7 dBFS (`examples/demo.rs` prints them). They are also the VST programs.
+demo phrase peaks near -7 dBFS (`examples/demo.rs` prints them). They are also the VST programs.
 
 ## Panel
 

@@ -249,6 +249,10 @@ impl Brain {
             z.port = named(&l.input);
         }
         z.snap = self.snap_of(l);
+        // Morph suppression: a layer with a Wheel or Aftertouch morph consumes that source for
+        // the Brain's morph engine so raw CC 1 / AT does not double-modulate the plugin underneath.
+        z.modwheel = l.modwheel && !l.has_morph_source(sounds::MorphSource::Wheel);
+        z.aftertouch = l.aftertouch && !l.has_morph_source(sounds::MorphSource::Aftertouch);
         z
     }
 

@@ -202,7 +202,7 @@ impl Brain {
     /// Starts or ends learning source `src`'s morphs (None: done). Starting puts that source's
     /// morphs at their ends, so what is heard is what the source at full plays; ending drops the
     /// morphs that move nothing and puts every morph where its source is.
-    pub(super) fn morph_learn(&mut self, src: Option<sounds::MorphSource>, h: &mut dyn Hosts) {
+    pub(super) fn morph_learn(&mut self, src: Option<sounds::MorphSource>, h: &mut dyn Hosts, o: &mut dyn Out) {
         if let Some(sounds::MorphSource::Knob(k)) = src {
             if self.cur_step().is_some_and(|(st, _)| (k as usize).checked_sub(1).and_then(|k| st.perform_knob(k)).is_some()) {
                 self.message = format!("Q{k} on Perform holds a parameter: take it off to morph with it");
@@ -225,13 +225,14 @@ impl Brain {
             None => "Morphs set".into(),
         };
         self.apply_morphs_of(true, h);
+        self.refresh_midi(o);
         self.refresh(h);
         self.refresh_perform(h);
         self.changed = true;
     }
 
     /// Takes away morph `index` of what the Sound page edits (`MorphView::index`).
-    pub(super) fn morph_remove(&mut self, index: usize, h: &mut dyn Hosts) {
+    pub(super) fn morph_remove(&mut self, index: usize, h: &mut dyn Hosts, o: &mut dyn Out) {
         let Some(m) = self.edit_morphs().get(index).copied() else { return };
         let Some(slot) = self.sel_slot() else { return };
         self.edit_morphs_mut(|l| {
@@ -243,6 +244,7 @@ impl Brain {
         h.call(slot, Req::SetParam { index: m.param, value: m.from });
         self.shapes.remove(&slot); // that value is saved with the sound
         self.message = "Morph removed".into();
+        self.refresh_midi(o);
         self.refresh(h);
         self.changed = true;
     }
@@ -289,7 +291,7 @@ impl Brain {
     /// Copies morph `index` of what the Sound page edits (`all`: every morph of its source
     /// there) to source `to`, each with its own start and end. A morph `to` already has on the
     /// same parameter takes the copied range.
-    pub(super) fn morph_copy(&mut self, index: usize, to: &str, all: bool, h: &mut dyn Hosts) {
+    pub(super) fn morph_copy(&mut self, index: usize, to: &str, all: bool, h: &mut dyn Hosts, o: &mut dyn Out) {
         let Some(m) = self.edit_morphs().get(index).copied() else { return };
         let Some(src) = sounds::MorphSource::from_label(to) else { return };
         if src == m.source {
@@ -322,6 +324,7 @@ impl Brain {
             if n == 1 { "it" } else { "them" }
         );
         self.apply_morphs_of(true, h);
+        self.refresh_midi(o);
         self.refresh(h);
         self.changed = true;
     }

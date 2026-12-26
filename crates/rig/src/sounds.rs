@@ -111,6 +111,17 @@ pub struct Layer {
     /// It takes the sustain pedal. Off, a bass split stays dry while the piano sustains.
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub sustain: bool,
+    /// It takes pitch bend (0xE0). Off, bending a lead split leaves a held piano or pad in tune.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub bend: bool,
+    /// It takes the mod wheel (CC 1). Off, raw CC 1 does not reach its plugin (a Wheel morph on
+    /// this layer also suppresses raw CC 1 automatically).
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub modwheel: bool,
+    /// It takes channel and poly aftertouch (0xD0, 0xA0). Off, raw aftertouch does not reach its
+    /// plugin (an Aftertouch morph on this layer also suppresses raw aftertouch automatically).
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub aftertouch: bool,
     /// Keys past each edge of its zone it still plays, softer the further out, so splits blend
     /// like a stage keyboard's split crossfade. 0: a hard split. Ours: the fade is in velocity, the one
     /// thing a plugin takes per note.
@@ -279,6 +290,9 @@ impl Layer {
             racks_only: false,
             expression: None,
             sustain: true,
+            bend: true,
+            modwheel: true,
+            aftertouch: true,
             fade: 0,
             channel: 0,
             input: String::new(),
@@ -301,6 +315,11 @@ impl Layer {
 
     pub fn is_midi_out(&self) -> bool {
         self.out.is_some()
+    }
+
+    /// Whether any morph on this layer (sound or own chain) is driven by `src`.
+    pub fn has_morph_source(&self, src: MorphSource) -> bool {
+        self.morphs.iter().any(|m| m.source == src)
     }
 
     /// Who plays it, as the screen says it: "MPC keys", "Aux", "MIDI ch 2", "MPK mini ch 1".
@@ -1168,6 +1187,82 @@ pub struct Global {
     /// Where a step that follows the tempo hears it (`TempoSource`). Ours (2026-12-11).
     #[serde(default, skip_serializing_if = "is_line")]
     pub tempo_source: TempoSource,
+    /// Master high-pass filter before the 3-band EQ and limiter, Hz (`HPF_STOPS`: 0 = off).
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub hpf_hz: u16,
+    /// Master mono output mode (`MonoMode`), applied after EQ and before the limiter.
+    #[serde(default, skip_serializing_if = "MonoMode::is_off")]
+    pub mono: MonoMode,
+}
+
+/// Master high-pass filter stops, Hz (0 = off, bit-for-bit bypass).
+pub const HPF_STOPS: [u16; 6] = [0, 40, 60, 80, 100, 120];
+
+/// Nearest supported master HPF stop to `hz`.
+pub fn snap_hpf_hz(hz: u16) -> u16 {
+    HPF_STOPS.into_iter().min_by_key(|&s| s.abs_diff(hz)).unwrap_or(0)
+}
+
+/// Steps the master HPF through `HPF_STOPS` by `delta` places, clamped at the ends.
+pub fn step_hpf_hz(hz: u16, delta: i32) -> u16 {
+    let cur = HPF_STOPS.iter().position(|&s| s == snap_hpf_hz(hz)).unwrap_or(0) as i32;
+    HPF_STOPS[(cur + delta).clamp(0, HPF_STOPS.len() as i32 - 1) as usize]
+}
+
+fn is_zero_u16(n: &u16) -> bool {
+    *n == 0
+}
+
+/// Master mono mode for mono PAs and wedges, before the limiter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MonoMode {
+    /// Stereo output (default).
+    #[default]
+    Off,
+    /// Equal-level sum `0.5 * (L + R)` to both outputs.
+    Sum,
+    /// Left channel duplicated to both outputs (avoids comb filtering on spaced-mic stereo pianos).
+    Left,
+}
+
+impl MonoMode {
+    pub fn is_off(&self) -> bool {
+        *self == MonoMode::Off
+    }
+
+    pub fn next(self) -> MonoMode {
+        match self {
+            MonoMode::Off => MonoMode::Sum,
+            MonoMode::Sum => MonoMode::Left,
+            MonoMode::Left => MonoMode::Off,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            MonoMode::Off => "off",
+            MonoMode::Sum => "sum",
+            MonoMode::Left => "left",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<MonoMode> {
+        match s {
+            "off" | "stereo" => Some(MonoMode::Off),
+            "sum" | "mono" => Some(MonoMode::Sum),
+            "left" => Some(MonoMode::Left),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MonoMode::Off => "Stereo",
+            MonoMode::Sum => "Mono (L+R)",
+            MonoMode::Left => "Mono (Left)",
+        }
+    }
 }
 
 fn is_line(t: &TempoSource) -> bool {
@@ -1401,7 +1496,7 @@ fn yes() -> bool {
 
 impl Default for Global {
     fn default() -> Global {
-        Global { line_db: 0.0, limiter: true, boost_db: 0.0, pedals: Vec::new(), eq: [0.0; 3], devices: None, fx: Fx::default(), racks: default_racks(), rack_kept: Vec::new(), expression_cc: 11, light: false, text_size: 0, scenes: false, clock_out: true, autosave: true, save_mode: None, aux_device: aux_device(), aux_channel: aux_channel(), voice_in: VoiceIn::Auto, midi_roles: Vec::new(), follow_pc: false, patches: Vec::new(), simple: false, notes_songs: Vec::new(), sequencer: false, hide_help: false, keybed_aux: false, pads_on: None, pads: PadPerform::default(), footswitch_reversed: false, chord_detect: false, tempo_source: TempoSource::Line }
+        Global { line_db: 0.0, limiter: true, boost_db: 0.0, pedals: Vec::new(), eq: [0.0; 3], devices: None, fx: Fx::default(), racks: default_racks(), rack_kept: Vec::new(), expression_cc: 11, light: false, text_size: 0, scenes: false, clock_out: true, autosave: true, save_mode: None, aux_device: aux_device(), aux_channel: aux_channel(), voice_in: VoiceIn::Auto, midi_roles: Vec::new(), follow_pc: false, patches: Vec::new(), simple: false, notes_songs: Vec::new(), sequencer: false, hide_help: false, keybed_aux: false, pads_on: None, pads: PadPerform::default(), footswitch_reversed: false, chord_detect: false, tempo_source: TempoSource::Line, hpf_hz: 0, mono: MonoMode::Off }
     }
 }
 

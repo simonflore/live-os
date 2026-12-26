@@ -56,6 +56,8 @@ pub(super) struct Shared {
     pub(super) clock_in_ns: std::sync::atomic::AtomicU64,
     /// The engine stats (`stats::publish`), kept up by the ticker.
     pub(super) stats: HostStats,
+    /// The slots playing together, a bit each: the step playing and the next (`Hosts::together`).
+    pub(super) together: [std::sync::atomic::AtomicU64; 2],
 }
 
 /// What the engine knows of its plugin hosts' timing, for the brain's stats sheet. Times are µs.
@@ -122,6 +124,7 @@ impl Shared {
                 period_us: AtomicU32::new(0),
                 gen: AtomicU32::new(0),
             });
+            at!((*p).together).write(std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)));
             at!((*p).size).write(std::mem::size_of::<Shared>() as u64);
             at!((*p).magic).write(MAGIC);
             Ok(&*p)

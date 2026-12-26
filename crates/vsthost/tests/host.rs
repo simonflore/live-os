@@ -359,7 +359,7 @@ fn no_idle_keeps_calling_the_plugin() {
 #[test]
 fn a_host_reports_and_trims_its_heap_after_a_sound_load() {
     let rt = RtSpec { cpu: None, prio: 10 };
-    let mut r = spawn_env(vst2::testing::testplug_path(), PluginState::default(), 0, None, Some(rt), &[("VSTHOST_TRIM", "1"), ("VSTHOST_ARENAS", "2")]);
+    let mut r = spawn_env(vst2::testing::testplug_path(), PluginState::default(), 0, None, Some(rt), &[("VSTHOST_TRIM", "1"), ("VSTHOST_TRIM_MIN_MB", "0"), ("VSTHOST_ARENAS", "2")]);
     wait_running(&r);
     let sock = ctl_path(&r);
     let state = PluginState { program: 0, chunk: Some([0.5f32.to_le_bytes(), 0.0f32.to_le_bytes()].concat()), params: vec![] };

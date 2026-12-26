@@ -19,11 +19,20 @@
 
 use super::*;
 
-/// How long after a move a rack's spare may start: the move's own loads come first.
-const SPARE_AFTER_MOVE: Duration = Duration::from_secs(4);
+/// How long after a move a rack's spare may start: long enough for the move's own render to
+/// settle, short enough that a second transition seconds later already has a spare ready.
+const SPARE_AFTER_MOVE: Duration = Duration::from_millis(500);
+
+/// Maximum concurrent tail hosts kept ringing for any single rack so rapid consecutive
+/// transitions stay gapless without starving slots.
+const MAX_RACK_TAILS_PER_RACK: usize = 3;
 
 /// A rack's spare starts only while more slots than this are free.
 const SPARE_KEEPS_FREE: usize = 4;
+
+/// How long after `end_rack_tail` mutes a recycled tail before `ready_racks` may call `SetState`
+/// on it (twice the engine's 50 ms gain ramp so no block is missed while ramping to silence).
+const SPARE_SETTLE: Duration = Duration::from_millis(100);
 
 /// A sound leaving the step at a change, as it sent into the racks before it.
 #[derive(Debug, Clone)]
@@ -48,6 +57,9 @@ pub(super) struct RackTail {
     pub feeders: Vec<(usize, usize, f32)>,
     /// Since when none of them has been held or heard.
     pub quiet_from: Option<Instant>,
+    /// True once silenced by PANIC (`quiet_rack_tails`), so `end_rack_tails` does not wait for
+    /// the host's pre-gain reverb tail to decay before recycling it.
+    pub panicked: bool,
 }
 
 /// The step's reverb and delay before a change, ringing out in the render loop's tail units
@@ -105,27 +117,46 @@ impl Brain {
         let here = self.current_mask_of_step();
         let ringing = |b: &Brain, s: usize| here & 1 << s == 0 && (b.keys_held & 1 << s != 0 || b.sounding(s, now));
         // Sounds an older tail still holds go on into this one (its units are the spare ones
-        // the new step takes): their sends there move back to the reverb and delay.
-        let mut handed: Vec<Leaving> = Vec::new();
+        // the new step takes): their sends there move back to the reverb and delay. Track which
+        // buses each handed feeder was actually sending on so MoveSend transfers cleanly.
+        let mut handed: Vec<(Leaving, Option<usize>, Option<usize>)> = Vec::new();
+        let mut old_src: HashMap<usize, (Option<usize>, Option<usize>)> = HashMap::new();
         if let Some(t) = self.fx_tail.take() {
             o.render(ToRender::FxTail { swap: false, reverb_bus: None, delay_bus: None });
             let buses: Vec<usize> = [t.reverb_bus, t.delay_bus].into_iter().flatten().collect();
             for &(s, last, rg, dg) in &t.feeders {
-                let still = ringing(self, s) && self.used[s] && self.used[last] && !self.leaving.iter().any(|l| l.slot == s);
-                match self.left_sends.get(&s).copied().filter(|_| still) {
-                    Some((_, mut sends)) => {
-                        for &b in &buses {
-                            sends[b] = 0.0;
-                        }
-                        (sends[0], sends[1]) = (rg, dg);
-                        handed.push(Leaving { slot: s, last, sends });
+                let still = ringing(self, s) && self.used[s] && self.used[last];
+                if !still {
+                    self.unsend_left(s, &buses, o);
+                    continue;
+                }
+                if let Some(at) = self.leaving.iter_mut().find(|l| l.slot == s) {
+                    for &b in &buses {
+                        at.sends[b] = 0.0;
                     }
-                    None => self.unsend_left(s, &buses, o),
+                    if rg > 0.0 {
+                        at.sends[0] = rg;
+                    }
+                    if dg > 0.0 {
+                        at.sends[1] = dg;
+                    }
+                    old_src.insert(s, (t.reverb_bus.filter(|_| rg > 0.0), t.delay_bus.filter(|_| dg > 0.0)));
+                } else if let Some((_, mut sends)) = self.left_sends.get(&s).copied() {
+                    for &b in &buses {
+                        sends[b] = 0.0;
+                    }
+                    (sends[0], sends[1]) = (rg, dg);
+                    handed.push((Leaving { slot: s, last, sends }, t.reverb_bus.filter(|_| rg > 0.0), t.delay_bus.filter(|_| dg > 0.0)));
+                } else {
+                    self.unsend_left(s, &buses, o);
                 }
             }
         }
         let mut feeders: Vec<Leaving> = self.leaving.iter().filter(|l| (l.sends[0] > 0.0 || l.sends[1] > 0.0) && ringing(self, l.slot)).cloned().collect();
-        feeders.extend(handed.iter().cloned());
+        for (l, ob, db) in handed {
+            old_src.insert(l.slot, (ob, db));
+            feeders.push(l);
+        }
         let mut taken = self.chain_buses_taken();
         let mut pick = |unit: usize, gain: f32| -> Option<usize> {
             if gain <= 0.0 || !feeders.iter().any(|f| f.sends[unit] > 0.0) {
@@ -141,12 +172,23 @@ impl Brain {
         for f in &feeders {
             let mut sends = f.sends;
             let (rg, dg) = (sends[0], sends[1]);
+            let (src_r, src_d) = old_src.get(&f.slot).copied().unwrap_or((None, None));
             // Without a bus of its own a send goes on into the new step's unit.
             if let Some(b) = reverb_bus {
+                if rg > 0.0 {
+                    o.render(ToRender::MoveSend { slot: f.last as u8, from: src_r.unwrap_or(0) as u8, to: b as u8 });
+                }
                 (sends[b], sends[0]) = (rg, 0.0);
+            } else if let Some(from) = src_r {
+                o.render(ToRender::MoveSend { slot: f.last as u8, from: from as u8, to: 0 });
             }
             if let Some(b) = delay_bus {
+                if dg > 0.0 {
+                    o.render(ToRender::MoveSend { slot: f.last as u8, from: src_d.unwrap_or(1) as u8, to: b as u8 });
+                }
                 (sends[b], sends[1]) = (dg, 0.0);
+            } else if let Some(from) = src_d {
+                o.render(ToRender::MoveSend { slot: f.last as u8, from: from as u8, to: 1 });
             }
             if let Some(at) = self.leaving.iter_mut().find(|l| l.slot == f.slot) {
                 at.sends = sends;
@@ -237,7 +279,9 @@ impl Brain {
             }
             match self.rack_spare[r].clone() {
                 Some((s, given)) => {
-                    if given != want && h.status(s) == SlotStatus::Ok {
+                    let settling = self.rack_spare_ready_at.get(&s).is_some_and(|&at| now < at);
+                    if given != want && !settling && !self.sounding(s, now) && h.status(s) == SlotStatus::Ok {
+                        self.rack_spare_ready_at.remove(&s);
                         h.remember(s, &want);
                         if h.call(s, Req::SetState { state: want.clone() }) == Some(Resp::Ok) {
                             self.rack_spare[r] = Some((s, want));
@@ -245,9 +289,11 @@ impl Brain {
                     }
                 }
                 None => {
-                    // A tail of this rack still ringing becomes its spare when it is done; a new
-                    // host waits until the move has settled (its load made the hosts playing late).
-                    if self.rack_tails.iter().any(|t| t.rack == r) || self.moved_at.is_some_and(|t| now.saturating_duration_since(t) < SPARE_AFTER_MOVE) {
+                    // Allow a fresh spare even while an earlier tail of this rack is still ringing
+                    // out (up to MAX_RACK_TAILS_PER_RACK), so a 2nd transition within BUS_TAIL (12 s)
+                    // swaps cleanly instead of calling SetState on the live sounding rack.
+                    let active_tails = self.rack_tails.iter().filter(|t| t.rack == r).count();
+                    if active_tails >= MAX_RACK_TAILS_PER_RACK || self.moved_at.is_some_and(|t| now.saturating_duration_since(t) < SPARE_AFTER_MOVE) {
                         continue;
                     }
                     let room = self.avail_mb(h).is_none_or(|mb| mb >= self.need_mb(&rack, h) + GAPLESS_MARGIN_MB);
@@ -263,30 +309,60 @@ impl Brain {
         }
     }
 
-    /// The sounds of the step playing now, with the sends their last stage carries: noted
-    /// before a move (`go`), so a rack that changes can keep those still ringing.
+    /// The sounds of the step playing now, plus any still-held/sounding slots from earlier steps
+    /// that still send into shared racks or FX, noted before a move (`go`) so a rack or FX unit
+    /// that changes on transition #2 or #3 keeps them ringing on the old unit too.
     pub(super) fn note_leaving(&mut self) {
         self.leaving.clear();
         self.leaving_db = (0..self.rack_slot.len()).map(|r| self.bus_return_db(r)).collect();
         let ii = self.on_ii();
-        let Some((ls, slots)) = self.cur_layers() else { return };
         let mut out = Vec::new();
-        for (layer, &s) in ls.iter().zip(slots).filter(|(l, &s)| s != NO_SLOT && !l.is_midi_out()) {
-            let layer = layer.on_scene(ii);
-            let mut stages: Vec<usize> = Vec::new();
-            if layer.insert.is_some() {
-                stages.extend(self.inserts.get(&s).map(|&(r, _)| r));
+        if let Some((ls, slots)) = self.cur_layers() {
+            for (layer, &s) in ls.iter().zip(slots).filter(|(l, &s)| s != NO_SLOT && !l.is_midi_out()) {
+                let layer = layer.on_scene(ii);
+                let mut stages: Vec<usize> = Vec::new();
+                if layer.insert.is_some() {
+                    stages.extend(self.inserts.get(&s).map(|&(r, _)| r));
+                }
+                stages.extend(self.fx_chain(s, &layer).iter().map(|&(x, _)| x));
+                let (last, sends) = match stages.last() {
+                    Some(&last) => (last, Self::sends_of(&Layer { mute: false, level_db: 0.0, ..layer.clone() })),
+                    None => (s, Self::sends_of(&layer)),
+                };
+                if sends.iter().any(|&g| g > 0.0) {
+                    out.push(Leaving { slot: s, last, sends });
+                }
             }
-            stages.extend(self.fx_chain(s, &layer).iter().map(|&(x, _)| x));
-            let (last, sends) = match stages.last() {
-                Some(&last) => (last, Self::sends_of(&Layer { mute: false, level_db: 0.0, ..layer.clone() })),
-                None => (s, Self::sends_of(&layer)),
-            };
-            if sends.iter().any(|&g| g > 0.0) {
+        }
+        let now = Instant::now();
+        for (&s, &(last, sends)) in &self.left_sends {
+            if !out.iter().any(|l| l.slot == s)
+                && self.used.get(s).copied().unwrap_or(false)
+                && self.used.get(last).copied().unwrap_or(false)
+                && sends.iter().any(|&g| g > 0.0)
+                && (self.keys_held & 1 << s != 0 || self.sounding(s, now))
+            {
                 out.push(Leaving { slot: s, last, sends });
             }
         }
         self.leaving = out;
+    }
+
+    /// Keeps track of sounds that left the step while still held/sounding even when no rack or FX
+    /// changed on this move, so a subsequent move where a rack does change still moves them onto
+    /// the tail bus.
+    pub(super) fn remember_leaving(&mut self) {
+        let now = Instant::now();
+        for l in &self.leaving {
+            if self.current_mask & 1 << l.slot == 0
+                && self.used.get(l.slot).copied().unwrap_or(false)
+                && self.used.get(l.last).copied().unwrap_or(false)
+                && l.sends.iter().any(|&g| g > 0.0)
+                && (self.keys_held & 1 << l.slot != 0 || self.sounding(l.slot, now))
+            {
+                self.left_sends.entry(l.slot).or_insert((l.last, l.sends));
+            }
+        }
     }
 
     /// Rack `r` is to take `want` at a move: when sounds that left still ring into it and its
@@ -317,6 +393,7 @@ impl Brain {
         self.rack_slot[r] = spare;
         self.rack_given[r] = want.clone();
         self.rack_spare[r] = None;
+        self.rack_spare_ready_at.remove(&spare);
         self.set_input(spare, Some(send as u8), o);
         self.set_input(old, Some(bus as u8), o);
         // Straight back into the mix at the return it had: the send's FX plugins after it are the new step's, and
@@ -328,9 +405,10 @@ impl Brain {
             at.sends[bus] = at.sends[send];
             at.sends[send] = 0.0;
             let (s, last, sends) = (at.slot, at.last, at.sends);
+            o.render(ToRender::MoveSend { slot: last as u8, from: send as u8, to: bus as u8 });
             self.send_left(s, last, sends, o);
         }
-        self.rack_tails.push(RackTail { rack: r, slot: old, bus, given: old_given, feeders: feeders.iter().map(|f| (f.slot, f.last, f.sends[send])).collect(), quiet_from: None });
+        self.rack_tails.push(RackTail { rack: r, slot: old, bus, given: old_given, feeders: feeders.iter().map(|f| (f.slot, f.last, f.sends[send])).collect(), quiet_from: None, panicked: false });
         if self.editing_rack == Some(r) {
             self.sections_for = None;
         }
@@ -365,18 +443,26 @@ impl Brain {
                 continue;
             }
             let since = *t.quiet_from.get_or_insert(now);
-            if now.saturating_duration_since(since) >= BUS_TAIL {
-                done.push(i);
+            let elapsed = now.saturating_duration_since(since);
+            if elapsed < BUS_TAIL {
+                continue;
             }
+            // Wait for the rack tail's own reverb/delay output to fall silent too (capped at
+            // 2 * BUS_TAIL so a self-oscillating effect cannot hold a slot forever).
+            let tail_heard = self.sounded.get(t.slot).copied().flatten().is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(500));
+            if !t.panicked && tail_heard && elapsed < BUS_TAIL * 2 {
+                continue;
+            }
+            done.push(i);
         }
         for i in done.into_iter().rev() {
             let t = self.rack_tails.remove(i);
-            self.end_rack_tail(t, h, o);
+            self.end_rack_tail(t, h, o, now);
         }
     }
 
     /// Ends one rack tail now.
-    fn end_rack_tail(&mut self, t: RackTail, h: &mut dyn Hosts, o: &mut dyn Out) {
+    fn end_rack_tail(&mut self, t: RackTail, h: &mut dyn Hosts, o: &mut dyn Out, now: Instant) {
         // The sounds that fed it send there no more (the bus may serve a chain next); what
         // other tails still take of them stays.
         for &(s, _, _) in &t.feeders {
@@ -389,7 +475,9 @@ impl Brain {
         self.rack_spare.resize(self.rack_slot.len(), None);
         if t.rack < self.rack_spare.len() && self.rack_spare[t.rack].is_none() {
             self.rack_spare[t.rack] = Some((t.slot, t.given));
+            self.rack_spare_ready_at.insert(t.slot, now + SPARE_SETTLE);
         } else {
+            self.rack_spare_ready_at.remove(&t.slot);
             self.stop_fx_host(t.slot, h, None);
         }
     }
@@ -415,6 +503,7 @@ impl Brain {
         let long_ago = Instant::now().checked_sub(BUS_TAIL * 2);
         for t in &mut self.rack_tails {
             t.quiet_from = long_ago.or(t.quiet_from);
+            t.panicked = true;
         }
     }
 
@@ -423,6 +512,7 @@ impl Brain {
     pub(super) fn drop_rack_spares(&mut self, h: &mut dyn Hosts) {
         let slots: Vec<usize> = self.rack_spare.iter_mut().filter_map(Option::take).map(|(s, _)| s).collect();
         for s in slots {
+            self.rack_spare_ready_at.remove(&s);
             self.stop_fx_host(s, h, None);
         }
     }

@@ -16,6 +16,12 @@ pub struct Zone {
     pub curve: Curve,
     /// It takes the sustain pedal (controller 64).
     pub sustain: bool,
+    /// It takes pitch bend (0xE0).
+    pub bend: bool,
+    /// It takes the mod wheel (controller 1).
+    pub modwheel: bool,
+    /// It takes channel and poly aftertouch (0xD0, 0xA0).
+    pub aftertouch: bool,
     /// Keys past each edge it still plays, softer the further out (`Layer::fade`).
     pub fade: u8,
     /// The channel it takes, 1-16; 0 any channel.
@@ -51,7 +57,7 @@ pub fn keybed_from(m: [u8; 3], as_aux: Option<(u8, u8)>) -> (u8, [u8; 3]) {
 
 impl Default for Zone {
     fn default() -> Zone {
-        Zone { lo: 0, hi: 127, transpose: 0, vel_lo: 1, vel_hi: 127, curve: Curve::Normal, sustain: true, fade: 0, channel: 0, port: Some(PORT_KEYS), snap: Snap::default() }
+        Zone { lo: 0, hi: 127, transpose: 0, vel_lo: 1, vel_hi: 127, curve: Curve::Normal, sustain: true, bend: true, modwheel: true, aftertouch: true, fade: 0, channel: 0, port: Some(PORT_KEYS), snap: Snap::default() }
     }
 }
 
@@ -70,7 +76,7 @@ impl Zone {
         // order) plays as the range it names, not as nothing.
         let (lo, hi) = (l.lo.min(l.hi), l.lo.max(l.hi));
         let (vel_lo, vel_hi) = (l.vel_lo.min(l.vel_hi), l.vel_lo.max(l.vel_hi));
-        Zone { lo, hi, transpose, vel_lo, vel_hi, curve: l.curve, sustain: l.sustain, fade: l.fade, channel: l.channel, port, snap: Snap::default() }
+        Zone { lo, hi, transpose, vel_lo, vel_hi, curve: l.curve, sustain: l.sustain, bend: l.bend, modwheel: l.modwheel, aftertouch: l.aftertouch, fade: l.fade, channel: l.channel, port, snap: Snap::default() }
     }
 
     /// Whether it takes a message on channel `ch` (0-15) from input `port`.
@@ -100,6 +106,15 @@ impl Zone {
     pub fn apply_after(&self, mut d: [u8; 3], last: Option<u8>) -> Option<[u8; 3]> {
         let kind = d[0] & 0xF0;
         if kind == 0xB0 && d[1] == 64 && !self.sustain {
+            return None;
+        }
+        if kind == 0xE0 && !self.bend {
+            return None;
+        }
+        if kind == 0xB0 && d[1] == 1 && !self.modwheel {
+            return None;
+        }
+        if matches!(kind, 0xD0 | 0xA0) && !self.aftertouch {
             return None;
         }
         if !matches!(kind, 0x80 | 0x90 | 0xA0) {
@@ -189,34 +204,56 @@ pub struct Zones {
     last: Vec<u8>,
     /// Per slot: channels (bit `ch`) where CC 64 > 0 was sent and has not yet been released.
     sustain: Vec<u16>,
+    /// Per slot: channels (bit `ch`) where pitch bend was left away from centre (0, 64).
+    bent: Vec<u16>,
+    /// Per slot: channels (bit `ch`) where CC 1 (mod wheel) was left above 0.
+    mod_on: Vec<u16>,
+    /// Per slot: channels (bit `ch`) where channel aftertouch (0xD0) was left above 0.
+    at_on: Vec<u16>,
 }
 
 impl Zones {
     pub fn new(slots: usize) -> Zones {
-        Zones { zones: vec![Zone::default(); slots], sent: vec![[[0; 128]; 16]; slots], last: vec![0; slots], sustain: vec![0; slots] }
+        Zones {
+            zones: vec![Zone::default(); slots],
+            sent: vec![[[0; 128]; 16]; slots],
+            last: vec![0; slots],
+            sustain: vec![0; slots],
+            bent: vec![0; slots],
+            mod_on: vec![0; slots],
+            at_on: vec![0; slots],
+        }
     }
 
     pub fn set(&mut self, slot: usize, zone: Zone) {
         self.zones[slot] = zone;
     }
 
-    /// Sets `slot`'s zone and emits CC 64 = 0 on any channel where sustain was held that the new
-    /// zone would no longer release (sustain turned off, or port/channel changed).
+    /// Sets `slot`'s zone and emits return-to-rest messages on any channel where sustain, pitch
+    /// bend, mod wheel or channel aftertouch was held away from rest and the new zone would no
+    /// longer pass its release (controller disabled, or port/channel changed).
     pub fn set_releasing(&mut self, slot: usize, zone: Zone, out: &mut impl FnMut([u8; 3])) {
         let old = self.zones[slot];
         self.zones[slot] = zone;
-        let held = self.sustain[slot];
-        if held == 0 {
-            return;
-        }
+        let port_changed = zone.port != old.port;
         for ch in 0..16u8 {
-            if held & (1 << ch) == 0 {
-                continue;
-            }
-            let release = !zone.sustain || zone.port != old.port || (zone.channel != 0 && ch + 1 != zone.channel);
-            if release {
-                self.sustain[slot] &= !(1 << ch);
+            let bit = 1u16 << ch;
+            let moved = port_changed || (zone.channel != 0 && ch + 1 != zone.channel);
+            if self.sustain[slot] & bit != 0 && (!zone.sustain || moved) {
+                self.sustain[slot] &= !bit;
                 out([0xB0 | ch, 64, 0]);
+            }
+            if self.bent[slot] & bit != 0 && (!zone.bend || moved) {
+                self.bent[slot] &= !bit;
+                out([0xE0 | ch, 0, 64]);
+            }
+            if self.mod_on[slot] & bit != 0 && (!zone.modwheel || moved) {
+                self.mod_on[slot] &= !bit;
+                out([0xB0 | ch, 1, 0]);
+            }
+            if self.at_on[slot] & bit != 0 && (!zone.aftertouch || moved) {
+                self.at_on[slot] &= !bit;
+                out([0xD0 | ch, 0, 0]);
             }
         }
     }
@@ -226,15 +263,30 @@ impl Zones {
         self.sent[slot] = [[0; 128]; 16];
         self.last[slot] = 0;
         self.sustain[slot] = 0;
+        self.bent[slot] = 0;
+        self.mod_on[slot] = 0;
+        self.at_on[slot] = 0;
     }
 
     /// Silences `slot` whatever channel its notes came in on: forgets what it holds and calls
-    /// `out` with sustain off, all notes off and all sound off on each of the 16 channels. Not
-    /// filtered by the zone's channel, so a sound played from an external keyboard on its own
-    /// channel is silenced too. No allocation.
+    /// `out` with sustain off, all notes off and all sound off on each of the 16 channels, plus
+    /// return-to-rest for any channel left bent, modded or with aftertouch. Not filtered by the
+    /// zone's channel, so a sound played from an external keyboard on its own channel is silenced
+    /// too. No allocation.
     pub fn silence(&mut self, slot: usize, out: &mut impl FnMut([u8; 3])) {
+        let (bent, mod_on, at_on) = (self.bent[slot], self.mod_on[slot], self.at_on[slot]);
         self.forget(slot);
         for ch in 0..16u8 {
+            let bit = 1u16 << ch;
+            if bent & bit != 0 {
+                out([0xE0 | ch, 0, 64]);
+            }
+            if mod_on & bit != 0 {
+                out([0xB0 | ch, 1, 0]);
+            }
+            if at_on & bit != 0 {
+                out([0xD0 | ch, 0, 0]);
+            }
             for cc in [64, 123, 120] {
                 out([0xB0 | ch, cc, 0]);
             }
@@ -261,6 +313,9 @@ impl Zones {
             return None;
         }
         if off || kind == 0xA0 {
+            if kind == 0xA0 && !self.zones[slot].aftertouch {
+                return None;
+            }
             let held = &mut self.sent[slot][ch][key];
             if *held == 0 {
                 return None;
@@ -275,8 +330,21 @@ impl Zones {
             }
             return Some([d[0], sent - 1, d[2]]);
         }
-        if kind == 0xB0 && d[1] == 64 && d[2] == 0 && self.sustain[slot] & (1 << ch) != 0 {
-            self.sustain[slot] &= !(1 << ch);
+        let bit = 1u16 << ch;
+        if kind == 0xB0 && d[1] == 64 && d[2] == 0 && self.sustain[slot] & bit != 0 {
+            self.sustain[slot] &= !bit;
+            return Some(d);
+        }
+        if kind == 0xE0 && d[1] == 0 && d[2] == 64 && self.bent[slot] & bit != 0 {
+            self.bent[slot] &= !bit;
+            return Some(d);
+        }
+        if kind == 0xB0 && d[1] == 1 && d[2] == 0 && self.mod_on[slot] & bit != 0 {
+            self.mod_on[slot] &= !bit;
+            return Some(d);
+        }
+        if kind == 0xD0 && d[1] == 0 && self.at_on[slot] & bit != 0 {
+            self.at_on[slot] &= !bit;
             return Some(d);
         }
         let last = self.last[slot].checked_sub(1);
@@ -287,9 +355,27 @@ impl Zones {
             self.last[slot] = (out[1] as i16 - self.zones[slot].transpose as i16).clamp(0, 127) as u8 + 1;
         } else if kind == 0xB0 && d[1] == 64 {
             if d[2] > 0 {
-                self.sustain[slot] |= 1 << ch;
+                self.sustain[slot] |= bit;
             } else {
-                self.sustain[slot] &= !(1 << ch);
+                self.sustain[slot] &= !bit;
+            }
+        } else if kind == 0xE0 {
+            if d[1] != 0 || d[2] != 64 {
+                self.bent[slot] |= bit;
+            } else {
+                self.bent[slot] &= !bit;
+            }
+        } else if kind == 0xB0 && d[1] == 1 {
+            if d[2] > 0 {
+                self.mod_on[slot] |= bit;
+            } else {
+                self.mod_on[slot] &= !bit;
+            }
+        } else if kind == 0xD0 {
+            if d[1] > 0 {
+                self.at_on[slot] |= bit;
+            } else {
+                self.at_on[slot] &= !bit;
             }
         }
         Some(out)
@@ -650,5 +736,72 @@ mod keys_down_tests {
         assert_eq!(z.apply_from(1, [0xB3, 64, 0], PORT_KEYS), Some([0xB3, 64, 0]));
         z.set_releasing(1, Zone { sustain: false, channel: 4, port: Some(PORT_KEYS), ..Zone::default() }, &mut |m| out.push(m));
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn bend_modwheel_and_aftertouch_filter_per_zone_including_poly_at() {
+        let mut z = Zones::new(2);
+        // Slot 0: piano split without bend, mod wheel or aftertouch; slot 1: lead with all on.
+        z.set(0, Zone { hi: 59, bend: false, modwheel: false, aftertouch: false, ..Zone::default() });
+        z.set(1, Zone { lo: 60, ..Zone::default() });
+        assert_eq!(z.apply(0, [0x90, 48, 100]), Some([0x90, 48, 100]));
+        assert_eq!(z.apply(1, [0x90, 72, 100]), Some([0x90, 72, 100]));
+        // Pitch bend reaches only the lead, not the piano.
+        assert_eq!(z.apply(0, [0xE0, 0, 96]), None);
+        assert_eq!(z.apply(1, [0xE0, 0, 96]), Some([0xE0, 0, 96]));
+        // Mod wheel CC 1 reaches only the lead; other CCs (e.g. CC 74) still pass.
+        assert_eq!(z.apply(0, [0xB0, 1, 80]), None);
+        assert_eq!(z.apply(1, [0xB0, 1, 80]), Some([0xB0, 1, 80]));
+        assert_eq!(z.apply(0, [0xB0, 74, 50]), Some([0xB0, 74, 50]));
+        // Channel AT (0xD0) and poly AT (0xA0) are both blocked on slot 0 and pass on slot 1.
+        assert_eq!(z.apply(0, [0xD0, 70, 0]), None);
+        assert_eq!(z.apply(1, [0xD0, 70, 0]), Some([0xD0, 70, 0]));
+        assert_eq!(z.apply(0, [0xA0, 48, 60]), None);
+        assert_eq!(z.apply(1, [0xA0, 72, 60]), Some([0xA0, 72, 60]));
+        // Note-off still ends the piano note cleanly.
+        assert_eq!(z.apply(0, [0x80, 48, 0]), Some([0x80, 48, 0]));
+    }
+
+    #[test]
+    fn zone_change_resets_stuck_bend_mod_and_aftertouch_to_rest() {
+        let mut z = Zones::new(1);
+        assert_eq!(z.apply(0, [0xE0, 0, 100]), Some([0xE0, 0, 100]));
+        assert_eq!(z.apply(0, [0xB0, 1, 90]), Some([0xB0, 1, 90]));
+        assert_eq!(z.apply(0, [0xD0, 64, 0]), Some([0xD0, 64, 0]));
+
+        // Step change / morph suppression disables bend, modwheel and aftertouch mid-gesture:
+        // all three emit return-to-rest once so the plugin cannot stick bent or vibrating.
+        let mut out = Vec::new();
+        z.set_releasing(0, Zone { bend: false, modwheel: false, aftertouch: false, ..Zone::default() }, &mut |m| out.push(m));
+        assert_eq!(out, vec![[0xE0, 0, 64], [0xB0, 1, 0], [0xD0, 0, 0]]);
+
+        // Re-applying emits nothing more.
+        out.clear();
+        z.set_releasing(0, Zone::default(), &mut |m| out.push(m));
+        assert!(out.is_empty());
+
+        // Returning to rest naturally clears the bit so a later disable emits nothing.
+        assert_eq!(z.apply(0, [0xE0, 0, 100]), Some([0xE0, 0, 100]));
+        assert_eq!(z.apply(0, [0xE0, 0, 64]), Some([0xE0, 0, 64]));
+        assert_eq!(z.apply(0, [0xB0, 1, 90]), Some([0xB0, 1, 90]));
+        assert_eq!(z.apply(0, [0xB0, 1, 0]), Some([0xB0, 1, 0]));
+        assert_eq!(z.apply(0, [0xD0, 64, 0]), Some([0xD0, 64, 0]));
+        assert_eq!(z.apply(0, [0xD0, 0, 0]), Some([0xD0, 0, 0]));
+        z.set_releasing(0, Zone { bend: false, modwheel: false, aftertouch: false, ..Zone::default() }, &mut |m| out.push(m));
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn silence_resets_any_non_rest_bend_mod_and_aftertouch() {
+        let mut z = Zones::new(1);
+        assert_eq!(z.apply(0, [0xE0, 0, 120]), Some([0xE0, 0, 120]));
+        assert_eq!(z.apply(0, [0xB0, 1, 100]), Some([0xB0, 1, 100]));
+        assert_eq!(z.apply(0, [0xD0, 50, 0]), Some([0xD0, 50, 0]));
+        let mut got = Vec::new();
+        z.silence(0, &mut |m| got.push(m));
+        assert!(got.contains(&[0xE0, 0, 64]));
+        assert!(got.contains(&[0xB0, 1, 0]));
+        assert!(got.contains(&[0xD0, 0, 0]));
+        assert_eq!(got.len(), 48 + 3);
     }
 }

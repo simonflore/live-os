@@ -259,7 +259,8 @@ impl Brain {
 /// parameters and its preset go: they belong to the old plugin.
 fn keep_unplugged(old: &Layer, l: &mut Layer) {
     (l.lo, l.hi, l.transpose, l.level_db, l.mute, l.mute_ii) = (old.lo, old.hi, old.transpose, old.level_db, old.mute, old.mute_ii);
-    (l.vel_lo, l.vel_hi, l.curve, l.fade, l.sustain, l.expression) = (old.vel_lo, old.vel_hi, old.curve, old.fade, old.sustain, old.expression);
+    (l.vel_lo, l.vel_hi, l.curve, l.fade, l.sustain, l.bend, l.modwheel, l.aftertouch, l.expression) =
+        (old.vel_lo, old.vel_hi, old.curve, old.fade, old.sustain, old.bend, old.modwheel, old.aftertouch, old.expression);
     (l.channel, l.input, l.aux, l.aux_keys, l.audio_in) = (old.channel, old.input.clone(), old.aux, old.aux_keys, old.audio_in);
     (l.sends, l.rack_sends, l.racks_only) = (old.sends, old.rack_sends.clone(), old.racks_only);
     (l.insert, l.insert_kept) = (old.insert.clone(), old.insert_kept.clone());

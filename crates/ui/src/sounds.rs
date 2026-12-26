@@ -315,6 +315,19 @@ impl Sounds {
         Some(id.to_string())
     }
 
+    /// Several at once (First setup): the first to start now, the rest wait behind it.
+    pub fn get_all(&mut self, ids: Vec<String>) -> Option<String> {
+        let mut first = None;
+        for id in ids {
+            match self.get_or_queue(&id) {
+                Some(id) if first.is_none() => first = Some(id),
+                Some(id) => self.queue.push(id),
+                None => {}
+            }
+        }
+        first
+    }
+
     /// The next queued kit once the one before is done.
     pub fn next_queued(&mut self) -> Option<String> {
         while !self.queue.is_empty() {
@@ -458,6 +471,9 @@ mod tests {
     fn gets_queue_behind_the_one_being_got() {
         let mut s = sounds();
         assert_eq!(s.get_or_queue("v/vibes"), None, "already got");
+        assert_eq!(s.get_all(vec!["v/vibes".into(), "v/harp".into(), "v/organ".into()]).as_deref(), Some("v/harp"));
+        assert_eq!(s.queue, vec!["v/organ"], "the rest wait");
+        s.queue.clear();
         assert_eq!(s.get_or_queue("v/harp").as_deref(), Some("v/harp"));
         s.busy = Some(("v/harp".into(), 0.3));
         assert_eq!(s.get_or_queue("v/organ"), None);

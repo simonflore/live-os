@@ -511,6 +511,8 @@ export component MixerPage inherits Rectangle {
     in property <float> reduction;
     in property <string> reduction-text;
     in property <bool> limiter-on;
+    in property <int> hpf-hz: 0;
+    in property <string> mono-mode: "off";
     in property <[float]> spectrum;
     in property <int> load-pct;
     in property <int> dropouts;
@@ -805,37 +807,70 @@ export component MixerPage inherits Rectangle {
         }
         Label {
             x: 198px;
-            y: 38px;
-            text: "PEAK";
+            y: 34px;
+            text: root.hpf-hz > 0 ? "PEAK  ·  HPF " + root.hpf-hz : "PEAK";
             font-size: Type.sz(12px);
+            color: root.hpf-hz > 0 ? Palette.edit : Palette.muted;
         }
         Mono {
             x: 198px;
-            y: 54px;
+            y: 48px;
             width: 144px;
             text: root.peak-text;
-            font-size: Type.sz(34px);
+            font-size: Type.sz(30px);
             color: root.mix-clip ? Palette.red : Palette.ink;
         }
         Label {
             x: 198px;
-            y: 98px;
+            y: 84px;
             text: "dBFS";
             font-size: Type.sz(12px);
         }
         Label {
             x: 198px;
-            y: 130px;
+            y: 106px;
             text: "LIMITER";
             font-size: Type.sz(12px);
         }
         Mono {
             x: 198px;
-            y: 146px;
+            y: 120px;
             width: 144px;
             text: root.limiter-on ? root.reduction-text : "OFF";
-            font-size: Type.sz(22px);
+            font-size: Type.sz(20px);
             color: !root.limiter-on ? Palette.red : (root.reduction > 0.08 ? Palette.orange : Palette.ink2);
+        }
+        Pressable {
+            x: 198px;
+            y: 158px;
+            width: 142px;
+            height: 56px;
+            border-radius: Shape.key;
+            clip: true;
+            background: root.mono-mode != "off" ? Palette.key-on : Palette.key;
+            border-width: 1px;
+            border-color: root.mono-mode != "off" ? Palette.amber : Palette.key-edge;
+            Rectangle {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: 3px;
+                background: root.mono-mode != "off" ? Palette.amber : Palette.lamp-off;
+            }
+            Text {
+                x: 10px;
+                y: 1px;
+                width: parent.width - 20px;
+                height: parent.height;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                text: root.mono-mode == "sum" ? "MONO L+R" : root.mono-mode == "left" ? "MONO L" : "STEREO";
+                font-family: Type.face;
+                font-size: Type.sz(16px);
+                font-weight: 800;
+                color: root.mono-mode != "off" ? Palette.amber-ink : Palette.ink2;
+            }
+            clicked => { root.send("{\"cmd\":\"mono\"}"); }
         }
         Pressable {
             x: 198px;

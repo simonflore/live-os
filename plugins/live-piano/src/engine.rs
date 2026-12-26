@@ -205,14 +205,16 @@ impl Biquad {
     }
 }
 
-/// What each Timbre does: a high shelf (Soft takes the top off, Bright lifts it), nothing
-/// (Natural, the kit as recorded) or a bell in the middle (Mid).
-fn timbre_filter(t: usize, sr: f32) -> Biquad {
+/// What each Timbre does (PA-voiced): Soft tames the top (-6.5 dB shelf @ 2.5 kHz), Natural is
+/// flat, Mid scoops concert-hall low-mid mud (-3 dB @ 260 Hz) and lifts band presence (+3 dB @
+/// 1.3 kHz), and Bright adds crispness (+4 dB shelf @ 3.5 kHz) without piercing PA horns.
+fn timbre_filters(t: usize, sr: f32) -> [Biquad; 2] {
+    let flat = Biquad::high_shelf(sr, 2500.0, 0.0);
     match TIMBRES.get(t).copied().unwrap_or("Natural") {
-        "Soft" => Biquad::high_shelf(sr, 2500.0, -8.0),
-        "Mid" => Biquad::peaking(sr, 1000.0, 0.8, 5.0),
-        "Bright" => Biquad::high_shelf(sr, 3000.0, 7.0),
-        _ => Biquad::high_shelf(sr, 2500.0, 0.0),
+        "Soft" => [Biquad::high_shelf(sr, 2500.0, -6.5), flat],
+        "Mid" => [Biquad::peaking(sr, 1300.0, 0.85, 3.0), Biquad::peaking(sr, 260.0, 0.9, -3.0)],
+        "Bright" => [Biquad::high_shelf(sr, 3500.0, 4.0), flat],
+        _ => [flat, flat],
     }
 }
 
@@ -235,21 +237,22 @@ impl Comp {
         [1.0, 2.0, 4.0, 8.0][amount.min(3)]
     }
 
-    /// The gain in dB for a level `db` at this amount, make-up included.
+    /// The gain in dB for a level `db` at this amount, make-up included (kept modest so room and
+    /// pedal noise do not swell between chords on a loud PA).
     pub fn curve_db(amount: usize, db: f32) -> f32 {
         let over = (db - COMP_KNEE_DB).max(0.0);
-        -over * (1.0 - 1.0 / Self::ratio(amount)) + 2.5 * amount as f32
+        -over * (1.0 - 1.0 / Self::ratio(amount)) + 1.4 * amount as f32
     }
 
     #[inline]
-    fn run(&mut self, amount: usize, l: f32, r: f32, att: f32, rel: f32) -> f32 {
+    fn run(&mut self, amount: usize, l: f32, r: f32, att: f32, rel: f32, smooth: f32) -> f32 {
         let x = l.abs().max(r.abs());
         let c = if x > self.env { att } else { rel };
         self.env = x + (self.env - x) * c;
         let db = 20.0 * self.env.max(1e-6).log10();
         let want = 10f32.powf(Self::curve_db(amount, db) / 20.0);
-        // The gain glides, so it never clicks.
-        self.gain = want + (self.gain - want) * 0.995;
+        // The gain glides (sample-rate independent ~5 ms), so it never clicks.
+        self.gain = want + (self.gain - want) * smooth;
         self.gain
     }
 }
@@ -260,7 +263,7 @@ pub struct Engine {
     dec: Decoder,
     sr: f32,
     pub params: [f32; PARAMS],
-    tone: Biquad,
+    tone: [Biquad; 2],
     tone_for: (usize, f32),
     comp: Comp,
     /// The octave each held key sounds in (its shift when it went down).
@@ -308,7 +311,7 @@ impl Engine {
             dec: Decoder::new(),
             sr: sr.max(1.0),
             params: crate::params::defaults(),
-            tone: Biquad::default(),
+            tone: [Biquad::default(); 2],
             tone_for: (usize::MAX, 0.0),
             comp: Comp { env: 0.0, gain: 1.0 },
             key_shift: [0; 128],
@@ -654,9 +657,10 @@ impl Engine {
         let vol = volume_gain(self.params[VOLUME]);
         let tone = (step(self.params[TIMBRE], TIMBRES.len()), self.sr);
         if tone != self.tone_for {
-            let z = self.tone.z;
-            self.tone = timbre_filter(tone.0, self.sr);
-            self.tone.z = z;
+            let z = [self.tone[0].z, self.tone[1].z];
+            self.tone = timbre_filters(tone.0, self.sr);
+            self.tone[0].z = z[0];
+            self.tone[1].z = z[1];
             self.tone_for = tone;
         }
         let end = (start + len).min(l.len()).min(r.len());
@@ -708,10 +712,17 @@ impl Engine {
             }
         }
         let amount = step(self.params[COMP], COMPS.len());
-        let (att, rel) = ((-1.0 / (COMP_ATTACK * self.sr)).exp(), (-1.0 / (COMP_RELEASE * self.sr)).exp());
+        let (att, rel, smooth) = (
+            (-1.0 / (COMP_ATTACK * self.sr)).exp(),
+            (-1.0 / (COMP_RELEASE * self.sr)).exp(),
+            (-1.0 / (0.005 * self.sr)).exp(),
+        );
         for i in start..end {
-            let (a, b) = (self.tone.run(0, l[i]), self.tone.run(1, r[i]));
-            let g = if amount == 0 { 1.0 } else { self.comp.run(amount, a, b, att, rel) } * vol;
+            let a = self.tone[0].run(0, l[i]);
+            let a = self.tone[1].run(0, a);
+            let b = self.tone[0].run(1, r[i]);
+            let b = self.tone[1].run(1, b);
+            let g = if amount == 0 { 1.0 } else { self.comp.run(amount, a, b, att, rel, smooth) } * vol;
             l[i] = a * g;
             r[i] = b * g;
         }
@@ -903,16 +914,24 @@ pub(crate) mod tests {
     #[test]
     fn timbre_shapes_the_top_and_release_scales_the_dampers() {
         assert!((release_factor(0.5) - 1.0).abs() < 1e-6);
-        // At 8 kHz: Soft cuts, Natural leaves it, Bright lifts; Mid leaves the top alone.
+        // At 8 kHz: Soft cuts, Natural leaves it, Bright lifts (PA-safe +4 dB); Mid leaves top
+        // alone while cutting 260 Hz mud and lifting 1.3 kHz presence.
         let at = |t: usize, hz: f32| {
-            let mut f = timbre_filter(t, 48000.0);
+            let mut f = timbre_filters(t, 48000.0);
             let x: Vec<f32> = (0..48000).map(|i| (i as f32 * hz / 48000.0 * std::f32::consts::TAU).sin()).collect();
-            let y: Vec<f32> = x.iter().map(|&v| f.run(0, v)).collect();
+            let y: Vec<f32> = x
+                .iter()
+                .map(|&v| {
+                    let s = f[0].run(0, v);
+                    f[1].run(0, s)
+                })
+                .collect();
             20.0 * (rms(&y[4800..]) / rms(&x[4800..])).log10()
         };
         let (soft, natural, mid, bright) = (at(0, 8000.0), at(1, 8000.0), at(2, 8000.0), at(3, 8000.0));
-        assert!(soft < -6.0 && natural.abs() < 0.2 && bright > 5.0 && mid.abs() < 1.5, "{soft} {natural} {mid} {bright}");
-        assert!(at(2, 1000.0) > 4.0, "Mid lifts the middle");
+        assert!(soft < -4.5 && natural.abs() < 0.2 && bright > 2.8 && bright < 5.0 && mid.abs() < 1.5, "{soft} {natural} {mid} {bright}");
+        assert!(at(2, 1300.0) > 2.0, "Mid lifts presence");
+        assert!(at(2, 260.0) < -2.0, "Mid scoops concert-hall mud");
     }
 
     fn engine_with(set: &[(usize, f32)]) -> Engine {

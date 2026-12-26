@@ -45,35 +45,56 @@ pub fn setup(who: &str, cpu: Option<usize>, prio: i32) -> RtStatus {
     setup_with(who, cpu, prio, Lock::All)
 }
 
+/// Runs RT setup in the safe order: lock memory first (while still normal priority and unpinned),
+/// then pin to the audio core, then elevate to `SCHED_FIFO`.
+fn setup_steps(lock: impl FnOnce() -> bool, pin_fn: impl FnOnce() -> bool, fifo_fn: impl FnOnce() -> bool) -> RtStatus {
+    let mlocked = lock();
+    let affinity = pin_fn();
+    let fifo = fifo_fn();
+    RtStatus { fifo, affinity, mlocked }
+}
+
 /// `setup`, locking memory the way `lock` says.
+///
+/// Memory is locked BEFORE pinning to the audio core and raising priority to `SCHED_FIFO`:
+/// `mlockall(MCL_CURRENT | MCL_FUTURE)` faults tens to hundreds of megabytes synchronously, which
+/// otherwise runs non-preemptively at RT priority on the live audio core and starves every other
+/// host on that core for 90 ms–1.1 s on every spawn (seen 2026-12-21 on Domino → Unwritten → Maniac).
 pub fn setup_with(who: &str, cpu: Option<usize>, prio: i32, lock: Lock) -> RtStatus {
-    let rc = unsafe {
-        let mut p: libc::sched_param = std::mem::zeroed();
-        p.sched_priority = prio;
-        libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &p)
-    };
-    let fifo = rc == 0;
-    if !fifo {
-        eprintln!(
-            "{who}: warning: SCHED_FIFO failed ({}); timings are not real-time",
-            std::io::Error::from_raw_os_error(rc)
-        );
-    }
-    let affinity = match cpu {
-        None => true,
-        Some(c) => {
-            let ok = pin(c);
+    setup_steps(
+        || {
+            let ok = lock_memory(lock);
             if !ok {
-                warn(who, &format!("pinning to CPU {c}"));
+                warn(who, "mlockall");
             }
             ok
-        }
-    };
-    let mlocked = lock_memory(lock);
-    if !mlocked {
-        warn(who, "mlockall");
-    }
-    RtStatus { fifo, affinity, mlocked }
+        },
+        || match cpu {
+            None => true,
+            Some(c) => {
+                let ok = pin(c);
+                if !ok {
+                    warn(who, &format!("pinning to CPU {c}"));
+                }
+                ok
+            }
+        },
+        || {
+            let rc = unsafe {
+                let mut p: libc::sched_param = std::mem::zeroed();
+                p.sched_priority = prio;
+                libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &p)
+            };
+            let ok = rc == 0;
+            if !ok {
+                eprintln!(
+                    "{who}: warning: SCHED_FIFO failed ({}); timings are not real-time",
+                    std::io::Error::from_raw_os_error(rc)
+                );
+            }
+            ok
+        },
+    )
 }
 
 /// A helper thread that must keep up but may wait for the audio: SCHED_FIFO at `prio` (below
@@ -119,6 +140,46 @@ fn pin(cpu: usize) -> bool {
 #[cfg(not(target_os = "linux"))]
 fn pin(_cpu: usize) -> bool {
     false
+}
+
+/// Pins the calling thread to the given set of CPUs (non-empty, in-range). Used to keep non-RT
+/// plugin loading, `mlockall()` faulting, and background I/O threads off the real-time audio cores.
+#[cfg(target_os = "linux")]
+pub fn pin_many(cpus: &[usize]) -> bool {
+    if cpus.is_empty() {
+        return false;
+    }
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        let mut any = false;
+        for &c in cpus {
+            if c < libc::CPU_SETSIZE as usize {
+                libc::CPU_SET(c, &mut set);
+                any = true;
+            }
+        }
+        any && libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) == 0
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn pin_many(_cpus: &[usize]) -> bool {
+    false
+}
+
+/// Non-audio housekeeping cores for plugin loading, `mlockall()`, and helper threads: every core
+/// except `plan.engine`, `plan.audio_irq`, and `plan.hosts`. On RK3588S (Key 37 G2), this yields
+/// `[0, 2, 3]`, keeping heavy plugin loads and plugins' own loader and I/O threads off the
+/// live audio big cores (4–7) and DMA IRQ core (1).
+pub fn load_cpus(plan: &crate::device::CpuPlan) -> Vec<usize> {
+    let cpus: Vec<usize> = (0..plan.cores)
+        .filter(|&c| c != plan.engine && c != plan.audio_irq && !plan.hosts.contains(&c))
+        .collect();
+    if cpus.is_empty() {
+        (0..plan.cores).collect()
+    } else {
+        cpus
+    }
 }
 
 /// Moves the threads of process `pid` that are pinned to `from` alone (its audio thread) to
@@ -223,6 +284,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn setup_steps_locks_memory_before_pinning_and_fifo() {
+        let order = std::cell::RefCell::new(Vec::new());
+        let st = setup_steps(
+            || {
+                order.borrow_mut().push("mlock");
+                true
+            },
+            || {
+                order.borrow_mut().push("pin");
+                true
+            },
+            || {
+                order.borrow_mut().push("fifo");
+                true
+            },
+        );
+        assert!(st.all());
+        assert_eq!(*order.borrow(), vec!["mlock", "pin", "fifo"]);
+    }
+
+    #[test]
     fn repin_rejects_out_of_range_cpu_indices() {
         let pid = std::process::id();
         assert!(!repin(pid, usize::MAX, 0));
@@ -232,5 +314,18 @@ mod tests {
             assert!(!repin(pid, libc::CPU_SETSIZE as usize, 0));
             assert!(!repin(pid, 0, libc::CPU_SETSIZE as usize));
         }
+    }
+
+    #[test]
+    fn load_cpus_excludes_engine_audio_irq_and_host_cores() {
+        let plan = crate::device::Profile::here().cpus;
+        let cpus = load_cpus(plan);
+        assert_eq!(cpus, vec![0, 2, 3]);
+        assert!(!cpus.contains(&plan.engine));
+        assert!(!cpus.contains(&plan.audio_irq));
+        for &h in plan.hosts {
+            assert!(!cpus.contains(&h));
+        }
+        assert!(!pin_many(&[]));
     }
 }

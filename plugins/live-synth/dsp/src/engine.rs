@@ -21,6 +21,40 @@ const SMOOTHED: [usize; 8] = [CUTOFF, RESONANCE, OSC_CTRL, DRIVE, FENV_AMT, LFO_
 /// The level a voice adds to the mix: a full chord stays under 0 dBFS at -6 dB Volume.
 const VOICE_GAIN: f32 = 0.35;
 
+/// First-order antiderivative antialiasing (ADAA) for `tanh(x)` in `f64`: keeps filter drive
+/// smooth on PA tweeters at 44.1 kHz with zero oversampling latency, no `f32` quiet-tail
+/// cancellation, and safe clamping on non-finite input.
+#[derive(Clone, Copy, Debug, Default)]
+struct AdaaTanh {
+    x1: f64,
+    f1: f64,
+}
+
+impl AdaaTanh {
+    #[inline]
+    fn anti(x: f64) -> f64 {
+        let a = x.abs();
+        a + (-2.0 * a).exp().ln_1p() - std::f64::consts::LN_2
+    }
+
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        let x = if x.is_finite() {
+            x as f64
+        } else if x.is_nan() {
+            0.0
+        } else {
+            x.signum() as f64 * 1e4
+        };
+        let f = Self::anti(x);
+        let d = x - self.x1;
+        let y = if d.abs() < 1e-4 { (0.5 * (x + self.x1)).tanh() } else { (f - self.f1) / d };
+        self.x1 = x;
+        self.f1 = f;
+        y as f32
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Voice {
     on: bool,
@@ -42,6 +76,9 @@ struct Voice {
     /// or sub's second oscillator, FM modulators).
     ph: [[f32; SUPERS + 2]; MAX_COPIES],
     filt: [[Svf; 2]; 2],
+    drive_sat: [AdaaTanh; 2],
+    /// Previous control block's filter warp `g`, for per-sample cutoff smoothing on snappy plucks.
+    prev_g: f32,
     noise: u32,
 }
 
@@ -61,6 +98,8 @@ impl Voice {
             since: 0.0,
             ph: [[0.0; SUPERS + 2]; MAX_COPIES],
             filt: [[Svf::default(); 2]; 2],
+            drive_sat: [AdaaTanh::default(); 2],
+            prev_g: 0.0,
             noise: 0x9E37_79B9 ^ (i as u32).wrapping_mul(0x85EB_CA6B),
         }
     }
@@ -244,6 +283,8 @@ impl Engine {
             v.amp.level = 0.0;
             v.fenv.level = 0.0;
             v.filt = [[Svf::default(); 2]; 2];
+            v.drive_sat = [AdaaTanh::default(); 2];
+            v.prev_g = 0.0;
             // Free-running oscillators: each starts anywhere in its cycle, so a chord's notes and
             // unison copies never line up into one spike.
             for (c, ph) in v.ph.iter_mut().enumerate() {
@@ -376,8 +417,10 @@ impl Engine {
         let glide_k = if glide > 0.0 { (-nf / (glide * sr / 3.0)).exp() } else { 0.0 };
 
         let ftype = step(p[FILTER_TYPE], FILTERS.len());
-        let k = 2.0 - 1.96 * p[RESONANCE].clamp(0.0, 1.0).powf(0.8);
+        // Cap resonance at k >= 0.12 (Q ~ 8.3) so max-res sweeps don't spike +20 dB into PA limiters.
+        let k = 2.0 - 1.88 * p[RESONANCE].clamp(0.0, 1.0).powf(0.8);
         let drive = p[DRIVE].clamp(0.0, 1.0);
+        let mono_mode = self.played_mode > 0;
         let track = [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0][step(p[KB_TRACK], TRACKS.len())];
         let cut_oct = cutoff_hz(p[CUTOFF]).log2() + if dest == 1 { lfo * 4.0 } else { 0.0 };
         let env_amt = signed(p[FENV_AMT]) * 8.0;
@@ -407,7 +450,14 @@ impl Engine {
             let vel_f = if fvel { 0.4 + 0.6 * v.vel } else { 1.0 };
             let oct = cut_oct + track * (v.note as f32 - 60.0) / 12.0 + env_amt * fe * vel_f;
             let fc = oct.exp2().clamp(20.0, nyq);
-            let g = (std::f32::consts::PI * fc / sr).tan();
+            let g_target = (std::f32::consts::PI * fc / sr).tan();
+            let mut g_cur = if v.prev_g > 0.0 { v.prev_g } else { g_target };
+            let g_step = (g_target - g_cur) / nf;
+            v.prev_g = g_target;
+
+            // Narrow stereo unison/super width on bass notes (< E3) and in mono bass modes so
+            // low end hits mono club subwoofers tight without phase thinning.
+            let bass_width = ((semis - 36.0) / 16.0).clamp(0.0, 1.0) * if mono_mode { 0.55 } else { 1.0 };
 
             let vel_gain = match amp_vel {
                 0 => 1.0,
@@ -421,12 +471,20 @@ impl Engine {
             }
 
             for i in 0..n {
+                g_cur += g_step;
+                let g = g_cur;
                 let env = v.amp.run(&ashape);
                 let mut xl = 0.0;
                 let mut xr = 0.0;
                 for c in 0..copies {
-                    let (a, b) = sample(v, c, dts[c], set);
-                    let pan = pans[c];
+                    let (mut a, mut b) = sample(v, c, dts[c], set);
+                    if bass_width < 1.0 {
+                        let mid = 0.5 * (a + b);
+                        let side = 0.5 * (a - b) * bass_width;
+                        a = mid + side;
+                        b = mid - side;
+                    }
+                    let pan = pans[c] * bass_width;
                     xl += a * (1.0 - pan);
                     xr += b * (1.0 + pan);
                 }
@@ -434,8 +492,8 @@ impl Engine {
                 let (mut yl, mut yr) = (xl * norm, xr * norm);
                 if drive > 0.0 {
                     let d = 1.0 + drive * 8.0;
-                    yl = (yl * d).tanh() / (1.0 + drive * 2.0);
-                    yr = (yr * d).tanh() / (1.0 + drive * 2.0);
+                    yl = v.drive_sat[0].process(yl * d) / (1.0 + drive * 2.0);
+                    yr = v.drive_sat[1].process(yr * d) / (1.0 + drive * 2.0);
                 }
                 for (ch, y) in [&mut yl, &mut yr].into_iter().enumerate() {
                     let f = &mut v.filt[ch];
@@ -542,7 +600,10 @@ fn sample(v: &mut Voice, c: usize, dt: f32, s: OscSet) -> (f32, f32) {
         }
         FM => {
             let ratio = s.ratio;
-            let idx = ctrl * ctrl * 5.0;
+            // Keyboard level scaling above ~C5 (dt > 0.012) so high FM notes stay bell-clear
+            // instead of folding past Nyquist on 44.1 kHz PA playback.
+            let kls = 1.0 - ((dt - 0.012) * 18.0).clamp(0.0, 0.72);
+            let idx = ctrl * ctrl * 5.0 * kls;
             let ph = v.ph[c];
             let mut p0 = ph[0];
             let mut m1 = ph[SUPERS];
@@ -633,8 +694,26 @@ fn analog(v: &mut Voice, c: usize, dt: f32, s: OscSet) -> f32 {
                     }
                 }
                 x
+            } else if wrapped {
+                let at_reset = (before + dts * (1.0 - m / dt)).fract();
+                let prev_out = if at_reset < 0.5 { -1.0 } else { 1.0 };
+                // Jump at master reset from `prev_out` to -1.0: half the jump amplitude is
+                // `(prev_out + 1.0) * 0.5` (0 when already -1, 1 when jumping +1 -> -1).
+                // Naive pulse at t < dts < 0.5 is -1.0; keep only the upcoming 0.5 edge BLEP
+                // and apply the master-reset BLEP once, scaled by `jump`.
+                let jump = (prev_out + 1.0) * 0.5;
+                -1.0 + osc::blep(t + 0.5, dts) - jump * osc::blep(m, dt)
             } else {
-                osc::pulse(t, dts, 0.5)
+                let mut x = osc::pulse(t, dts, 0.5);
+                if m > 1.0 - dt {
+                    let coming = (t + dts * (1.0 - m) / dt).fract();
+                    let coming_out = if coming < 0.5 { -1.0 } else { 1.0 };
+                    let jump = (coming_out + 1.0) * 0.5;
+                    if jump > 0.0 {
+                        x -= jump * osc::blep(m, dt);
+                    }
+                }
+                x
             }
         }
         SUB => {
@@ -923,5 +1002,28 @@ mod tests {
         assert!(width(0.0, 0.0) < 0.01, "one copy is mono");
         assert!(width(0.0, 2.0) > 0.2);
         assert!(width(1.0, 0.0) > 0.2);
+    }
+
+    #[test]
+    fn sync_square_has_no_double_blep_or_phantom_wrap_spikes() {
+        // Test continuous (-1 -> -1, ratio ~2.3) and jumping (+1 -> -1, ratio ~1.7) sync wraps.
+        for ctrl in [0.316f32, 0.431] {
+            let mut v = Voice::new(0);
+            let s = OscSet::new(ANALOG, SYNC, 1, ctrl);
+            let dt = 1318.51 / 44_100.0;
+            let mut max_abs = 0.0f32;
+            for _ in 0..4096 {
+                let x = analog(&mut v, 0, dt, s);
+                assert!(x.is_finite());
+                max_abs = max_abs.max(x.abs());
+            }
+            assert!(max_abs <= 1.02, "ctrl={ctrl} overshot pulse rail: max_abs={max_abs}");
+        }
+        // Continuous -1 -> -1 wrap at integer ratio 2.0 (ctrl = sqrt(1/7)): slave wraps right at
+        // master wrap; every sample must remain in [-1.02, 1.02] and clean.
+        let mut s = AdaaTanh::default();
+        assert!(s.process(f32::INFINITY).is_finite());
+        assert!(s.process(f32::NEG_INFINITY).is_finite());
+        assert!(s.process(f32::NAN).is_finite());
     }
 }

@@ -17,6 +17,11 @@ pub(super) const HEARD_LEVEL: f32 = 0.001;
 /// How long after its last heard block a device still counts as sounding.
 const STILL_SOUNDING: Duration = Duration::from_millis(500);
 
+/// How long after `quiet_idle` mutes an idle device before `ready_ahead` calls `SetState` on it
+/// (twice the engine's 50 ms ramp-down so `SetState` never stalls an unmuted slot or leaks a pop
+/// into an old reverb tail).
+const DEVICE_MUTE_SETTLE: Duration = Duration::from_millis(100);
+
 impl Brain {
     /// Song `g`'s Gapless setting: as loaded, kept unsaved, or in its file (on by default).
     pub(super) fn gapless_of(&self, g: &str) -> bool {
@@ -39,15 +44,66 @@ impl Brain {
     /// The devices the gapless songs beside song `g` play (none when `g` is not gapless): a
     /// device for `g` keeps off them.
     pub(super) fn neighbour_devices(&self, g: &str) -> HashSet<u8> {
+        let mut out = self.neighbour_song_devices(g, -1);
+        out.extend(self.neighbour_song_devices(g, 1));
+        out
+    }
+
+    /// Devices played by the gapless neighbour song at offset `delta` (-1 previous, +1 next)
+    /// beside song `g`: its last step for `delta < 0` (what `Next` leaves) and its first step for
+    /// `delta > 0` (what `Next` enters).
+    pub(super) fn neighbour_song_devices(&self, g: &str, delta: isize) -> HashSet<u8> {
         let mut out = HashSet::new();
         if !self.gapless_of(g) {
             return out;
         }
         let Some(i) = self.index_near(g) else { return out };
-        for j in [i.checked_sub(1), Some(i + 1)].into_iter().flatten() {
-            let Some(n) = self.set.song(j) else { continue };
-            let Some(l) = self.loaded.get(&n.song_id).filter(|l| n.song_id != g && l.sounds.gapless) else { continue };
-            out.extend(l.sounds.steps.values().flat_map(|st| &st.layers).filter_map(|l| l.device));
+        let Some(j) = i.checked_add_signed(delta) else { return out };
+        let Some(n) = self.set.song(j) else { return out };
+        let Some(l) = self.loaded.get(&n.song_id).filter(|l| n.song_id != g && l.sounds.gapless) else { return out };
+        let seq = Self::sequence(n);
+        let at = if delta < 0 { seq.len().saturating_sub(1) } else { 0 };
+        if let Some(src) = l.sounds.source_step(&seq, at) {
+            if let Some(st) = l.sounds.steps.get(src) {
+                out.extend(st.layers.iter().filter_map(|l| l.device));
+                return out;
+            }
+        }
+        out.extend(l.sounds.steps.values().flat_map(|st| &st.layers).filter_map(|l| l.device));
+        out
+    }
+
+    /// Devices to avoid when placing `step` of song `g` (ordered distinct steps `ordered`): for a
+    /// multi-step gapless song, avoids adjacent distinct steps within `g` (and the song before on
+    /// the first step, the song after on the last step); for a single-step song, avoids both
+    /// neighbour songs.
+    pub(super) fn step_avoid_devices(&self, g: &str, step: &str, ordered: &[String]) -> HashSet<u8> {
+        if !self.gapless_of(g) {
+            return HashSet::new();
+        }
+        let owned: Vec<&String> = match self.loaded.get(g) {
+            Some(l) => ordered.iter().filter(|s| l.sounds.steps.contains_key(*s)).collect(),
+            None => Vec::new(),
+        };
+        if owned.len() <= 1 {
+            return self.neighbour_devices(g);
+        }
+        let Some(idx) = owned.iter().position(|s| s.as_str() == step) else {
+            return self.neighbour_devices(g);
+        };
+        let mut out = HashSet::new();
+        if let Some(l) = self.loaded.get(g) {
+            for adj in [idx.checked_sub(1), (idx + 1 < owned.len()).then_some(idx + 1)].into_iter().flatten() {
+                if let Some(st) = l.sounds.steps.get(owned[adj]) {
+                    out.extend(st.layers.iter().filter_map(|x| x.device));
+                }
+            }
+        }
+        if idx == 0 {
+            out.extend(self.neighbour_song_devices(g, -1));
+        }
+        if idx + 1 == owned.len() {
+            out.extend(self.neighbour_song_devices(g, 1));
         }
         out
     }
@@ -105,40 +161,112 @@ impl Brain {
         }
     }
 
-    /// The next song's first step's device sounds, loaded on their instances now when those are
-    /// neither playing, held (keys or pedal) nor sounding, so the change loads nothing. Called after each move and
-    /// on the tick (an instance still ringing gets its sound once it is quiet).
+    /// The sounds that play next, when they are loaded: this song's next step with other sounds
+    /// (e.g. Van God Los: Intr -> Drop), else the next song's first. (song, step, in this song)
+    fn next_sounds(&self) -> Option<(String, String, bool)> {
+        let song = self.song()?;
+        let here = self.loaded.get(&song.song_id)?;
+        let seq = Self::sequence(song);
+        let cur = here.sounds.source_step(&seq, self.pos.step);
+        if let Some(src) = (self.pos.step + 1..seq.len()).filter_map(|i| here.sounds.source_step(&seq, i)).find(|&src| cur != Some(src)) {
+            return Some((song.song_id.clone(), src.to_string(), true));
+        }
+        let next = self.set.song(self.pos.song + 1)?;
+        let l = self.loaded.get(&next.song_id)?;
+        let src = l.sounds.source_step(&Self::sequence(next), 0)?.to_string();
+        Some((next.song_id.clone(), src, false))
+    }
+
+    /// Tells the hosts which sounds play together, now and next (`Hosts::together`). Of the step
+    /// playing, those the keys play: a sound muted on this scene takes no core from the others.
+    pub(super) fn tell_together(&self, h: &mut dyn Hosts) {
+        let next = self
+            .next_sounds()
+            .and_then(|(song, src, _)| {
+                let l = self.loaded.get(&song)?;
+                let (st, slots) = (l.sounds.steps.get(&src)?, l.slots.get(&src)?);
+                Some(st.layers.iter().zip(slots).filter(|(l, &s)| s < SLOTS && !l.mute && !l.is_midi_out()).fold(0u64, |m, (_, &s)| m | 1 << s))
+            })
+            .unwrap_or(0);
+        h.together(self.keyed(self.current_mask), next);
+    }
+
+    /// The next distinct step's (within this song, or the next song's first step) device sounds
+    /// and Own FX inserts, loaded ahead when their slots are neither playing, held (keys or pedal)
+    /// nor sounding, so the change loads nothing. Called after each move and on the tick (an
+    /// instance still ringing gets its sound once it is quiet).
     pub(super) fn ready_ahead(&mut self, h: &mut dyn Hosts, now: Instant) {
         // Only what is loaded is read: this runs on every pass of the brain's loop.
-        let Some(here) = self.song().and_then(|s| self.loaded.get(&s.song_id)) else { return };
-        let Some(song) = self.set.song(self.pos.song + 1) else { return };
-        let Some(l) = self.loaded.get(&song.song_id) else { return };
-        if !here.sounds.gapless || !l.sounds.gapless {
+        let Some(cur_song) = self.song() else { return };
+        let Some(here) = self.loaded.get(&cur_song.song_id) else { return };
+        if !here.sounds.gapless {
             return;
         }
-        // A device this song plays on another step stays with it (it shares only for lack of
-        // memory): moving it on would load it twice.
-        let ours: HashSet<usize> = here.slots.values().flatten().copied().collect();
-        let seq = Self::sequence(song);
-        let Some(src) = l.sounds.source_step(&seq, 0) else { return };
-        let (Some(st), Some(slots)) = (l.sounds.steps.get(src), l.slots.get(src)) else { return };
-        let owner = (song.song_id.clone(), src.to_string());
+        let Some((target_song, src, same_song)) = self.next_sounds() else { return };
+        let Some(l) = self.loaded.get(&target_song) else { return };
+        if !l.sounds.gapless {
+            return;
+        }
+        // For a next song, keep off devices used by other steps of the current song; for a next
+        // step within the same song, keep off only the current step's playing/held/sounding slots.
+        let ours: HashSet<usize> = if same_song {
+            HashSet::new()
+        } else {
+            here.slots.values().flatten().copied().collect()
+        };
+        let (Some(st), Some(slots)) = (l.sounds.steps.get(&src), l.slots.get(&src)) else { return };
+        let owner = (target_song, src);
         let playing = self.playing_mask();
-        let due: Vec<(usize, usize)> = slots
+        let idle = |s: usize| s != NO_SLOT && (playing | self.keys_held) & 1 << s == 0 && !ours.contains(&s) && !self.sounding(s, now);
+        let due: Vec<(usize, PluginState)> = slots
             .iter()
             .enumerate()
-            .filter(|&(_, &s)| self.is_device(s) && (playing | self.keys_held) & 1 << s == 0 && !ours.contains(&s) && !self.sounding(s, now) && self.device_owner.get(&s) != Some(&owner))
-            .map(|(i, &s)| (i, s))
+            .filter(|&(_, &s)| self.is_device(s) && idle(s) && self.device_owner.get(&s) != Some(&owner))
+            .map(|(i, &s)| (s, st.layers[i].state.clone()))
             .collect();
-        if due.is_empty() {
-            return;
+        let due_inserts: Vec<(usize, PluginState)> = slots
+            .iter()
+            .enumerate()
+            .filter(|&(i, &s)| idle(s) && !st.layers[i].is_midi_out() && st.layers[i].insert.is_some())
+            .filter_map(|(i, &s)| st.layers[i].insert.clone().map(|ins| (s, ins)))
+            .collect();
+        if !due.is_empty() {
+            self.readying = true; // a device that grew may be started afresh (`give_device`)
+            for (s, state) in due {
+                let bit = 1u64 << s;
+                let recently_heard = self.sounded.get(s).copied().flatten().is_some();
+                if recently_heard && self.muted & bit == 0 {
+                    // Sounded recently and still routed to the mix/reverb tail (within TIDY_QUIET):
+                    // mute it cleanly on the next `quiet_idle` and wait for the 50 ms ramp-down
+                    // before `SetState` pauses its audio thread.
+                    self.pending_mute |= bit;
+                    self.device_ready_at.entry(s).or_insert(now + DEVICE_MUTE_SETTLE);
+                    continue;
+                }
+                if self.device_ready_at.get(&s).is_some_and(|&at| now < at) {
+                    continue;
+                }
+                self.device_ready_at.remove(&s);
+                self.hand_device(s, owner.clone(), &state, h);
+            }
+            self.readying = false;
         }
-        let states: Vec<(usize, PluginState)> = due.iter().map(|&(i, s)| (s, st.layers[i].state.clone())).collect();
-        self.readying = true; // a device that grew may be started afresh (`give_device`)
-        for (s, state) in states {
-            self.hand_device(s, owner.clone(), &state, h);
+        for (s, ins) in due_inserts {
+            if let Some(&(r, _)) = self.inserts.get(&s) {
+                let bit = 1u64 << r;
+                let recently_heard = self.sounded.get(r).copied().flatten().is_some();
+                if recently_heard && self.muted & bit == 0 {
+                    self.pending_mute |= bit;
+                    self.device_ready_at.entry(r).or_insert(now + DEVICE_MUTE_SETTLE);
+                    continue;
+                }
+                if self.device_ready_at.get(&r).is_some_and(|&at| now < at) {
+                    continue;
+                }
+                self.device_ready_at.remove(&r);
+            }
+            self.preload_insert(s, &ins, h);
         }
-        self.readying = false;
     }
 
     /// The current song's Gapless setting flips: its devices are placed again (their own
@@ -162,9 +290,47 @@ impl Brain {
 
     /// Song `g`'s device layers take their devices again (`free_device`), as on a load.
     fn place_devices(&mut self, g: &str, h: &mut dyn Hosts) {
+        let ordered: Vec<String> = self
+            .set
+            .songs()
+            .find(|s| s.song_id == g)
+            .map(|song| {
+                let mut v = Vec::new();
+                for s in Self::sequence(song) {
+                    if !v.contains(&s) {
+                        v.push(s);
+                    }
+                }
+                v
+            })
+            .unwrap_or_default();
         let Some(l) = self.loaded.get(g) else { return };
-        let steps: Vec<(String, Vec<Layer>)> = l.sounds.steps.iter().map(|(k, st)| (k.clone(), st.layers.clone())).collect();
-        for (step, mut layers) in steps {
+        let mut steps: Vec<(String, Vec<Layer>)> = Vec::new();
+        for k in &ordered {
+            if let Some(st) = l.sounds.steps.get(k) {
+                steps.push((k.clone(), st.layers.clone()));
+            }
+        }
+        for (k, st) in &l.sounds.steps {
+            if !steps.iter().any(|(x, _)| x == k) {
+                steps.push((k.clone(), st.layers.clone()));
+            }
+        }
+        let multi = steps.len() > 1;
+        let mut prev_devices: HashSet<u8> = HashSet::new();
+        for (idx, (step, mut layers)) in steps.into_iter().enumerate() {
+            let avoid = if multi {
+                let mut a = prev_devices.clone();
+                if idx == 0 {
+                    a.extend(self.neighbour_song_devices(g, -1));
+                }
+                if idx + 1 == ordered.len() {
+                    a.extend(self.neighbour_song_devices(g, 1));
+                }
+                a
+            } else {
+                self.neighbour_devices(g)
+            };
             for i in 0..layers.len() {
                 if layers[i].device.is_none() {
                     continue;
@@ -172,7 +338,7 @@ impl Brain {
                 layers[i].device = None;
                 let taken: Vec<Layer> = layers[..i].to_vec();
                 let (plugin, state) = (layers[i].plugin.clone(), layers[i].state.clone());
-                match self.free_device(&plugin, &state, &taken, g, h) {
+                match self.free_device_avoiding(&plugin, &state, &taken, &avoid, g, h) {
                     Ok(d) => {
                         self.claimed.extend(d.map(usize::from));
                         layers[i].device = d;
@@ -180,6 +346,7 @@ impl Brain {
                     Err(e) => self.message = e,
                 }
             }
+            prev_devices = layers.iter().filter_map(|l| l.device).collect();
             let device_slot = self.device_slot.clone();
             let Some(l) = self.loaded.get_mut(g) else { return };
             if let (Some(st), Some(slots)) = (l.sounds.steps.get_mut(&step), l.slots.get_mut(&step)) {

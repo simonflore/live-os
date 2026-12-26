@@ -175,6 +175,10 @@ impl Hosts for RealHosts {
         let Some(pid) = self.sh.pid.get(slot).map(|p| p.load(Ordering::Relaxed)).filter(|&p| p != 0) else { return };
         let _ = std::fs::write(format!("/proc/{pid}/oom_score_adj"), score.to_string());
     }
+    fn together(&mut self, now: u64, next: u64) {
+        self.sh.together[0].store(now, Ordering::Relaxed);
+        self.sh.together[1].store(next, Ordering::Relaxed);
+    }
     fn anon_mb(&self, slot: usize) -> Option<u64> {
         let pid = self.sh.pid.get(slot).map(|p| p.load(Ordering::Relaxed)).filter(|&p| p != 0)?;
         let now = Instant::now();

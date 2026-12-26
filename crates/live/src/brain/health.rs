@@ -73,6 +73,12 @@ impl Brain {
         if let Some(r) = self.rack_slot.iter().position(|&x| x == s) {
             return format!("FX rack {}", r + 1);
         }
+        if let Some(t) = self.rack_tails.iter().find(|t| t.slot == s) {
+            return format!("FX rack {} tail", t.rack + 1);
+        }
+        if let Some(r) = self.rack_spare.iter().position(|x| x.as_ref().is_some_and(|&(slot, _)| slot == s)) {
+            return format!("FX rack {} spare", r + 1);
+        }
         if self.is_insert(s) {
             return "Own FX".into();
         }

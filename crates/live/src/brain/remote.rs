@@ -649,6 +649,13 @@ impl Brain {
                             _ => None,
                         });
                         let insert = slot.and_then(|s| self.inserts.get(&s)).and_then(|(r, _)| self.insert_names.get(r)).cloned();
+                        let suppressed: Vec<&str> = [
+                            l.has_morph_source(sounds::MorphSource::Wheel).then_some("modwheel"),
+                            l.has_morph_source(sounds::MorphSource::Aftertouch).then_some("aftertouch"),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect();
                         json!({
                             "layer": i,
                             "name": l.name,
@@ -671,6 +678,10 @@ impl Brain {
                             "own_fx": l.insert.is_some().then(|| insert.unwrap_or_default()),
                             "expression_heel_db": l.expression,
                             "sustain": l.sustain,
+                            "bend": l.bend,
+                            "modwheel": l.modwheel,
+                            "aftertouch": l.aftertouch,
+                            "suppressed": suppressed,
                             "fade": l.fade,
                             "device": l.device,
                             "status": slot.map(|s| format!("{:?}", h.status(s)).to_lowercase()),
@@ -806,6 +817,9 @@ impl Brain {
         back!(delay_send, old.sends[1]);
         back!(fade, old.fade);
         back!(sustain, old.sustain);
+        back!(bend, old.bend);
+        back!(modwheel, old.modwheel);
+        back!(aftertouch, old.aftertouch);
         back!(scene, perform::scene_label(&old).to_string());
         if e.expression_heel_db.is_some() || e.no_expression.is_some() {
             match old.expression {
@@ -847,7 +861,7 @@ impl Brain {
             switched = [("reverb", on[0]), ("delay", on[1])].iter().filter(|(_, x)| *x).map(|(n, _)| *n).collect();
         }
         let now = &self.cur_layers().unwrap().0[layer];
-        let mut v = json!({ "layer": layer, "name": now.name, "level_db": now.level_db, "keys": format!("{}-{}", note_name(now.lo), note_name(now.hi)), "transpose": now.transpose, "mute": now.mute, "velocity": [now.vel_lo, now.vel_hi], "curve": now.curve.label().to_lowercase(), "channel": now.channel, "reverb_send": r2(now.sends[0]), "delay_send": r2(now.sends[1]), "fade": now.fade, "sustain": now.sustain, "scene": perform::scene_label(now), "expression_heel_db": now.expression });
+        let mut v = json!({ "layer": layer, "name": now.name, "level_db": now.level_db, "keys": format!("{}-{}", note_name(now.lo), note_name(now.hi)), "transpose": now.transpose, "mute": now.mute, "velocity": [now.vel_lo, now.vel_hi], "curve": now.curve.label().to_lowercase(), "channel": now.channel, "reverb_send": r2(now.sends[0]), "delay_send": r2(now.sends[1]), "fade": now.fade, "sustain": now.sustain, "bend": now.bend, "modwheel": now.modwheel, "aftertouch": now.aftertouch, "scene": perform::scene_label(now), "expression_heel_db": now.expression });
         if !switched.is_empty() {
             v["step_fx_switched_on"] = json!(switched);
         }
@@ -1303,6 +1317,9 @@ fn preset_json(p: &Preset, full: bool) -> Value {
                 v["delay_send"] = json!(l.sends[1]);
                 v["fade"] = l.fade.into();
                 v["sustain"] = l.sustain.into();
+                v["bend"] = l.bend.into();
+                v["modwheel"] = l.modwheel.into();
+                v["aftertouch"] = l.aftertouch.into();
                 v["own_fx"] = l.insert.is_some().into();
                 v["state"] = json!({ "program": l.state.program, "params": l.state.params.len(), "chunk_bytes": l.state.chunk.as_ref().map(|c| c.len()) });
             }
@@ -1391,6 +1408,15 @@ fn edit_fields(l: &mut Layer, e: &SoundEdit) -> Result<(), String> {
     }
     if let Some(v) = e.sustain {
         l.sustain = v;
+    }
+    if let Some(v) = e.bend {
+        l.bend = v;
+    }
+    if let Some(v) = e.modwheel {
+        l.modwheel = v;
+    }
+    if let Some(v) = e.aftertouch {
+        l.aftertouch = v;
     }
     if let Some(v) = scene {
         (l.mute, l.mute_ii) = v;

@@ -169,6 +169,7 @@ impl Brain {
             self.devices[d].clear();
             self.device_slot[d] = NO_SLOT;
             self.device_owner.remove(&s);
+            self.assigned_state.remove(&s);
             self.pending_state.remove(&s);
             self.device_dirty.remove(&s);
             self.release_slot(s, h, &mut stopped);
@@ -451,6 +452,7 @@ impl Brain {
 
     pub(super) fn tidy(&mut self, h: &mut dyn Hosts, now: Instant) {
         self.rank_hosts(h);
+        self.tell_together(h); // the next song may have come in since
         for s in 0..SLOTS {
             if self.current_mask & (1 << s) != 0 {
                 self.heard_at.insert(s, now);
@@ -505,6 +507,7 @@ impl Brain {
 
     /// Stops slot `s`'s host, or takes it out of the load queue if it has not started yet.
     pub(super) fn release_host(&mut self, s: usize, h: &mut dyn Hosts) {
+        self.assigned_state.remove(&s);
         let before = self.queue.len();
         self.queue.retain(|q| q.slot != s);
         if self.queue.len() == before {

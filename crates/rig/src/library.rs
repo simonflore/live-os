@@ -64,6 +64,64 @@ pub struct Preset {
 /// importer leaves such a preset alone when it runs again.
 pub const EDITED: &str = "edited";
 
+/// Where a library preset came from, for filtering the browser and auditioning (`TryPresets`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Source {
+    #[default]
+    All,
+    Factory,
+    Mine,
+    Imported,
+}
+
+impl Source {
+    pub const ALL: [Source; 4] = [Source::All, Source::Factory, Source::Mine, Source::Imported];
+
+    pub fn of_preset(tags: &[String], from: &str) -> Source {
+        if tags.iter().any(|t| t.eq_ignore_ascii_case("factory")) {
+            Source::Factory
+        } else if tags.iter().any(|t| t.eq_ignore_ascii_case("import") || t.starts_with("Backup "))
+            || from.contains(" · Backup ")
+            || from.contains(" · Bank ")
+        {
+            Source::Imported
+        } else {
+            Source::Mine
+        }
+    }
+
+    pub fn matches(self, tags: &[String], from: &str) -> bool {
+        self == Source::All || self == Source::of_preset(tags, from)
+    }
+
+    pub fn parse(s: &str) -> Source {
+        match s.trim().to_lowercase().as_str() {
+            "factory" => Source::Factory,
+            "mine" => Source::Mine,
+            "imported" | "import" => Source::Imported,
+            _ => Source::All,
+        }
+    }
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Source::All => "",
+            Source::Factory => "factory",
+            Source::Mine => "mine",
+            Source::Imported => "imported",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Source::All => "All",
+            Source::Factory => "Factory",
+            Source::Mine => "Mine",
+            Source::Imported => "Imported",
+        }
+    }
+}
+
 impl Preset {
     /// Written over from the screen since it was first saved or imported (`update`).
     pub fn is_edited(&self) -> bool {

@@ -20,7 +20,7 @@ use hostlink::spec::HostSpec;
 use hostlink::{HostSide, HostState, Region, Wake};
 use vst2::{MidiEvent, Plugin, MAX_EVENTS};
 
-const USAGE: &str = "usage: vsthost --region <slot-N.shm> --spec <spec.json>\n\
+const USAGE: &str = "usage: vsthost --region <slot-N.shm> --spec <spec.json> [--cgroup <cgroup.procs>]\n\
     the wake FIFO is the region path with .shm replaced by .fifo";
 
 /// Stack for each thread the plugin starts, KB (`default_thread_stack`).
@@ -81,6 +81,15 @@ fn cap_arenas(_n: i32) -> bool {
     false
 }
 
+/// Minimum free heap inside glibc arenas (MB) before `trim_heap` runs `munlockall` +
+/// `malloc_trim` + `mlockall`. Skipping below this avoids unlocking and re-faulting 26–200 MB
+/// RT hosts on every sound/FX load when 0–7 MB would be reclaimed.
+const TRIM_MIN_FREE_MB: u64 = 16;
+
+fn should_trim(free_mb: u64, min_free_mb: u64) -> bool {
+    free_mb >= min_free_mb
+}
+
 /// Gives free heap back after a sound load (`VSTHOST_TRIM=1`, off by default): with memory locked
 /// malloc cannot return it (the kernel refuses to drop locked pages), so the host unlocks, trims
 /// and locks again. Locking again brings back any page dropped meanwhile, on this thread, not the
@@ -109,23 +118,37 @@ const MAX_CTL_LINE: u64 = 8 * 1024 * 1024;
 /// Read/write timeout on a control socket connection.
 const CTL_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn args() -> (PathBuf, PathBuf) {
-    let (mut region, mut spec) = (None, None);
-    let mut it = std::env::args().skip(1);
+fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Option<(PathBuf, PathBuf, Option<PathBuf>)> {
+    let (mut region, mut spec, mut cgroup) = (None, None, None);
+    let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--region" => region = it.next().map(PathBuf::from),
             "--spec" => spec = it.next().map(PathBuf::from),
+            "--cgroup" => cgroup = it.next().map(PathBuf::from),
             _ => {}
         }
     }
-    match (region, spec) {
-        (Some(r), Some(s)) => (r, s),
-        _ => {
+    Some((region?, spec?, cgroup))
+}
+
+fn args() -> (PathBuf, PathBuf, Option<PathBuf>) {
+    match parse_args(std::env::args().skip(1)) {
+        Some(a) => a,
+        None => {
             eprintln!("{USAGE}");
             exit(64);
         }
     }
+}
+
+/// Moves this process into the cgroup v2 whose `cgroup.procs` is at `path` (writing "0\n").
+/// Called before opening SHM or loading the plugin so all memory counts toward the slot's cap
+/// without requiring `pre_exec` / `fork()` in `lived`.
+fn join_cgroup(path: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().write(true).open(path)?;
+    f.write_all(b"0\n")
 }
 
 fn fail(msg: String) -> ! {
@@ -135,7 +158,12 @@ fn fail(msg: String) -> ! {
 
 fn main() {
     common::panic::abort_unless_caught(&[]);
-    let (region_path, spec_path) = args();
+    let (region_path, spec_path, cgroup_path) = args();
+    if let Some(procs) = cgroup_path {
+        if let Err(e) = join_cgroup(&procs) {
+            eprintln!("vsthost: warning: cgroup join {} failed: {e}", procs.display());
+        }
+    }
     let fifo_path = region_path.with_extension("fifo");
 
     // Exit when the manager goes away; a plugin that wedges must not keep us alive.
@@ -158,6 +186,14 @@ fn main() {
         .map_err(|e| e.to_string())
         .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
         .unwrap_or_else(|e| fail(format!("spec {}: {e}", spec_path.display())));
+    // Keep plugin loading, `mlockall()` faulting, `worker`/`ctl` threads, and plugin background
+    // I/O threads off the real-time audio
+    // big cores (4–7) and DMA IRQ core (1). Only the audio thread later moves to `rt.cpu` in
+    // `setup_with`.
+    if spec.rt.is_some() {
+        let load = common::rt::load_cpus(common::device::Profile::here().cpus);
+        common::rt::pin_many(&load);
+    }
 
     // Stamp the generation of our own spawn before the slow load: if the manager has already
     // replaced us by the time the load finishes, our results are ignored and we stay quiet.
@@ -214,17 +250,6 @@ fn main() {
         let jobs = spawn_worker(ctl, region.clone(), generation, audio.clone(), on_audio.then(|| inbox.clone()), locked);
         spawn_ctl(hostlink::ctl::path_for(&region_path), jobs);
     }
-    if let Some(rt) = spec.rt {
-        // Memory is locked and brought in whole, as before (what the plugin mapped while loading,
-        // sample data included). VSTHOST_MLOCK=onfault locks pages only as they are touched:
-        // smaller, but the audio thread then faults on what the load mapped and did not touch.
-        let lock = if std::env::var_os("VSTHOST_MLOCK").is_some_and(|v| v == "onfault") { common::rt::Lock::OnFault } else { common::rt::Lock::All };
-        let st = common::rt::setup_with("vsthost", rt.cpu, rt.prio, lock);
-        common::rt::flush_to_zero();
-        eprintln!("vsthost: rt fifo={} affinity={} mlocked={} (cpu {:?}, prio {})", st.fifo, st.affinity, st.mlocked, rt.cpu, rt.prio);
-    }
-    set_state(HostState::Running);
-
     let mut events: Vec<MidiEvent> = Vec::with_capacity(MAX_EVENTS);
     let (mut l, mut r) = (vec![0.0f32; block], vec![0.0f32; block]);
     let mut todo: Vec<Job> = Vec::with_capacity(16);
@@ -234,6 +259,17 @@ fn main() {
     // that makes sound on its own; VSTHOST_IDLE_BLOCKS sets the wait (tests).
     let idle_blocks = std::env::var("VSTHOST_IDLE_BLOCKS").ok().and_then(|v| v.parse().ok()).unwrap_or(vst2::idle::wait_blocks(block, 44100));
     let mut idle = (!std::env::var_os("VSTHOST_NO_IDLE").is_some_and(|v| v == "1")).then(|| vst2::idle::Idle::new(idle_blocks));
+    if let Some(rt) = spec.rt {
+        // Memory is locked and brought in whole BEFORE pinning and entering SCHED_FIFO
+        // (`common::rt::setup_with`), so faulting sample/plugin pages never starves running hosts.
+        // VSTHOST_MLOCK=onfault locks pages only as they are touched: smaller, but the audio
+        // thread then faults on what the load mapped and did not touch.
+        let lock = if std::env::var_os("VSTHOST_MLOCK").is_some_and(|v| v == "onfault") { common::rt::Lock::OnFault } else { common::rt::Lock::All };
+        let st = common::rt::setup_with("vsthost", rt.cpu, rt.prio, lock);
+        common::rt::flush_to_zero();
+        eprintln!("vsthost: rt fifo={} affinity={} mlocked={} (cpu {:?}, prio {})", st.fifo, st.affinity, st.mlocked, rt.cpu, rt.prio);
+    }
+    set_state(HostState::Running);
     loop {
         // An FX host's job carries audio in; it is processed in place.
         let (k, frames) = host.next_job_with_input(&mut events, &mut l, &mut r);
@@ -354,6 +390,7 @@ fn spawn_worker(
     let (tx, rx) = std::sync::mpsc::channel::<Job>();
     let onfault = std::env::var_os("VSTHOST_MLOCK").is_some_and(|v| v == "onfault");
     let trim = std::env::var_os("VSTHOST_TRIM").is_some_and(|v| v == "1") && !(locked && onfault);
+    let trim_min_mb = std::env::var("VSTHOST_TRIM_MIN_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(TRIM_MIN_FREE_MB);
     std::thread::spawn(move || {
         let mut next_epoch = 0u64;
         let is_current = || region.shared().generation.load(Ordering::Acquire) == generation;
@@ -390,7 +427,7 @@ fn spawn_worker(
                     if load {
                         // Still faded out: a malloc lock held here costs no heard block.
                         let (before, free) = heap_mb();
-                        if trim {
+                        if trim && should_trim(free, trim_min_mb) {
                             trim_heap(locked);
                             let (after, left) = heap_mb();
                             eprintln!("vsthost: heap after a load {before} MB ({free} free), trimmed to {after} MB ({left} free)");
@@ -521,5 +558,27 @@ mod tests {
         fade.apply(&audio, &mut l, &mut r);
         assert_eq!(audio.silent_epoch.load(Ordering::Acquire), 2);
         assert!(l.iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn should_trim_skips_small_free_heaps() {
+        assert!(!should_trim(0, TRIM_MIN_FREE_MB));
+        assert!(!should_trim(7, TRIM_MIN_FREE_MB));
+        assert!(!should_trim(15, TRIM_MIN_FREE_MB));
+        assert!(should_trim(16, TRIM_MIN_FREE_MB));
+        assert!(should_trim(64, TRIM_MIN_FREE_MB));
+    }
+
+    #[test]
+    fn parse_args_accepts_optional_cgroup_and_join_writes_zero() {
+        let a = parse_args(["--region", "/tmp/s.shm", "--spec", "/tmp/s.json"].into_iter().map(String::from)).unwrap();
+        assert_eq!(a, (PathBuf::from("/tmp/s.shm"), PathBuf::from("/tmp/s.json"), None));
+        let b = parse_args(["--cgroup", "/sys/fs/cgroup/host-1/cgroup.procs", "--region", "/tmp/s.shm", "--spec", "/tmp/s.json"].into_iter().map(String::from)).unwrap();
+        assert_eq!(b.2, Some(PathBuf::from("/sys/fs/cgroup/host-1/cgroup.procs")));
+        let path = std::env::temp_dir().join(format!("vsthost-cgroup-test-{}.procs", std::process::id()));
+        std::fs::write(&path, "").unwrap();
+        join_cgroup(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "0\n");
+        let _ = std::fs::remove_file(&path);
     }
 }

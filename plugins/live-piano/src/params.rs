@@ -77,7 +77,7 @@ pub fn octave(v: f32) -> i32 {
 /// How a key's strike becomes loudness for each Touch: the velocity is raised to this power
 /// (Light needs less force for the same level, Heavy more).
 pub fn touch_power(v: f32) -> f32 {
-    [0.55, 1.0, 1.9][step(v, TOUCHES.len())]
+    [0.62, 1.0, 1.45][step(v, TOUCHES.len())]
 }
 
 /// What the control shows; the kit's name comes from the caller (`kits`).

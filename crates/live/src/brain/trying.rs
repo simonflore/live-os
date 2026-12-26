@@ -1,28 +1,30 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Gigmeister
-//! Trying presets: the library's step (or sound) presets one after another on the current step,
-//! with the wheel, + and −, a footswitch or the screen, without touching the song.
+//! Trying presets: auditioning the library's step (or sound) presets live on the current step,
+//! with a card tap, the wheel, + and −, or a footswitch, without touching the song.
 //!
-//! Ours (2026-12-10, the owner: "go through all my presets instead of using a setlist"): the step
-//! playing now hosts the preset being tried, as a load would. Nothing of it is written while
-//! trying (`save_song` leaves the song alone); Done puts the step back as it was, Add to song
-//! keeps the one playing. Moving the set elsewhere ends trying first.
+//! Ours (2026-12-10, updated 2026-12-21): the step playing now hosts the preset being tried
+//! (solo preview for sound presets; full step for step presets). Nothing is written while trying
+//! (`save_song` leaves the song alone); `TryEnd` (Cancel) puts the step back as it was, while
+//! `TryKeep` keeps a step preset or restores the step's original layers and appends a sound
+//! preset. Moving the set elsewhere ends trying first.
 
+use super::rest::Rested;
 use super::*;
 use rig::control::Ask;
-use rig::library::{self, Kind};
-use super::rest::Rested;
+use rig::library::{self, Kind, Source};
 
 pub(super) struct Trying {
     kind: Kind,
+    source: Source,
     /// The song whose step hosts the presets: never saved while trying.
     pub(super) song_id: String,
-    /// The step as it was, put back on Done.
+    /// The step as it was, put back on Cancel (and before appending a kept Sound preset).
     before: Ask,
-    /// Whether the song had edits waiting before (else Done leaves it with none).
+    /// Whether the song had edits waiting before (else Cancel leaves it with none).
     was_edited: bool,
     was_dirty: Option<Instant>,
-    /// The presets of `kind`, by name, in the library's order (the sheet's).
+    /// The presets of `kind` matching `source`, by name, in the library's order (the sheet's).
     names: Vec<String>,
     at: usize,
     /// The tried preset's "from" and sounds, for the screen.
@@ -36,7 +38,15 @@ fn letter_of(name: &str) -> char {
 
 impl Brain {
     /// `Cmd::TryPresets`.
-    pub(super) fn try_presets(&mut self, kind: &str, from: Option<String>, letter: Option<String>, h: &mut dyn Hosts, o: &mut dyn Out) {
+    pub(super) fn try_presets(
+        &mut self,
+        kind: &str,
+        from: Option<String>,
+        letter: Option<String>,
+        source: Option<String>,
+        h: &mut dyn Hosts,
+        o: &mut dyn Out,
+    ) {
         let Some(kind) = Kind::parse(kind) else { return };
         if self.scratch.is_some() {
             // It would snapshot the scratch step as the song's (`scratch`).
@@ -44,7 +54,12 @@ impl Brain {
             self.changed = true;
             return;
         }
-        let names: Vec<String> = library::list(&library::dir_for(&self.paths.sounds), kind).into_iter().map(|p| p.name).collect();
+        let source = source.as_deref().map(Source::parse).unwrap_or(Source::All);
+        let names: Vec<String> = library::list(&library::dir_for(&self.paths.sounds), kind)
+            .into_iter()
+            .filter(|p| source.matches(&p.tags, &p.from))
+            .map(|p| p.name)
+            .collect();
         if names.is_empty() {
             self.message = "No presets to go through".into();
             return;
@@ -56,6 +71,7 @@ impl Brain {
         match self.trying.as_mut() {
             Some(t) => {
                 t.kind = kind;
+                t.source = source;
                 t.names = names;
                 t.at = at;
             }
@@ -63,7 +79,18 @@ impl Brain {
                 let Some(song_id) = self.song().map(|s| s.song_id.clone()) else { return };
                 let was_edited = self.loaded.get(&song_id).is_some_and(|l| l.edited);
                 let before = self.step_snapshot(h);
-                self.trying = Some(Trying { kind, song_id, before, was_edited, was_dirty: self.dirty_since, names, at, from: String::new(), sounds: Vec::new() });
+                self.trying = Some(Trying {
+                    kind,
+                    source,
+                    song_id,
+                    before,
+                    was_edited,
+                    was_dirty: self.dirty_since,
+                    names,
+                    at,
+                    from: String::new(),
+                    sounds: Vec::new(),
+                });
             }
         }
         self.pick(Rested::Try, h, o);
@@ -119,14 +146,40 @@ impl Brain {
         self.changed = true;
     }
 
-    /// `Cmd::TryKeep`: the preset playing stays, and is saved as any edit is.
+    /// `Cmd::TryKeep`: for a step preset, the preset playing stays; for a sound preset, the step's
+    /// original layers and FX are restored first and the tried sound is appended so nothing on the
+    /// step is lost.
     pub(super) fn try_keep(&mut self, h: &mut dyn Hosts, o: &mut dyn Out) {
-        self.load_picked(h, o); // the one shown, not the one before it
-        if let Some(t) = self.trying.take() {
-            self.message = format!("{} kept on this step", t.names[t.at]);
-            self.dirty_since = Some(Instant::now());
-            self.changed = true;
+        let is_step = self.trying.as_ref().is_some_and(|t| t.kind == Kind::Step);
+        if is_step {
+            self.load_picked(h, o); // the one shown, not the one before it
+        } else if self.rest.is_some_and(|(r, _)| r == Rested::Try) {
+            self.rest = None;
         }
+        let Some(t) = self.trying.take() else { return };
+        let name = t.names[t.at].clone();
+        match t.kind {
+            Kind::Step => {
+                self.message = format!("{name} kept on this step");
+                self.dirty_since = Some(Instant::now());
+            }
+            Kind::Sound => {
+                if let Ask::RestoreStep { own, layers, scene_ii, fx } = t.before {
+                    if let Err(e) = self.restore_step(own, &layers, scene_ii, &fx, h, o) {
+                        self.message = e;
+                        self.changed = true;
+                        return;
+                    }
+                }
+                match self.load_preset("sound", &name, h, o) {
+                    Ok(_) => {
+                        self.dirty_since = Some(Instant::now());
+                    }
+                    Err(e) => self.message = e,
+                }
+            }
+        }
+        self.changed = true;
     }
 
     /// `Cmd::TryEnd` (and moving elsewhere): the step as it was before trying.
@@ -157,6 +210,7 @@ impl Brain {
             index: t.at + 1,
             total: t.names.len(),
             letter: letter_of(name).to_string(),
+            source: t.source.word().into(),
         })
     }
 }

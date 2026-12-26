@@ -33,6 +33,7 @@ pub mod touch;
 pub mod updates;
 pub mod view;
 pub mod web;
+pub mod welcome;
 pub mod wifi;
 
 use std::cell::RefCell;
@@ -515,6 +516,9 @@ thread_local! {
     static PLAY_HAND: std::cell::Cell<Option<(u8, usize, bool, Option<f32>)>> = const { std::cell::Cell::new(None) };
     /// The last view's song, step and sounds (their plugins), for the name sheet.
     static RENAME_FOR: RefCell<Option<RenameFor>> = const { RefCell::new(None) };
+    /// The last auditioned preset (tab, source, name), so the My presets grid auto-follows the
+    /// wheel and closes cleanly when Wheel Push commits.
+    static LAST_TRYING: RefCell<Option<(i32, String, String)>> = const { RefCell::new(None) };
 }
 
 type RenameFor = (usize, usize, Vec<String>);
@@ -524,6 +528,7 @@ fn forget_last_view() {
     PLAY_AT.with(|p| p.set(None));
     PLAY_HAND.with(|h| h.set(None));
     RENAME_FOR.with(|r| *r.borrow_mut() = None);
+    LAST_TRYING.with(|t| *t.borrow_mut() = None);
 }
 
 fn apply_play(app: &App, v: &rig::proto::View) {
@@ -531,12 +536,36 @@ fn apply_play(app: &App, v: &rig::proto::View) {
     app.set_notes(v.notes);
     app.set_browse_name(s(v.browse.as_deref().unwrap_or("")));
     let t = v.trying.clone().unwrap_or_default();
+    let trying_tab = if t.kind == "sound" { 1 } else { 0 };
     app.set_trying_name(s(&t.name));
     app.set_trying_from(s(&t.from));
     app.set_trying_sounds(s(&t.sounds.join("  ·  ")));
     app.set_trying_count(s(&if t.total > 0 { format!("{} / {}", t.index, t.total) } else { String::new() }));
-    app.set_trying_tab(if t.kind == "sound" { 1 } else { 0 });
+    app.set_trying_tab(trying_tab);
     app.set_trying_letter(s(&t.letter));
+    app.set_trying_source(s(&t.source));
+    let now_trying = (!t.name.is_empty()).then(|| (trying_tab, t.source.clone(), t.name.clone()));
+    let prev_trying = LAST_TRYING.with(|c| c.replace(now_trying.clone()));
+    if prev_trying.is_some() && now_trying.is_none() && app.get_bank_open() {
+        app.set_bank_open(false);
+    } else if app.get_bank_open() && now_trying.is_some() && now_trying != prev_trying {
+        if let Some((tab, src, name)) = now_trying {
+            app.set_bank_tab(tab);
+            app.set_bank_source(s(&src));
+            if let Some(lib) = v.library.as_deref() {
+                let source = rig::library::Source::parse(&src);
+                let letter = app.get_bank_letter().chars().next();
+                if let Some(pg) = presets::page_of(lib, tab, source, letter, &name) {
+                    app.set_bank_page(pg as i32);
+                } else {
+                    app.set_bank_letter("".into());
+                    if let Some(pg) = presets::page_of(lib, tab, source, None, &name) {
+                        app.set_bank_page(pg as i32);
+                    }
+                }
+            }
+        }
+    }
     app.set_play_knobs(keep(app.get_play_knobs(), play_knobs(v)));
     app.set_play_fx(v.play_fx);
     app.set_play_fx_line(s(&play_fx_line(v)));
@@ -726,6 +755,7 @@ pub fn apply_sound(app: &App, v: Option<&rig::proto::View>) {
     );
     app.set_keybed_from(sound::on_keys(bed_lo, keys));
     app.set_keybed_to(sound::on_keys(bed_hi, keys));
+    app.set_keybed_octave(v.keybed_octave as i32);
     app.set_keybed_text(s(&if v.keybed_octave == 0 { String::new() } else { format!("KEYS {} – {}", sound::note_name(bed_lo), sound::note_name(bed_hi)) }));
     app.set_key_lo(keys.0 as i32);
     // The KEYS tab shows the selected sound only: the keybed and its zone, C to C, so a sound on
@@ -821,6 +851,11 @@ pub fn apply_sound(app: &App, v: Option<&rig::proto::View>) {
     app.set_expr_on(sel.is_some_and(|l| l.expression.is_some()));
     app.set_expr_heel(sel.and_then(|l| l.expression).map_or(-30, |h| h.round() as i32));
     app.set_sustain_on(sel.is_none_or(|l| l.sustain));
+    app.set_bend_on(sel.is_none_or(|l| l.bend));
+    app.set_modwheel_on(sel.is_none_or(|l| l.modwheel));
+    app.set_aftertouch_on(sel.is_none_or(|l| l.aftertouch));
+    app.set_modwheel_morph(sel.is_some_and(|l| l.modwheel_morph));
+    app.set_aftertouch_morph(sel.is_some_and(|l| l.aftertouch_morph));
     app.set_fade(sel.map_or(0, |l| l.fade as i32));
     apply_lock(app, sel);
     app.set_midi_channel(sel.map_or(0, |l| l.channel as i32));
@@ -1033,6 +1068,8 @@ pub fn apply_sound(app: &App, v: Option<&rig::proto::View>) {
     let mut eq = v.eq.clone();
     eq.resize(3, 0.0);
     app.set_eq(keep(app.get_eq(), eq));
+    app.set_hpf_hz(v.hpf_hz as i32);
+    app.set_mono_mode(s(if v.mono.is_empty() { "off" } else { v.mono.as_str() }));
     app.set_pedal_learning(s(v.pedal_learning.as_deref().unwrap_or("")));
     app.set_limit_text(s(&sound::limit_text(v.limiter, v.limit_db)));
     app.set_message(s(&v.message));
@@ -1717,6 +1754,21 @@ thread_local! {
     static BALLISTICS: RefCell<mixer::Ballistics> = RefCell::new(mixer::Ballistics::default());
 }
 
+/// First setup (`welcome`): the packs and where it is. The two stores are its own state.
+pub fn apply_welcome(app: &App, v: &welcome::View) {
+    let packs: Vec<PackItem> = v
+        .packs
+        .iter()
+        .map(|p| PackItem { name: s(p.name), what: s(p.what), detail: s(&p.detail), on: p.on, here: p.here, progress: p.progress })
+        .collect();
+    app.set_welcome_packs(keep(app.get_welcome_packs(), packs));
+    app.set_welcome_phase(v.phase as i32);
+    app.set_welcome_status(s(&v.status));
+    app.set_welcome_install_label(s(&v.install));
+    app.set_welcome_can_install(v.can_install);
+    app.set_welcome_failed(v.failed as i32);
+}
+
 /// The engine's view into the Mixer page, with meter ballistics kept between views.
 fn apply_mixer(app: &App, v: &rig::proto::View) {
     let now = std::time::Instant::now();
@@ -2194,19 +2246,47 @@ pub fn taps_then<T>(
 /// The rows for a list on screen, kept in the model that is already there: changed rows are replaced one by
 /// one, and the whole list only when its length changes. A fresh model makes Slint rebuild every row, which on
 /// the unit (a view every 80 ms) dropped a finger's press before its release: taps and drags were lost.
-/// The preset sheet: the counts, the letters of the tab, and the page shown (presets.rs).
+/// The preset sheet: the counts, source pills, letters of the tab, and the page shown (presets.rs).
 pub fn apply_presets(app: &App, lib: &[rig::proto::PresetView]) {
     let s = |x: &str| SharedString::from(x);
     let count = |kind: &str| lib.iter().filter(|p| p.kind == kind).count() as i32;
     app.set_step_presets_n(count("step"));
     app.set_sound_presets_n(count("sound"));
-    let letter = app.get_bank_letter().chars().next();
-    let sh = presets::sheet(lib, app.get_bank_tab(), letter, app.get_bank_page().max(0) as usize);
+    let tab = app.get_bank_tab();
+    let mut source = rig::library::Source::parse(&app.get_bank_source());
+    let mut letter = app.get_bank_letter().chars().next();
+    let raw_page = app.get_bank_page();
+    let mut page = if raw_page < 0 {
+        let trying = app.get_trying_name();
+        if !trying.is_empty() {
+            presets::page_of(lib, tab, source, letter, &trying).unwrap_or(0)
+        } else {
+            0
+        }
+    } else {
+        raw_page as usize
+    };
+    let mut sh = presets::sheet(lib, tab, source, letter, page);
+    if source != rig::library::Source::All && !sh.sources.iter().any(|(src, _)| *src == source) {
+        source = rig::library::Source::All;
+        app.set_bank_source("".into());
+        page = 0;
+        sh = presets::sheet(lib, tab, source, letter, page);
+    }
+    if letter.is_some_and(|l| !sh.letters.contains(&l)) {
+        letter = None;
+        app.set_bank_letter("".into());
+        page = 0;
+        sh = presets::sheet(lib, tab, source, letter, page);
+    }
+    let sources: Vec<BankSource> = sh
+        .sources
+        .iter()
+        .map(|(src, n)| BankSource { id: s(src.word()), label: s(&format!("{} ({n})", src.label())) })
+        .collect();
+    app.set_bank_sources(keep(app.get_bank_sources(), sources));
     let letters: Vec<SharedString> = sh.letters.iter().map(|c| c.to_string().into()).collect();
     app.set_bank_letters(keep(app.get_bank_letters(), letters));
-    if letter.is_some_and(|l| !sh.letters.contains(&l)) {
-        app.set_bank_letter("".into());
-    }
     app.set_bank_pages(sh.pages as i32);
     app.set_bank_page(sh.page as i32);
     let items: Vec<PresetItem> = sh.shown.iter().map(|p| PresetItem { name: s(&p.name), sounds: s(&p.sounds.join("  ·  ")), from: s(&p.from) }).collect();
@@ -2714,6 +2794,7 @@ mod safety_tests {
             ("wifi-open", Box::new(|a, v| a.set_wifi_open(v))),
             ("midi-open", Box::new(|a, v| a.set_midi_open(v))),
             ("store-open", Box::new(|a, v| a.set_store_open(v))),
+            ("welcome-open", Box::new(|a, v| a.set_welcome_open(v))),
             ("same-open", Box::new(|a, v| a.set_same_open(v))),
             ("help-open", Box::new(|a, v| a.set_help_open(v))),
             ("s4-open", Box::new(|a, v| a.set_s4_open(v))),
@@ -2751,6 +2832,83 @@ mod safety_tests {
         .unwrap();
         assert_eq!(state, (false, true, 1, String::new(), 0));
         assert_eq!(*refreshed.borrow(), 1, "bank-refresh must be called when opening My presets from picker");
+    }
+
+    #[test]
+    fn first_setup_leaves_a_pack_out_and_ends_on_the_factory_steps() {
+        let st = Stage::new(setlist::Set::empty("No set yet"), Source::Demo, Position::start());
+        let log: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let run = |phase: welcome::Phase, taps: &[(f32, f32)]| {
+            let v = welcome::Welcome::default().view(&store::Store::default(), &sounds::Sounds::default());
+            let v = welcome::View { phase, can_install: phase == welcome::Phase::Pick, ..v };
+            let l = log.clone();
+            taps_then(
+                &st,
+                Page::Setlist,
+                move |app| {
+                    let a = l.clone();
+                    app.on_welcome_toggle(move |i| a.borrow_mut().push(format!("toggle {i}")));
+                    let a = l.clone();
+                    app.on_welcome_install(move || a.borrow_mut().push("install".into()));
+                    let a = l.clone();
+                    app.on_welcome_answered(move || a.borrow_mut().push("answered".into()));
+                    let a = l.clone();
+                    app.on_jam(move || a.borrow_mut().push("jam".into()));
+                    apply_welcome(app, &v);
+                    app.set_welcome_open(true);
+                },
+                |_, _| {},
+                taps,
+                |app| (app.get_welcome_open(), app.get_bank_open(), app.get_bank_tab(), app.get_bank_source().to_string()),
+            )
+            .unwrap()
+            .0
+        };
+        // The second pack, then Install.
+        let state = run(welcome::Phase::Pick, &[(900.0, 340.0), (1090.0, 680.0)]);
+        assert_eq!(log.take(), ["toggle 1", "install"]);
+        assert!(state.0, "it stays up to show how it goes");
+        // Installing: Close and play is not an answer, the rest still comes.
+        assert!(!run(welcome::Phase::Installing, &[(140.0, 680.0)]).0);
+        assert!(log.take().is_empty());
+        // Done, without a song yet: a Jam to hear the factory steps on.
+        assert_eq!(run(welcome::Phase::Done, &[(1090.0, 680.0)]), (false, true, 0, "factory".into()));
+        assert_eq!(log.take(), ["answered", "jam"]);
+    }
+
+    #[test]
+    fn tapping_a_preset_card_auditions_live_without_closing_the_sheet() {
+        let mut st = Stage::new(demo::demo_set(), Source::Cached, Position::start());
+        let lib = vec![
+            rig::proto::PresetView { kind: "sound".into(), name: "1984 Leap".into(), from: "Live OS · Factory".into(), sounds: vec!["Live Synth".into()], tags: vec!["factory".into()] },
+            rig::proto::PresetView { kind: "sound".into(), name: "B3 Basic".into(), from: "Keyboard · Bank A".into(), sounds: vec!["Organ".into()], tags: vec!["import".into()] },
+        ];
+        let mut view = sound::demo_view();
+        view.library = Some(lib.clone());
+        st.sound = Some(view);
+        let tried: Rc<RefCell<Vec<(i32, String, String, String)>>> = Rc::new(RefCell::new(Vec::new()));
+        let t = tried.clone();
+        // Card 0 sits at x: 24..298, y: 72 + 180 = 252..356 -> tap (160, 300).
+        let (still_open, _) = taps_then(
+            &st,
+            Page::Sound,
+            move |app| {
+                let t = t.clone();
+                app.on_try_presets(move |tab, src, letter, name| {
+                    t.borrow_mut().push((tab, src.to_string(), letter.to_string(), name.to_string()));
+                });
+                app.set_bank_tab(1);
+                app.set_bank_source("factory".into());
+                app.set_bank_open(true);
+                apply_presets(app, &lib);
+            },
+            |_, _| {},
+            &[(160.0, 300.0)],
+            |app| app.get_bank_open(),
+        )
+        .unwrap();
+        assert!(still_open, "tapping a preset card must keep My presets open for live audition");
+        assert_eq!(tried.borrow().as_slice(), &[(1, "factory".into(), String::new(), "1984 Leap".into())]);
     }
 }
 

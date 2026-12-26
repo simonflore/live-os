@@ -864,7 +864,7 @@ fn trying_presets_is_refused_on_the_scratch_step() {
     // after scratch off put the scratch sounds on the song's step.
     let (d, mut b, mut h, mut o, mut r, before) = on_scratch("scratch-try");
     ask(&mut r, &mut b, &mut h, &mut o, Ask::SavePreset { kind: "step".into(), name: "Trial".into(), layer: None, notes: None, tags: None, replace: false, layers: None });
-    b.command(Cmd::TryPresets { kind: "step".into(), from: None, letter: None }, &mut h, &mut o);
+    b.command(Cmd::TryPresets { kind: "step".into(), from: None, letter: None, source: None }, &mut h, &mut o);
     assert_eq!(names_of(&here(&mut r, &mut b, &mut h, &mut o)), ["Organ"], "nothing tried on the scratch step");
     ask(&mut r, &mut b, &mut h, &mut o, Ask::Scratch { on: false });
     b.command(Cmd::TryEnd, &mut h, &mut o);
@@ -1415,7 +1415,7 @@ fn sound_names(r: &mut Remote, b: &mut Brain, h: &mut FakeHosts, o: &mut Rec) ->
 fn trying_presets_plays_them_one_by_one_and_done_puts_the_step_back_unsaved() {
     let (d, mut b, mut h, mut o, mut r) = trying_ready("try-done");
     let before = song_file(&d, "s1").unwrap();
-    b.command(Cmd::TryPresets { kind: "step".into(), from: None, letter: None }, &mut h, &mut o);
+    b.command(Cmd::TryPresets { kind: "step".into(), from: None, letter: None, source: None }, &mut h, &mut o);
     rest(&mut b, &mut h, &mut o);
     assert_eq!(sound_names(&mut r, &mut b, &mut h, &mut o).len(), 1, "Alpha: one organ");
     let t = b.take_view(&h, &[], 0.0, 0.0, true).unwrap().trying.expect("trying");
@@ -1441,7 +1441,7 @@ fn trying_presets_plays_them_one_by_one_and_done_puts_the_step_back_unsaved() {
 #[test]
 fn going_through_presets_quickly_loads_only_where_it_rests() {
     let (_d, mut b, mut h, mut o, mut r) = trying_ready("try-rest");
-    b.command(Cmd::TryPresets { kind: "step".into(), from: None, letter: None }, &mut h, &mut o);
+    b.command(Cmd::TryPresets { kind: "step".into(), from: None, letter: None, source: None }, &mut h, &mut o);
     for _ in 0..3 {
         b.command(Cmd::TryMove { delta: 1 }, &mut h, &mut o);
     }
@@ -1454,7 +1454,7 @@ fn going_through_presets_quickly_loads_only_where_it_rests() {
 #[test]
 fn a_tried_preset_added_to_the_song_is_saved() {
     let (d, mut b, mut h, mut o, mut r) = trying_ready("try-keep");
-    b.command(Cmd::TryPresets { kind: "step".into(), from: Some("Beta".into()), letter: None }, &mut h, &mut o);
+    b.command(Cmd::TryPresets { kind: "step".into(), from: Some("Beta".into()), letter: None, source: None }, &mut h, &mut o);
     rest(&mut b, &mut h, &mut o);
     b.command(Cmd::TryKeep, &mut h, &mut o);
     assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().trying.is_none());
@@ -1467,7 +1467,7 @@ fn a_tried_preset_added_to_the_song_is_saved() {
 #[test]
 fn moving_on_while_trying_puts_the_step_back_first() {
     let (_d, mut b, mut h, mut o, mut r) = trying_ready("try-move");
-    b.command(Cmd::TryPresets { kind: "step".into(), from: Some("Beta".into()), letter: None }, &mut h, &mut o);
+    b.command(Cmd::TryPresets { kind: "step".into(), from: Some("Beta".into()), letter: None, source: None }, &mut h, &mut o);
     rest(&mut b, &mut h, &mut o);
     ask(&mut r, &mut b, &mut h, &mut o, Ask::Goto { song: 1, step: 0 });
     assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().trying.is_none());
@@ -1480,7 +1480,7 @@ fn while_trying_the_engines_next_and_the_footswitch_step_through_presets_not_the
     // Seen 2026-12-13 in review of the shortcut guide: on the unit a plain + (and a footswitch tap)
     // reaches the brain as the engine's fast Next, not as the button, and moved the set on.
     let (_d, mut b, mut h, mut o, _r) = trying_ready("try-next");
-    b.command(Cmd::TryPresets { kind: "step".into(), from: None, letter: None }, &mut h, &mut o);
+    b.command(Cmd::TryPresets { kind: "step".into(), from: None, letter: None, source: None }, &mut h, &mut o);
     rest(&mut b, &mut h, &mut o);
     b.surface(live::brain::FromRender::Next, &mut h, &mut o);
     let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
@@ -1497,7 +1497,7 @@ fn while_trying_the_screens_next_and_prev_both_step_through_presets() {
     // Review 2026-12-13: the screen's NEXT (Cmd::Next) stepped the presets, its PREV (Cmd::Prev)
     // moved the set and ended trying.
     let (_d, mut b, mut h, mut o, _r) = trying_ready("try-cmd-prev");
-    b.command(Cmd::TryPresets { kind: "step".into(), from: None, letter: None }, &mut h, &mut o);
+    b.command(Cmd::TryPresets { kind: "step".into(), from: None, letter: None, source: None }, &mut h, &mut o);
     rest(&mut b, &mut h, &mut o);
     b.command(Cmd::Next, &mut h, &mut o);
     assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().trying.unwrap().name, "Beta");
@@ -1510,7 +1510,7 @@ fn while_trying_the_screens_next_and_prev_both_step_through_presets() {
 #[test]
 fn while_trying_the_wheel_and_next_step_through_presets_not_the_set() {
     let (_d, mut b, mut h, mut o, _r) = trying_ready("try-keys");
-    b.command(Cmd::TryPresets { kind: "step".into(), from: None, letter: None }, &mut h, &mut o);
+    b.command(Cmd::TryPresets { kind: "step".into(), from: None, letter: None, source: None }, &mut h, &mut o);
     rest(&mut b, &mut h, &mut o);
     b.surface(live::brain::FromRender::Wheel(1), &mut h, &mut o);
     assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().trying.unwrap().name, "Beta");
@@ -1524,7 +1524,7 @@ fn while_trying_the_wheel_and_next_step_through_presets_not_the_set() {
 #[test]
 fn trying_sound_presets_plays_each_alone() {
     let (_d, mut b, mut h, mut o, mut r) = trying_ready("try-sound");
-    b.command(Cmd::TryPresets { kind: "sound".into(), from: None, letter: None }, &mut h, &mut o);
+    b.command(Cmd::TryPresets { kind: "sound".into(), from: None, letter: None, source: None }, &mut h, &mut o);
     rest(&mut b, &mut h, &mut o);
     assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().trying.unwrap().name, "Solo Organ");
     assert_eq!(sound_names(&mut r, &mut b, &mut h, &mut o).len(), 1);
@@ -1533,9 +1533,38 @@ fn trying_sound_presets_plays_each_alone() {
 }
 
 #[test]
+fn keeping_a_tried_sound_preset_preserves_existing_layers_and_filters_by_source() {
+    let (d, mut b, mut h, mut o, mut r) = trying_ready("try-sound-keep-source");
+    ask(&mut r, &mut b, &mut h, &mut o, Ask::SavePreset {
+        kind: "sound".into(),
+        name: "Factory Pad".into(),
+        layer: Some(0),
+        notes: None,
+        tags: Some(vec!["factory".into()]),
+        replace: false,
+        layers: None,
+    });
+    // Source filter "factory" sees only Factory Pad (not Solo Organ).
+    b.command(Cmd::TryPresets { kind: "sound".into(), from: None, letter: None, source: Some("factory".into()) }, &mut h, &mut o);
+    rest(&mut b, &mut h, &mut o);
+    let t = b.take_view(&h, &[], 0.0, 0.0, true).unwrap().trying.expect("trying");
+    assert_eq!((t.name.as_str(), t.total, t.source.as_str()), ("Factory Pad", 1, "factory"));
+    assert_eq!(sound_names(&mut r, &mut b, &mut h, &mut o).len(), 1, "solo preview while auditioning");
+    // Keeping restores the step's original "Mine" layer and appends "Factory Pad".
+    b.command(Cmd::TryKeep, &mut h, &mut o);
+    assert!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().trying.is_none());
+    let names = sound_names(&mut r, &mut b, &mut h, &mut o);
+    assert_eq!(names.len(), 2, "original layer preserved + sound added: {names:?}");
+    assert_eq!(names[0], "Mine");
+    b.tick(&mut h, Instant::now() + Duration::from_secs(5));
+    let f = song_file(&d, "s1").unwrap();
+    assert!(f.contains("Mine") && f.contains("Factory Pad"), "{f}");
+}
+
+#[test]
 fn pushing_the_wheel_while_trying_adds_the_preset_to_the_song() {
     let (d, mut b, mut h, mut o, _r) = trying_ready("try-push");
-    b.command(Cmd::TryPresets { kind: "step".into(), from: Some("Beta".into()), letter: None }, &mut h, &mut o);
+    b.command(Cmd::TryPresets { kind: "step".into(), from: Some("Beta".into()), letter: None, source: None }, &mut h, &mut o);
     rest(&mut b, &mut h, &mut o);
     b.surface(live::brain::FromRender::Button { button: engine::controls::Button::WheelPush, down: true }, &mut h, &mut o);
     b.surface(live::brain::FromRender::Button { button: engine::controls::Button::WheelPush, down: false }, &mut h, &mut o);

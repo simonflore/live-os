@@ -58,6 +58,8 @@ struct FakeHosts {
     adopting: bool,
     /// Kill order told per slot (`Hosts::kill_order`), the latest.
     scores: HashMap<usize, i32>,
+    /// The sounds told to play together (`Hosts::together`), the latest: now, next.
+    together: (u64, u64),
     /// Presets loaded (`Req::SetProgram`), by slot, in order.
     loads: Vec<(usize, i32)>,
     /// Slots last started as light hosts (effects, beside the engine) vs instruments.
@@ -123,6 +125,9 @@ impl Hosts for FakeHosts {
     }
     fn adopting(&self) -> bool {
         self.adopting
+    }
+    fn together(&mut self, now: u64, next: u64) {
+        self.together = (now, next);
     }
     fn kill_order(&mut self, slot: usize, score: i32) {
         self.scores.insert(slot, score);
@@ -1508,6 +1513,30 @@ fn the_kernel_stops_songs_out_of_play_before_the_one_playing() {
     assert_eq!(h.scores.get(&ahead), Some(&600), "the next song's before it");
     b.command(Cmd::Next, &mut h, &mut o); // song 3
     assert_eq!(h.scores.get(&ahead), Some(&300), "playing now");
+}
+
+/// Seen 23 Dec 2026: a jam's three synths ran on one core. The hosts are told which sounds play
+/// together, of the step playing and of the next, so they go on different cores before a note.
+#[test]
+fn the_hosts_are_told_which_sounds_play_together() {
+    let d = tmp("together");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    let bits = |v: Vec<usize>| v.into_iter().fold(0u64, |m, s| m | 1 << s);
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+    rest(&mut b, &mut h, &mut o);
+    let second = bits(playing(&o));
+    assert_eq!(second.count_ones(), 2);
+    assert_eq!(h.together.0, second, "the step playing");
+    b.command(Cmd::Goto { song: 0, step: 0 }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: PIANO.into() }, &mut h, &mut o);
+    rest(&mut b, &mut h, &mut o);
+    b.tick(&mut h, Instant::now() + std::time::Duration::from_secs(10));
+    assert_eq!(h.together.0, bits(playing(&o)), "the step playing now");
+    assert_eq!(h.together.1.count_ones(), 2, "and the next song's two sounds");
 }
 
 /// A song set to Gapless off shares the device with its neighbours (no second instance), and
@@ -7092,4 +7121,445 @@ fn a_jump_from_a_song_with_gapless_off_ends_the_held_notes_first() {
     b.command(Cmd::Goto { song: 2, step: 0 }, &mut h, &mut o);
     assert!(o.render[at..].iter().any(|c| matches!(c, ToRender::Silence { slot } if *slot as usize == s)), "the held notes end");
     assert!(h.slots.len() <= hosts, "no extra instance: {} hosts, were {hosts}", h.slots.len());
+}
+
+#[test]
+fn layer_controller_filters_and_wheel_morph_auto_suppress_raw_midi() {
+    let d = tmp("zone-filters");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    let slot = playing(&o)[0] as u8;
+    let last_zone = |o: &Rec| {
+        o.render.iter().rev().find_map(|c| match c {
+            ToRender::Zone { slot: s, zone } if *s == slot => Some(*zone),
+            _ => None,
+        })
+    };
+    let z = last_zone(&o).unwrap();
+    assert!(z.sustain && z.bend && z.modwheel && z.aftertouch);
+
+    // Toggle Bend, Modwheel, Aftertouch off via Cmd.
+    b.command(Cmd::Bend, &mut h, &mut o);
+    b.command(Cmd::Modwheel, &mut h, &mut o);
+    b.command(Cmd::Aftertouch, &mut h, &mut o);
+    let z = last_zone(&o).unwrap();
+    assert!(!z.bend && !z.modwheel && !z.aftertouch);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(!v.layers[0].bend && !v.layers[0].modwheel && !v.layers[0].aftertouch);
+
+    // Re-enable Modwheel, then add a Wheel morph: raw CC 1 is auto-suppressed on the zone while
+    // `layer.modwheel` stays true and `modwheel_morph` flags it on screen.
+    b.command(Cmd::Modwheel, &mut h, &mut o);
+    assert!(last_zone(&o).unwrap().modwheel);
+    b.command(Cmd::Screen { name: "sound".into() }, &mut h, &mut o);
+    b.command(Cmd::MorphLearn { source: "wheel".into() }, &mut h, &mut o);
+    b.surface(FromRender::Knob { knob: 1, delta: 40 }, &mut h, &mut o);
+    b.command(Cmd::MorphLearn { source: String::new() }, &mut h, &mut o);
+    assert!(!last_zone(&o).unwrap().modwheel, "wheel morph auto-suppresses raw CC 1 to plugin");
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.layers[0].modwheel && v.layers[0].modwheel_morph);
+
+    // Removing the Wheel morph restores raw CC 1 automatically.
+    b.command(Cmd::MorphRemove { index: 0 }, &mut h, &mut o);
+    assert!(last_zone(&o).unwrap().modwheel, "removing wheel morph restores raw CC 1");
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert!(v.layers[0].modwheel && !v.layers[0].modwheel_morph);
+}
+
+#[test]
+fn master_hpf_mono_and_keybed_octave_reset_work_and_persist() {
+    let d = tmp("master-hpf-mono");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!((v.hpf_hz, v.mono.as_str(), v.keybed_octave), (0, "off", 0));
+
+    // Step HPF: 0 -> 40 -> 60 -> 80 Hz.
+    for _ in 0..3 {
+        b.command(Cmd::Hpf { delta: 1 }, &mut h, &mut o);
+    }
+    assert!(o.render.iter().rev().any(|c| matches!(c, ToRender::Hpf(hz) if (*hz - 80.0).abs() < 0.1)));
+    // Cycle Mono: off -> sum -> left.
+    b.command(Cmd::Mono, &mut h, &mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().mono, "sum");
+    b.command(Cmd::Mono, &mut h, &mut o);
+    assert!(o.render.iter().rev().any(|c| matches!(c, ToRender::Mono(m) if *m == engine::eq::Mono::LEFT)));
+    let v = b.take_view(&h, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!((v.hpf_hz, v.mono.as_str()), (80, "left"));
+
+    // Keybed octave badge tap sends negative delta to reset straight to 0.
+    b.command(Cmd::KeybedOctave { delta: -2 }, &mut h, &mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().keybed_octave, -2);
+    b.command(Cmd::KeybedOctave { delta: 2 }, &mut h, &mut o);
+    assert_eq!(b.take_view(&h, &[], 0.0, 0.0, true).unwrap().keybed_octave, 0);
+
+    // HPF and Mono survive a restart via global.json.
+    let (mut h2, mut o2) = (FakeHosts::default(), Rec::default());
+    let mut b2 = brain(&d);
+    b2.start(&mut h2, &mut o2);
+    let v2 = b2.take_view(&h2, &[], 0.0, 0.0, true).unwrap();
+    assert_eq!((v2.hpf_hz, v2.mono.as_str()), (80, "left"));
+    assert!(o2.render.iter().any(|c| matches!(c, ToRender::Hpf(hz) if (*hz - 80.0).abs() < 0.1)));
+    assert!(o2.render.iter().any(|c| matches!(c, ToRender::Mono(m) if *m == engine::eq::Mono::LEFT)));
+}
+
+#[test]
+fn second_transition_within_bus_tail_still_swaps_rack_and_emits_atomic_move_send() {
+    let d = tmp("racktail-double");
+    let sounds = d.join("sounds");
+    for (g, step, prog, rv) in [("s1", "v", 1, 0.1), ("s2", "x", 2, 0.5), ("s3", "y", 3, 0.9)] {
+        let mut s = rig::sounds::SongSounds::new(g, &format!("Song {g}"));
+        let mut l = rig::sounds::Layer::new(PIANO);
+        l.racks_only = true;
+        l.rack_sends = vec![1.0];
+        l.state = PluginState { program: prog, ..Default::default() };
+        let st = s.steps.entry(step.into()).or_default();
+        st.layers.push(l);
+        st.fx.racks = vec![PluginState { params: vec![(0, rv)], ..Default::default() }];
+        rig::sounds::save(&sounds, &s).unwrap();
+    }
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_racks(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::Goto { song: 0, step: 1 }, &mut h, &mut o);
+    let p1 = playing(&o)[0];
+    let rack1 = rack_slots(&o).into_iter().find(|&(_, bus)| bus == 2).unwrap().0 as usize;
+    let t0 = Instant::now();
+    // Spare readies after the move settles (well under the old 4 s wait).
+    b.tick(&mut h, t0 + Duration::from_secs(1));
+    // Transition 1: s1 -> s2 while holding s1's piano.
+    b.surface(FromRender::Held(1 << p1), &mut h, &mut o);
+    let at1 = o.render.len();
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    assert!(
+        o.render[at1..].iter().any(|c| matches!(c, ToRender::MoveSend { slot, from: 2, to } if *slot as usize == p1 && *to != 2)),
+        "rack swap emits atomic MoveSend to avoid 50 ms dip/splash: {:?}",
+        &o.render[at1..]
+    );
+    let p2 = playing(&o)[0];
+    let rack2 = last_input(&o, rack1 as u8).and_then(|x| x).expect("rack1 moved to tail bus");
+    assert_ne!(rack2, 2);
+    let active_rack = o
+        .render
+        .iter()
+        .rev()
+        .find_map(|c| match c {
+            ToRender::Input { slot, bus: Some(2) } => Some(*slot as usize),
+            _ => None,
+        })
+        .expect("spare became active rack 1");
+    assert_ne!(active_rack, rack1);
+    // Still inside BUS_TAIL (only 2 s later, while rack1 tail is still ringing!): a fresh spare
+    // must be readied for s3 so transition 2 does NOT mutate active_rack in-place.
+    b.tick(&mut h, t0 + Duration::from_secs(2));
+    b.surface(FromRender::Held(1 << p2), &mut h, &mut o);
+    let n_set = h.set_states.iter().filter(|&&s| s == active_rack).count();
+    let at2 = o.render.len();
+    b.command(Cmd::Goto { song: 2, step: 0 }, &mut h, &mut o);
+    assert_eq!(
+        h.set_states.iter().filter(|&&s| s == active_rack).count(),
+        n_set,
+        "2nd transition within BUS_TAIL swapped a spare instead of calling SetState on the live rack"
+    );
+    assert!(
+        o.render[at2..].iter().any(|c| matches!(c, ToRender::MoveSend { slot, from: 2, to } if *slot as usize == p2 && *to != 2)),
+        "2nd transition also emitted atomic MoveSend"
+    );
+}
+
+#[test]
+fn three_step_transition_moves_still_held_song_a_sound_when_rack_changes_on_step_two() {
+    let d = tmp("racktail-3step");
+    let sounds = d.join("sounds");
+    // s1 and s2 share identical rack 1 units (0.2), s3 changes rack 1 units to 0.9.
+    for (g, step, prog, rv) in [("s1", "v", 1, 0.2), ("s2", "x", 2, 0.2), ("s3", "y", 3, 0.9)] {
+        let mut s = rig::sounds::SongSounds::new(g, &format!("Song {g}"));
+        let mut l = rig::sounds::Layer::new(PIANO);
+        l.racks_only = true;
+        l.rack_sends = vec![1.0];
+        l.state = PluginState { program: prog, ..Default::default() };
+        let st = s.steps.entry(step.into()).or_default();
+        st.layers.push(l);
+        st.fx.racks = vec![PluginState { params: vec![(0, rv)], ..Default::default() }];
+        rig::sounds::save(&sounds, &s).unwrap();
+    }
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_racks(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::Goto { song: 0, step: 1 }, &mut h, &mut o);
+    let p1 = playing(&o)[0];
+    // Hold p1 across s1 -> s2 (rack unchanged) AND across s2 -> s3 (rack changes).
+    b.surface(FromRender::Held(1 << p1), &mut h, &mut o);
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    b.tick(&mut h, Instant::now() + Duration::from_secs(2));
+    let at = o.render.len();
+    b.command(Cmd::Goto { song: 2, step: 0 }, &mut h, &mut o);
+    assert!(
+        o.render[at..].iter().any(|c| matches!(c, ToRender::MoveSend { slot, from: 2, to } if *slot as usize == p1 && *to != 2)),
+        "still-held song A piano moved to rack 1's tail bus on B -> C: {:?}",
+        &o.render[at..]
+    );
+    let sends = last_sends(&o, p1).unwrap();
+    assert_eq!(sends[2], 0.0, "song A piano no longer sends into song C's new rack 1");
+}
+
+#[test]
+fn scene_switch_keeps_held_notes_audible_until_released_and_quiet() {
+    let d = tmp("scene-hold");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Piano".into() }, &mut h, &mut o);
+    b.command(Cmd::AddLayer { plugin: "Organ".into() }, &mut h, &mut o);
+    b.command(Cmd::Scenes { on: true }, &mut h, &mut o);
+    let slots = playing(&o);
+    let (piano, organ) = (slots[0], slots[1]);
+    // Organ plays on Scene I only (muted on Scene II).
+    b.command(Cmd::SceneLayer { layer: 1 }, &mut h, &mut o);
+    // Hold a chord on both while on Scene I, then switch to Scene II.
+    b.surface(FromRender::Held((1 << piano) | (1 << organ)), &mut h, &mut o);
+    b.command(Cmd::Scene, &mut h, &mut o);
+    assert_eq!(o.last_current().unwrap() & (1 << organ), 0, "organ gets no new notes on Scene II");
+    assert_eq!(last_gain(&o, organ), Some(1.0), "held organ notes stay audible on Scene II");
+    let t0 = Instant::now();
+    b.quiet_idle(&mut o, t0 + Duration::from_secs(10));
+    assert_eq!(last_gain(&o, organ), Some(1.0), "still audible for as long as keys/pedal hold it");
+    // Release keys: once silent past the short tail, organ mutes cleanly.
+    b.surface(FromRender::Held(0), &mut h, &mut o);
+    b.quiet_idle(&mut o, t0 + Duration::from_secs(12));
+    assert_eq!(last_gain(&o, organ), Some(0.0), "muted once released and quiet");
+}
+
+#[test]
+fn multi_step_song_alternates_devices_and_rapid_abc_avoids_held_device() {
+    let d = tmp("multistep-and-abc");
+    let sounds = d.join("sounds");
+    // Song s1 has two distinct steps ("v" and "c") with different Piano programs (like Van God Los).
+    let mut s1 = rig::sounds::SongSounds::new("s1", "Song s1");
+    for (step, prog) in [("v", 1), ("c", 2)] {
+        let mut l = rig::sounds::Layer::new(PIANO);
+        l.state = PluginState { program: prog, ..Default::default() };
+        s1.steps.entry(step.into()).or_default().layers.push(l);
+    }
+    rig::sounds::save(&sounds, &s1).unwrap();
+    for (g, step, prog) in [("s2", "x", 3), ("s3", "y", 4)] {
+        let mut s = rig::sounds::SongSounds::new(g, &format!("Song {g}"));
+        let mut l = rig::sounds::Layer::new(PIANO);
+        l.state = PluginState { program: prog, ..Default::default() };
+        s.steps.entry(step.into()).or_default().layers.push(l);
+        rig::sounds::save(&sounds, &s).unwrap();
+    }
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    let p_v = playing(&o)[0];
+    // Step 0 ("v") -> Step 1 ("c") inside s1 must use a DIFFERENT Piano device (and be readied ahead).
+    let before_sets = h.set_states.len();
+    b.command(Cmd::Next, &mut h, &mut o);
+    let p_c = playing(&o)[0];
+    assert_ne!(p_v, p_c, "adjacent steps in a multi-step song use alternating device instances");
+    assert!(
+        !h.set_states[before_sets..].contains(&p_c),
+        "next step inside the same song was already readied ahead (no SetState on p_c at transition)"
+    );
+    // Now hold s1's chorus piano (p_c), move to s2 (s1 stays loaded as B-1!), then move to s3:
+    // s3 must avoid p_c while p_c is still held instead of cutting it.
+    b.surface(FromRender::Held(1 << p_c), &mut h, &mut o);
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    let p_s2 = playing(&o)[0];
+    assert_ne!(p_s2, p_c);
+    let at = o.render.len();
+    b.command(Cmd::Goto { song: 2, step: 0 }, &mut h, &mut o);
+    let p_s3 = playing(&o)[0];
+    assert_ne!(p_s3, p_c, "rapid A -> B -> C while holding A avoids A's still-loaded held device");
+    assert!(!o.render[at..].iter().any(|c| matches!(c, ToRender::Silence { slot } if *slot as usize == p_c)), "held A was not silenced");
+}
+
+#[test]
+fn next_songs_own_fx_insert_is_preloaded_ahead_and_ringing_insert_retires_to_tail() {
+    let d = tmp("insert-preload-tail");
+    let sounds = d.join("sounds");
+    for (g, step, prog, kind_idx) in [("s1", "v", 1, 5), ("s2", "x", 2, 9)] {
+        let mut s = rig::sounds::SongSounds::new(g, &format!("Song {g}"));
+        let mut l = rig::sounds::Layer::new(PIANO);
+        l.state = PluginState { program: prog, ..Default::default() };
+        let mut ins = rig::fxunits::clean_state();
+        ins.params[0].1 = rig::fxunits::type_value(kind_idx);
+        l.insert = Some(ins);
+        s.steps.entry(step.into()).or_default().layers.push(l);
+        rig::sounds::save(&sounds, &s).unwrap();
+    }
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    // Song 2's Own FX insert is already spawned while Song 1 plays (no spawn on transition).
+    let fx_before: Vec<usize> = h.slots.keys().copied().filter(|&s| kind(&h, s) == "fx").collect();
+    assert_eq!(fx_before.len(), 2, "both song 1 and preloaded song 2 inserts are already running: {fx_before:?}");
+    let slots_before = h.slots.len();
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    assert_eq!(h.slots.len(), slots_before, "stepping onto song 2 spawned no new insert host");
+    // Now test retiring a ringing insert on a shared device (gapless off) instead of in-place SetState.
+    b.command(Cmd::SongGapless, &mut h, &mut o); // s2 now shares device with s1
+    let shared_dev = playing(&o)[0];
+    let old_ins = rack_slots(&o).into_iter().last().unwrap().0 as usize;
+    b.surface(FromRender::Held(1 << shared_dev), &mut h, &mut o);
+    let n_set = h.set_states.iter().filter(|&&s| s == old_ins).count();
+    b.command(Cmd::Goto { song: 0, step: 0 }, &mut h, &mut o);
+    // old_ins was ringing when s1's different insert state arrived -> retired to tail, not SetState'd.
+    assert_eq!(h.set_states.iter().filter(|&&s| s == old_ins).count(), n_set, "ringing Own FX insert retired instead of in-place SetState");
+}
+
+#[test]
+fn apply_sets_racks_and_fx_before_switching_current() {
+    let d = tmp("apply-order");
+    two_songs_with_their_own_reverb(&d);
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::Goto { song: 0, step: 1 }, &mut h, &mut o);
+    let piano = o.last_current().unwrap().trailing_zeros() as usize;
+    b.surface(FromRender::Held(1 << piano), &mut h, &mut o);
+    let at = o.render.len();
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    let after = &o.render[at..];
+    let tail = after.iter().position(|c| matches!(c, ToRender::FxTail { swap: true, .. })).unwrap();
+    let fx = after.iter().position(|c| matches!(c, ToRender::Fx { .. })).unwrap();
+    let cur = after.iter().position(|c| matches!(c, ToRender::Current(_))).unwrap();
+    assert!(tail < fx && fx < cur, "FxTail ({tail}) and Fx ({fx}) must precede Current ({cur}): {after:?}");
+}
+
+#[test]
+fn rack_tail_waits_for_its_own_output_and_settle_before_spare_set_state() {
+    let d = tmp("rack-tail-own-output");
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_racks(&d);
+    two_songs_through_rack_one(&d);
+    b.start(&mut h, &mut o);
+    b.command(Cmd::Goto { song: 0, step: 1 }, &mut h, &mut o);
+    let rack = rack_slots(&o).into_iter().find(|&(_, bus)| bus == 2).unwrap().0 as usize;
+    let piano = playing(&o)[0];
+    b.tick(&mut h, Instant::now() + Duration::from_secs(5)); // spawns spare with song 2's units
+    b.surface(FromRender::Held(1 << piano), &mut h, &mut o);
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    // Old rack is now a RackTail; release keys, feeders go quiet, BUT the reverb tail itself
+    // (on slot `rack`) is still sounding above HEARD_LEVEL.
+    b.surface(FromRender::Held(0), &mut h, &mut o);
+    let t_start = Instant::now() - live::brain::BUS_TAIL - Duration::from_secs(2);
+    b.end_tails(&mut h, &mut o, t_start); // feeders quiet since t_start (> BUS_TAIL ago)
+    let mut peaks = vec![0.0f32; live::brain::SLOTS];
+    peaks[rack] = 0.05;
+    b.hold_meters(&peaks, 0.05, 0.0); // reverb tail itself is still sounding right now
+    let t1 = Instant::now();
+    b.end_tails(&mut h, &mut o, t1);
+    assert_ne!(last_input(&o, rack as u8), Some(None), "rack tail still sounding is not recycled early");
+
+    // Once its own output drops silent (>500 ms after last heard), end_tails recycles it into
+    // rack_spare, and ready_racks waits for the 50 ms gain ramp to settle before calling SetState.
+    let t2 = t1 + Duration::from_secs(2);
+    b.end_tails(&mut h, &mut o, t2);
+    assert_eq!(last_input(&o, rack as u8), Some(None), "quiet tail recycled into spare");
+    let sets_before = h.set_states.iter().filter(|&&s| s == rack).count();
+    b.command(Cmd::Goto { song: 0, step: 1 }, &mut h, &mut o);
+    // 10 ms after recycling: still within the settle window -> SetState must NOT fire yet.
+    b.tick(&mut h, t2 + Duration::from_millis(10));
+    assert_eq!(
+        h.set_states.iter().filter(|&&s| s == rack).count(),
+        sets_before,
+        "ready_racks waits for recycled spare's ramp-down before SetState"
+    );
+    // After the settle window (>100 ms): ready_racks updates the spare cleanly.
+    b.tick(&mut h, t2 + Duration::from_millis(200));
+    assert!(
+        h.set_states.iter().filter(|&&s| s == rack).count() > sets_before,
+        "ready_racks updates recycled spare once settled"
+    );
+}
+
+#[test]
+fn ready_ahead_mutes_and_settles_recently_played_device_before_set_state() {
+    let d = tmp("ready-ahead-mute-settle");
+    let sounds = d.join("sounds");
+    for (g, step, prog) in [("s1", "v", 1), ("s2", "x", 2), ("s3", "y", 3)] {
+        let mut s = rig::sounds::SongSounds::new(g, &format!("Song {g}"));
+        let mut l = rig::sounds::Layer::new(PIANO);
+        l.state = PluginState { program: prog, ..Default::default() };
+        s.steps.entry(step.into()).or_default().layers.push(l);
+        rig::sounds::save(&sounds, &s).unwrap();
+    }
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    let p_s1 = playing(&o)[0];
+    // Simulate p_s1 actually having sounded on song 1, then dropping quiet (>500 ms ago).
+    let mut peaks = vec![0.0f32; live::brain::SLOTS];
+    peaks[p_s1] = 0.2;
+    b.hold_meters(&peaks, 0.2, 0.0);
+    // Move to s2 while s1's piano p_s1 is still unmuted (within TIDY_QUIET = 12 s).
+    let sets_before = h.set_states.iter().filter(|&&s| s == p_s1).count();
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    // Past the 500 ms sounding window: ready_ahead sees p_s1 is idle & recently heard -> queues
+    // pending_mute instead of calling SetState on the still-unmuted slot.
+    let t0 = Instant::now() + Duration::from_secs(1);
+    b.tick(&mut h, t0);
+    assert_eq!(
+        h.set_states.iter().filter(|&&s| s == p_s1).count(),
+        sets_before,
+        "ready_ahead must not call SetState on an unmuted recently-played device immediately"
+    );
+    b.quiet_idle(&mut o, t0);
+    assert_eq!(last_gain(&o, p_s1), Some(0.0), "quiet_idle drains pending_mute and mutes p_s1");
+    b.tick(&mut h, t0 + Duration::from_millis(20));
+    assert_eq!(
+        h.set_states.iter().filter(|&&s| s == p_s1).count(),
+        sets_before,
+        "still settling (20 ms < 100 ms)"
+    );
+    b.tick(&mut h, t0 + Duration::from_millis(150));
+    assert!(
+        h.set_states.iter().filter(|&&s| s == p_s1).count() > sets_before,
+        "SetState runs once p_s1 is muted and settled"
+    );
+}
+
+#[test]
+fn freshly_spawned_device_does_not_receive_duplicate_set_state() {
+    let d = tmp("no-dup-device-set-state");
+    let sounds = d.join("sounds");
+    for (g, step, prog) in [("s1", "v", 11), ("s2", "x", 22), ("s3", "y", 33)] {
+        let mut s = rig::sounds::SongSounds::new(g, &format!("Song {g}"));
+        let mut l = rig::sounds::Layer::new(PIANO);
+        l.state = PluginState { program: prog, ..Default::default() };
+        s.steps.entry(step.into()).or_default().layers.push(l);
+        rig::sounds::save(&sounds, &s).unwrap();
+    }
+    let (mut h, mut o) = (FakeHosts::default(), Rec::default());
+    let mut b = brain_with_devices(&d);
+    b.start(&mut h, &mut o);
+    let p_s1 = playing(&o)[0];
+    // Both s1's device (started in start_devices with prog 11) and s2's gapless spare device
+    // (spawned by free_device with prog 22) were already booted with their song's exact state:
+    // neither should receive a redundant SetState right after spawn.
+    assert!(
+        h.set_states.is_empty(),
+        "freshly spawned devices already loaded their startup spec state: {:?}",
+        h.set_states
+    );
+    // Moving to s2 also needs no SetState on s2's freshly spawned device (already started with
+    // prog 22); meanwhile s1's idle device (p_s1) IS reused for s3's different program (33).
+    b.command(Cmd::Goto { song: 1, step: 0 }, &mut h, &mut o);
+    let p_s2 = playing(&o)[0];
+    assert_ne!(p_s1, p_s2, "s2 plays on its own gapless device");
+    assert!(
+        !h.set_states.contains(&p_s2),
+        "entering s2 must not send duplicate SetState to s2's freshly spawned device {p_s2}: {:?}",
+        h.set_states
+    );
+    assert!(
+        h.set_states.contains(&p_s1),
+        "reusing s1's device {p_s1} for s3's different state still sends SetState: {:?}",
+        h.set_states
+    );
 }

@@ -88,6 +88,12 @@ pub struct SoundEdit {
     pub fade: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sustain: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bend: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modwheel: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aftertouch: Option<bool>,
     /// The scenes it plays on: "both", "i" or "ii" (`Layer::mute`, `Layer::mute_ii`). A step
     /// without a scene II gets one first.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -222,6 +228,12 @@ pub struct SettingsEdit {
     pub eq_mid_db: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eq_high_db: Option<f32>,
+    /// Master high-pass filter, Hz (0, 40, 60, 80, 100, 120).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hpf_hz: Option<u16>,
+    /// Master mono mode: "off", "sum", "left".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mono: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limiter: Option<bool>,
     /// The output boost before the EQ and limiter, dB: 0, 6 or 12 (others go to the step under).

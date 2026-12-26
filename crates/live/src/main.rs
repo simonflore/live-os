@@ -104,11 +104,17 @@ fn light_cpus() -> (usize, usize) {
     (c.engine, c.light_spare)
 }
 
-/// The core a slot's host starts on: an instrument on a big host core, an effect beside the engine.
+/// The core a slot's host starts on: instruments spread across `c.hosts` (big cores 4, 5, 6),
+/// and light FX hosts spread across ALL big cores (`c.engine` + `c.hosts` = 7, 4, 5, 6 on
+/// RK3588S) so racks, rack tails and Own FX inserts never overflow CPU 7 alone (seen 2026-12-21
+/// on Unwritten → Maniac: 82% FX + 19% render = 101% on CPU 7 while CPU 5 was 0.1% busy) nor
+/// suffer the 4× slower little core CPU 2.
 fn host_cpu(slot: usize, light: bool) -> usize {
     let c = profile().cpus;
     if light {
-        c.engine
+        let n = c.hosts.len() + 1;
+        let k = slot % n;
+        if k == 0 { c.engine } else { c.hosts[k - 1] }
     } else {
         c.hosts[slot % c.hosts.len()]
     }
@@ -241,6 +247,13 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
     eprintln!("lived: device profile {}", profile().id);
     if let Some(note) = common::device::Profile::untested_note_here() {
         eprintln!("lived: {note}");
+    }
+    // Keep all non-RT background threads (`ports`, `ticker`, `link`, `brain-keeper`, `heartbeat`,
+    // `lived --brain`) and `lived`'s own `mlockall()` off the audio big cores (4–7) and DMA IRQ
+    // core (1). RT threads (`warp`, `usb-audio`, `midi_thread`, and the render loop below) each
+    // pin themselves explicitly to their dedicated cores.
+    if args.rt {
+        rt::pin_many(&rt::load_cpus(profile().cpus));
     }
     fn optional<T>(r: Result<T, String>, tested: bool) -> Result<Option<T>, String> {
         match r {
@@ -456,6 +469,7 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
     let mut loud = engine::loudness::HopMeter::new(SAMPLE_RATE as f32);
     let mut loud_lost = false;
     let mut eq = engine::eq::Eq::new(SAMPLE_RATE as f32);
+    let mut mono = engine::eq::Mono::new(SAMPLE_RATE as f32);
     // The FX units, their returns (gains) and the buffers their wet sound is built in.
     let mut reverb = engine::reverb::Reverb::new(SAMPLE_RATE as f32);
     let mut delay = engine::delay::Delay::new(SAMPLE_RATE as f32);
@@ -504,6 +518,13 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
     leds.push(Led::Button { button: Button::Erase, value: 3 });
     leds.push(Led::Button { button: Button::Plus, value: 3 });
 
+    // Spawn the watchdog heartbeat BEFORE `rt::setup` so it stays at normal SCHED_OTHER priority
+    // on the housekeeping cores instead of inheriting SCHED_FIFO 80 on the engine's audio core.
+    if let Some(path) = std::env::var_os(HEARTBEAT_ENV).filter(|p| !p.is_empty()) {
+        let path = PathBuf::from(path);
+        eprintln!("lived: heartbeat in {}", path.display());
+        let _ = std::thread::Builder::new().name("heartbeat".into()).spawn(move || heartbeat_thread(path));
+    }
     let rt_status = args.rt.then(|| {
         let st = rt::setup("lived", Some(profile().cpus.engine), ENGINE_PRIO);
         rt::flush_to_zero();
@@ -534,11 +555,6 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
         let (ring, rt_on) = (inputs.producer(), args.rt);
         let unmapped = if tested { 0 } else { 500 };
         std::thread::spawn(move || midi_thread(dev, port, ring, rt_on, unmapped));
-    }
-    if let Some(path) = std::env::var_os(HEARTBEAT_ENV).filter(|p| !p.is_empty()) {
-        let path = PathBuf::from(path);
-        eprintln!("lived: heartbeat in {}", path.display());
-        let _ = std::thread::Builder::new().name("heartbeat".into()).spawn(move || heartbeat_thread(path));
     }
     eprintln!("lived: running, {SLOTS} slots, block {block}");
     let period = Duration::from_secs_f64(block as f64 / SAMPLE_RATE as f64);
@@ -670,7 +686,7 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
                     let i = slot as usize;
                     zones.set_releasing(i, zone, &mut |d| {
                         let OutPorts { outs, keys, meters, arps, .. } = &mut mo;
-                        if arps.get_mut(i).is_some_and(|a| a.pedal(false)) {
+                        if zone_release_to_arp(d, arps.get_mut(i)) {
                             return;
                         }
                         deliver(&mut engine, &slots, outs, keys, meters, i, 0, d);
@@ -692,7 +708,14 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
                 }
                 ToRender::Gain { slot, gain } => engine.set_slot_gain(slot as usize, gain),
                 ToRender::Trim { slot, gain } => engine.set_slot_trim(slot as usize, gain),
-                ToRender::Silence { slot } => silence(&mut engine, &slots, &mut zones, &mut mo, slot as usize),
+                ToRender::Silence { slot } => {
+                    let i = slot as usize;
+                    router.forget_slot(i);
+                    for r in ext_routers.iter_mut() {
+                        r.forget_slot(i);
+                    }
+                    silence(&mut engine, &slots, &mut zones, &mut mo, i);
+                }
                 ToRender::Out { k, target } => {
                     let (outs, keys) = (&mut mo.outs, &mo.keys);
                     if outs.set(k as usize, target, &mut |p, m, n| push_to(keys, p, m, n)) {
@@ -705,6 +728,8 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
                 ToRender::Boost(db) => boost.set_db(db),
                 ToRender::SongLevel(db) => song_level.set_db(db),
                 ToRender::Eq(db) => eq.set(db),
+                ToRender::Hpf(hz) => eq.set_hpf(hz),
+                ToRender::Mono(m) => mono.set(m),
                 ToRender::Fx { reverb_gain: rg, reverb_decay, delay_gain: dg, delay_ms, delay_feedback } => {
                     reverb.set(reverb_decay);
                     delay.set(delay_ms, delay_feedback);
@@ -735,6 +760,7 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
                         engine.set_slot_send(slot as usize, bus, g);
                     }
                 }
+                ToRender::MoveSend { slot, from, to } => engine.move_slot_send(slot as usize, from as usize, to as usize),
                 ToRender::Input { slot, bus } => engine.set_slot_input(slot as usize, bus.map(usize::from)),
                 ToRender::Keys(m) => router.route(m, &mut |i, d| send(&mut engine, &slots, &mut zones, &mut mo, i, d)),
                 ToRender::Clock { bpm, start: true } => clock.start(bpm),
@@ -1220,8 +1246,10 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
             peak = peak.max(l[f].abs()).max(r[f].abs());
         }
         Meters::hold(&meters.mix, peak);
-        // The global layer: the room's EQ, then the last word, nothing leaves above -1 dBFS.
+        // The global layer: the room's HPF and EQ, mono sum/left if set, then the last word:
+        // nothing leaves above -1 dBFS.
         eq.process(&mut l, &mut r);
+        mono.process(&mut l, &mut r);
         limiter.process(&mut l, &mut r);
         let cut_db = -limiter.take_reduction_db();
         if cut_db > 0.0 {
@@ -1610,6 +1638,35 @@ mod reopen_tests {
         assert_eq!(final_code(EXIT_MIDI_GONE, false, false), EXIT_MIDI_GONE);
         assert_eq!(final_code(EXIT_MIDI_GONE, true, false), EXIT_MIDI_GONE);
     }
+
+    #[test]
+    fn host_cpu_spreads_light_hosts_across_all_big_cores_without_little_core() {
+        let c = profile().cpus;
+        let big: Vec<usize> = std::iter::once(c.engine).chain(c.hosts.iter().copied()).collect();
+        let cpus: Vec<usize> = (0..big.len() * 2).map(|s| host_cpu(s, true)).collect();
+        for &core in &big {
+            assert_eq!(cpus.iter().filter(|&&x| x == core).count(), 2, "core {core} in {cpus:?}");
+        }
+        assert!(!cpus.contains(&c.light_spare), "must not start FX on slow little core {}: {cpus:?}", c.light_spare);
+    }
+
+    #[test]
+    fn zone_release_only_unlatches_arp_on_sustain_cc64_not_bend_mod_or_at() {
+        let mut arp = live::arp::Arp::new(rig::arp::ArpSettings { on: true, pedal_latches: true, ..rig::arp::ArpSettings::default() });
+        assert!(arp.pedal(true), "arp should take the sustain pedal");
+        // Bend center, mod wheel 0 and channel AT 0 must NOT unlatch the arp or be swallowed.
+        for reset in [[0xE0, 0, 64], [0xB0, 1, 0], [0xD0, 0, 0]] {
+            assert!(!zone_release_to_arp(reset, Some(&mut arp)), "must pass {reset:?} through to plugin");
+        }
+        // Sustain-off (CC 64 = 0) IS consumed by the arp's pedal latch.
+        assert!(zone_release_to_arp([0xB0, 64, 0], Some(&mut arp)));
+    }
+}
+
+/// Only sustain-off (CC 64) from `zones.set_releasing` belongs to the slot's arpeggiator pedal
+/// latch; bend/mod/AT return-to-rest messages must pass straight through to the plugin.
+fn zone_release_to_arp(d: [u8; 3], arp: Option<&mut live::arp::Arp>) -> bool {
+    d[0] & 0xF0 == 0xB0 && d[1] == 64 && arp.is_some_and(|a| a.pedal(false))
 }
 
 /// A tail unit's input: bus `bus` at the master volume (an FX unit's own bus has it already),

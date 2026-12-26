@@ -50,6 +50,7 @@ impl Brain {
         self.rotary_param.remove(&s);
         self.queue.retain(|q| q.slot != s); // started now, not from the queue
         self.slot_plugin.insert(s, plugin.to_string());
+        self.assigned_state.insert(s, state.clone());
         self.device_base.remove(&s); // a new host: measured again
         self.input_unset.set(self.input_unset.get() | 1u64 << s); // until routed (`quiet_idle`)
         let (path, env) = self.host_of(plugin);
@@ -95,22 +96,40 @@ impl Brain {
     /// A gapless song keeps off the devices its gapless neighbours play (`gapless`): a second
     /// instance when there is the memory for one without letting a song go, else it shares.
     pub(super) fn free_device(&mut self, plugin: &str, state: &PluginState, taken: &[Layer], song: &str, h: &mut dyn Hosts) -> Result<Option<u8>, String> {
+        let avoid = self.neighbour_devices(song);
+        self.free_device_avoiding(plugin, state, taken, &avoid, song, h)
+    }
+
+    /// As `free_device`, keeping off `base_avoid` (neighbour songs and/or adjacent steps within a
+    /// multi-step song) as well as any device currently held or sounding for another song.
+    pub(super) fn free_device_avoiding(
+        &mut self,
+        plugin: &str,
+        state: &PluginState,
+        taken: &[Layer],
+        base_avoid: &HashSet<u8>,
+        song: &str,
+        h: &mut dyn Hosts,
+    ) -> Result<Option<u8>, String> {
         if self.devtab.kind(plugin).is_none() || !self.plugins.iter().any(|p| p == plugin) {
             return Ok(None);
         }
-        let mut avoid = self.neighbour_devices(song);
-        // A device whose keys still hold the sound of a song let go (a jump past the next song)
-        // rings on with it: this song takes another one when there is the room. (A song still
-        // held gets its device back once the keys let go: `ready_ahead`.)
-        let held = self.keys_held;
-        avoid.extend(
-            (0..self.devices.len())
-                .filter(|&d| {
-                    let s = self.device_slot[d];
-                    s < SLOTS && held & 1 << s != 0 && self.device_owner.get(&s).is_some_and(|(g, _)| g != song && !self.loaded.contains_key(g))
-                })
-                .map(|d| d as u8),
-        );
+        let mut avoid = base_avoid.clone();
+        // A gapless song also avoids any device whose keys still hold a song that was already let
+        // go (a jump past the next song). For a rapid A -> B -> C while A is still loaded,
+        // `dodge_held_devices` re-places C on demand only if A is STILL held when C is entered,
+        // so normal A -> B transitions don't spawn a 3rd instance.
+        if self.gapless_of(song) {
+            let held = self.keys_held;
+            avoid.extend(
+                (0..self.devices.len())
+                    .filter(|&d| {
+                        let s = self.device_slot[d];
+                        s < SLOTS && held & 1 << s != 0 && self.device_owner.get(&s).is_some_and(|(g, _)| g != song && !self.loaded.contains_key(g))
+                    })
+                    .map(|d| d as u8),
+            );
+        }
         let of_kind: Vec<usize> = (0..self.devices.len()).filter(|&d| self.devices[d] == plugin && !taken.iter().any(|l| l.device == Some(d as u8))).collect();
         if let Some(&d) = of_kind.iter().find(|&&d| !avoid.contains(&(d as u8))) {
             return Ok(Some(d as u8));
@@ -127,6 +146,60 @@ impl Brain {
                 Ok(Some(shared as u8))
             }
             None => self.new_device_with(plugin, state, h).map(Some),
+        }
+    }
+
+    /// Before entering the current step of a gapless song: if any device assigned to this step is
+    /// still held or sounding for a different song/step (e.g. rapid A -> B -> C while A's chord is
+    /// still held), move this layer onto another free or newly-spawned device when room allows so
+    /// the held chord is never cut.
+    pub(super) fn dodge_held_devices(&mut self, h: &mut dyn Hosts) {
+        let (Some(song), Some(src)) = (self.song().map(|s| s.song_id.clone()), self.source()) else { return };
+        if !self.gapless_of(&song) {
+            return;
+        }
+        let owner = (song.clone(), src.clone());
+        let (held, now) = (self.keys_held, Instant::now());
+        let Some((layers, slots)) = self.loaded.get(&song).and_then(|l| Some((l.sounds.steps.get(&src)?.layers.clone(), l.slots.get(&src)?.clone()))) else {
+            return;
+        };
+        let mut collided: Vec<usize> = Vec::new();
+        for (i, &s) in slots.iter().enumerate() {
+            if self.is_device(s)
+                && (held & 1 << s != 0 || self.sounding(s, now))
+                && self.device_owner.get(&s) != Some(&owner)
+            {
+                collided.push(i);
+            }
+        }
+        if collided.is_empty() {
+            return;
+        }
+        let mut avoid = self.neighbour_devices(&song);
+        for d in 0..self.devices.len() {
+            let s = self.device_slot[d];
+            if s < SLOTS && (held & 1 << s != 0 || self.sounding(s, now)) && self.device_owner.get(&s) != Some(&owner) {
+                avoid.insert(d as u8);
+            }
+        }
+        let mut updated = layers;
+        let mut updated_slots = slots;
+        for i in collided {
+            let plugin = updated[i].plugin.clone();
+            let state = updated[i].state.clone();
+            let taken: Vec<Layer> = updated.iter().enumerate().filter(|&(j, _)| j != i).map(|(_, l)| l.clone()).collect();
+            if let Ok(Some(d)) = self.free_device_avoiding(&plugin, &state, &taken, &avoid, &song, h) {
+                if !avoid.contains(&d) {
+                    updated[i].device = Some(d);
+                    updated_slots[i] = self.device_slot[d as usize];
+                }
+            }
+        }
+        if let Some(l) = self.loaded.get_mut(&song) {
+            if let (Some(st), Some(sl)) = (l.sounds.steps.get_mut(&src), l.slots.get_mut(&src)) {
+                st.layers = updated;
+                *sl = updated_slots;
+            }
         }
     }
 
@@ -167,6 +240,14 @@ impl Brain {
 
     pub(super) fn give_device(&mut self, s: usize, state: &PluginState, h: &mut dyn Hosts) {
         h.remember(s, state); // first: a host restarted mid-call comes back with this sound
+        let started_with = self.assigned_state.remove(&s);
+        if !h.adopting() && started_with.as_ref() == Some(state) {
+            // Freshly spawned host was already given this exact state in its startup spec
+            // (`assign`), so skip the redundant `SetState` that would reload 80–170 MB a second
+            // time as soon as the host enters `HostState::Running`.
+            self.pending_state.remove(&s);
+            return;
+        }
         if self.readying && self.swollen(s, h) && self.playing_mask() & 1 << s == 0 && !self.sounding(s, Instant::now()) {
             // Only when readied ahead (`ready_ahead`): a device handed its sound by a move is
             // about to play, and the move's playing mask is not set yet. Out of play and grown well past what it held at the start: some plugins keep

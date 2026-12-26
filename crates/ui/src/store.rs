@@ -279,6 +279,11 @@ impl Store {
         self.enqueue(vec![id.to_string()])
     }
 
+    /// Several at once (First setup): as `get_or_queue` for each, in order.
+    pub fn get_all(&mut self, ids: Vec<String>) -> Option<String> {
+        self.enqueue(ids)
+    }
+
     /// Queues `ids` (none twice, not the busy one) and returns the first to start now, when
     /// nothing is being worked on.
     fn enqueue(&mut self, mut ids: Vec<String>) -> Option<String> {

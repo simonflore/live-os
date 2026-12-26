@@ -46,7 +46,7 @@ impl Brain {
                 }
                 let src = sounds::MorphSource::Cc { port, cc };
                 if std::mem::take(&mut self.morph_learn_cc) {
-                    self.morph_learn(Some(src), h);
+                    self.morph_learn(Some(src), h, o);
                 }
                 self.morph_moved(src, v as f32 / 127.0);
             }

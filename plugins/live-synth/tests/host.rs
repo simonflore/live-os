@@ -96,12 +96,12 @@ fn it_answers_the_live_os_panel() {
     let cats = ask(&mut p, r#"{"q":"catalog","kind":"preset"}"#);
     assert!(cats["categories"].as_array().unwrap().iter().any(|c| c["name"] == "Pad"));
     let pads = ask(&mut p, r#"{"q":"catalog","kind":"preset","category":"Pad"}"#);
-    assert_eq!(pads["items"][0]["pick"], "Super Pad");
+    assert_eq!(pads["items"][0]["pick"], "Midnight Super Pad");
     assert_eq!(pads["items"][0]["variants"][0]["label"], "Super · Saw");
-    assert_eq!(ask(&mut p, r#"{"q":"pick","kind":"preset","layer":"","id":"Super Pad"}"#)["ok"], true);
+    assert_eq!(ask(&mut p, r#"{"q":"pick","kind":"preset","layer":"","id":"Midnight Super Pad"}"#)["ok"], true);
     let ps = ask(&mut p, r#"{"q":"params","prefix":""}"#);
     assert_eq!(find(&ps, "Osc Type")["display"], "Super");
-    assert_eq!(ask(&mut p, r#"{"q":"catalog","kind":"preset"}"#)["current"][""]["name"], "Super Pad");
+    assert_eq!(ask(&mut p, r#"{"q":"catalog","kind":"preset"}"#)["current"][""]["name"], "Midnight Super Pad");
     // A new type starts at its first category and wave.
     let ty = index(&p, "Osc Type");
     p.set_parameter(ty, 1.0);
@@ -117,6 +117,6 @@ fn its_programs_are_the_presets() {
     let mut p = opened(None);
     assert!(p.info().num_programs >= 20);
     p.set_program(1);
-    assert_eq!(p.program_name(), "Fat Bass");
+    assert_eq!(p.program_name(), "Chameleon Funk");
     assert!(rms(&play(&mut p, 36, 40)[2000..]) > 0.01);
 }

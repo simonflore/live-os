@@ -122,6 +122,11 @@ const HOLD_AFTER_MOVE: Duration = Duration::from_secs(30);
 /// core went from full to calm and back, and each move was a likely click.
 const LIGHT_RETURN_AFTER: Duration = Duration::from_secs(60);
 
+/// A host whose blocks take this long plays (`QUIET_PCT`): moving it could be heard.
+fn is_playing(p99_us: u32, period_us: u32) -> bool {
+    p99_us as u64 * 100 >= engine::balance::QUIET_PCT as u64 * period_us as u64
+}
+
 /// Spreads the plugin hosts over the host cores by their time per block (`engine::balance`).
 /// Ours: a host's weight is its 99th percentile, held while it decays, so one quiet second
 /// does not pull an organ back beside the others.
@@ -150,10 +155,6 @@ impl Balancer {
         for (i, w) in self.weight_us.iter_mut().enumerate().take(slots.len().min(SLOTS)) {
             *w = (st.p99_us[i].load(Ordering::Relaxed) as f32).max(*w * FORGET);
         }
-        if now < self.next {
-            return;
-        }
-        self.next = now + BALANCE_EVERY;
         let mut ids = Vec::new();
         let mut hosts = Vec::new();
         let mut held = Vec::new();
@@ -165,12 +166,35 @@ impl Balancer {
                 ids.push((i, id));
                 hosts.push(engine::balance::Host { cpu, weight_us: self.weight_us[i] as u32 });
                 let recent = self.moved.get(i).copied().flatten().is_some_and(|t| now < t + HOLD_AFTER_MOVE);
-                let playing = st.p99_us[i].load(Ordering::Relaxed) as u64 * 100 >= engine::balance::QUIET_PCT as u64 * period_us as u64;
+                let playing = is_playing(st.p99_us[i].load(Ordering::Relaxed), period_us);
                 held.push(recent);
                 held_playing.push(recent || playing);
             }
         }
-        if let Some(next) = engine::balance::plan_when_tight(&hosts, cores, period_us, &held_playing) {
+        // The step's sounds on different cores, before it plays: the step playing now, then the
+        // next one's that do not play now. A silent host moves unheard, so this waits for nothing.
+        let mask = |k: usize| -> Vec<bool> {
+            let bits = sh.together[k].load(Ordering::Relaxed);
+            ids.iter().map(|&(i, _)| bits >> i & 1 == 1).collect()
+        };
+        let groups = [mask(0), mask(1)];
+        let playing: Vec<bool> = hosts.iter().zip(&ids).map(|(_, &(i, _))| is_playing(st.p99_us[i].load(Ordering::Relaxed), period_us)).collect();
+        let next_held: Vec<bool> = playing.iter().zip(&groups[0]).map(|(&p, &g)| p || g).collect();
+        let spread = engine::balance::spread_step(&hosts, &groups[0], cores, &playing).or_else(|| engine::balance::spread_step(&hosts, &groups[1], cores, &next_held));
+        if let Some((k, cpu)) = spread {
+            let (i, id) = ids[k];
+            if m.move_to(id, cpu) {
+                if let Some(t) = self.moved.get_mut(i) {
+                    *t = Some(now);
+                }
+                return; // one move per look
+            }
+        }
+        if now < self.next {
+            return;
+        }
+        self.next = now + BALANCE_EVERY;
+        if let Some(next) = engine::balance::plan_keeping_apart(&hosts, cores, period_us, &held_playing, &groups) {
             for ((&(i, id), h), cpu) in ids.iter().zip(&hosts).zip(next) {
                 if h.cpu != cpu && m.move_to(id, cpu) {
                     if let Some(t) = self.moved.get_mut(i) {
@@ -190,8 +214,18 @@ impl Balancer {
             }
         };
         self.light_ticks = ticks;
-        let tight = busy_pct >= engine::balance::LIGHT_TIGHT_PCT;
-        if busy_pct < engine::balance::LIGHT_ROOM_PCT {
+        // Also look at the busiest per-block sum of hosts on the engine's core (plus the engine's
+        // own load): a 1-second transition burst can overflow a block while the 3 s average stays
+        // below LIGHT_TIGHT_PCT.
+        let core_block_pct = if period_us > 0 {
+            let core_us = st.core_us.get(light.0).map_or(0, |x| x.load(Ordering::Relaxed));
+            (core_us as u64 * 100 / period_us as u64) as u32
+        } else {
+            0
+        };
+        let effective_busy = busy_pct.max(core_block_pct);
+        let tight = effective_busy >= engine::balance::LIGHT_TIGHT_PCT;
+        if effective_busy < engine::balance::LIGHT_ROOM_PCT {
             self.room_since.get_or_insert(now);
         } else {
             self.room_since = None;
@@ -202,10 +236,10 @@ impl Balancer {
             return;
         }
         let held = if tight { &held } else { &held_playing };
-        if let Some((k, cpu)) = engine::balance::light_move(&hosts, held, busy_pct, period_us, light.0, light.1) {
+        if let Some((k, cpu)) = engine::balance::light_move(&hosts, held, effective_busy, period_us, light.0, light.1) {
             let (i, id) = ids[k];
             if m.move_to(id, cpu) {
-                eprintln!("lived: light host on slot {i} to core {cpu} (core {} {busy_pct}% busy)", light.0);
+                eprintln!("lived: light host on slot {i} to core {cpu} (core {} {effective_busy}% busy, avg {busy_pct}%, block {core_block_pct}%)", light.0);
                 if let Some(t) = self.moved.get_mut(i) {
                     *t = Some(now);
                 }

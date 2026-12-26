@@ -258,6 +258,21 @@ impl Engine {
         }
     }
 
+    /// Atomically moves slot `i`'s send (both current value and target) from `from` to `to`, with
+    /// no ramp dip or cross-bus splash. Used on the same block as `set_slot_input` when a ringing
+    /// sound's rack or FX unit moves to a tail bus. No allocation.
+    pub fn move_slot_send(&mut self, i: usize, from: usize, to: usize) {
+        if from == to || from >= BUSES || to >= BUSES {
+            return;
+        }
+        if let Some(s) = self.slots.get_mut(i) {
+            s.send[to] += s.send[from];
+            s.send[from] = 0.0;
+            s.send_target[to] += s.send_target[from];
+            s.send_target[from] = 0.0;
+        }
+    }
+
     /// Makes the `i`th slot an FX host that takes `bus` as its audio in (None: an instrument,
     /// no audio in). Its job for a period carries what was sent to the bus that period, so it
     /// plays one period after the sound it processes. No allocation.
@@ -350,7 +365,14 @@ impl Engine {
                 s.last_ready = ready;
                 if running && !ready {
                     s.missed += 1;
-                    if s.last_real_peak > HEARD {
+                    // A slot whose gain and sends (current and target) are all zero cannot reach
+                    // the mix or any bus, so a miss while muted (e.g. a recycled spare during
+                    // SetState) is never heard.
+                    let audible = s.gain > 0.0
+                        || s.gain_target > 0.0
+                        || s.send.iter().any(|&g| g > 0.0)
+                        || s.send_target.iter().any(|&g| g > 0.0);
+                    if audible && s.last_real_peak > HEARD {
                         s.missed_heard += 1;
                     }
                 }
@@ -359,7 +381,16 @@ impl Engine {
                 s.mix_r.fill(0.0);
                 s.concealer.apply(got, &mut s.mix_l, &mut s.mix_r);
                 let mut peak = 0.0f32;
+                let mut send_peak = 0.0f32;
                 let mut pre_peak = 0.0f32;
+                // A slot that produced silence last block cannot click if its gain, trim and sends
+                // snap to their targets before the first sample of this block: newly entered songs
+                // and swapped-in spare racks start at full level instead of fading in over 50 ms.
+                if s.pre_peak == 0.0 {
+                    s.gain = s.gain_target;
+                    s.trim = s.trim_target;
+                    s.send = s.send_target;
+                }
                 let step = 1.0 / volume::RAMP_FRAMES as f32;
                 for i in 0..n {
                     let d = s.gain_target - s.gain;
@@ -383,8 +414,11 @@ impl Engine {
                         let d = s.send_target[u] - s.send[u];
                         s.send[u] = if d.abs() <= step { s.send_target[u] } else { s.send[u] + step.copysign(d) };
                         if s.send[u] != 0.0 {
-                            self.bus[u][0][i] += dry_l * s.send[u];
-                            self.bus[u][1][i] += dry_r * s.send[u];
+                            let sl = dry_l * s.send[u];
+                            let sr = dry_r * s.send[u];
+                            self.bus[u][0][i] += sl;
+                            self.bus[u][1][i] += sr;
+                            send_peak = send_peak.max(sl.abs()).max(sr.abs());
                         }
                     }
                     peak = peak.max(s.mix_l[i].abs()).max(s.mix_r[i].abs());
@@ -392,7 +426,9 @@ impl Engine {
                 s.peak = peak;
                 s.pre_peak = pre_peak;
                 if ready {
-                    s.last_real_peak = peak;
+                    // Include bus sends so racks_only instruments (gain 0, send > 0) also report
+                    // real heard misses when they stall.
+                    s.last_real_peak = peak.max(send_peak);
                 }
             }
         }

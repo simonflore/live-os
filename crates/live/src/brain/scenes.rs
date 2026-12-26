@@ -44,18 +44,40 @@ impl Brain {
     }
 
     /// The scene button or pedal: scene I and II in turn. A step without a scene II gets one,
-    /// a copy of scene I, so the player mutes on II what should differ.
+    /// a copy of scene I, so the player mutes on II what should differ. Layers that become muted on
+    /// the new scene while notes are held or sounding keep their audio routing until released and
+    /// quiet (`scene_ringing`), while `keyed` stops sending new notes to them.
     pub(super) fn toggle_scene(&mut self, h: &mut dyn Hosts, o: &mut dyn Out) {
         if !self.scenes {
             return;
         }
-        if !self.on_ii() {
+        let was_ii = self.on_ii();
+        if !was_ii {
             if !self.ensure_scene_ii() {
                 return;
             }
             self.scene_ii = true;
         } else {
             self.scene_ii = false;
+        }
+        let now_ii = self.on_ii();
+        let now = Instant::now();
+        let mut ring = self.scene_ringing;
+        let mut touched = Vec::new();
+        if let Some((ls, slots)) = self.cur_layers() {
+            for (l, &s) in ls.iter().zip(slots).filter(|(l, &s)| s < 64 && !l.is_midi_out()) {
+                let bit = 1u64 << s;
+                if !l.muted(was_ii) && l.muted(now_ii) && (self.keys_held & bit != 0 || self.sounding(s, now)) {
+                    ring |= bit;
+                    touched.push(s);
+                } else if !l.muted(now_ii) {
+                    ring &= !bit;
+                }
+            }
+        }
+        self.scene_ringing = ring;
+        for s in touched {
+            self.heard_at.insert(s, now);
         }
         self.message = format!("Scene {}", if self.scene_ii { "II" } else { "I" });
         self.apply(h, o);
@@ -73,6 +95,7 @@ impl Brain {
             l.mute_ii = false;
         }
         self.scene_ii = false;
+        self.scene_ringing = 0;
         self.edited();
         self.message = "Scene II removed".into();
         self.apply(h, o);

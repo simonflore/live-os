@@ -295,3 +295,27 @@ fn install_from_the_stock_app_puts_the_previous_version_back_when_the_installer_
     assert_eq!(read(&u.run.join("systemctl.log")), "");
     u.player_data_kept();
 }
+
+/// First setup (crates/ui/src/welcome.rs) comes up after a fresh install only: install.sh looks
+/// before it copies anything, and an update or a reinstall over kept sounds leaves it away.
+#[test]
+fn only_a_fresh_install_asks_for_first_setup() {
+    let install = read(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/release/install.sh"));
+    let from = install.find("fresh=1\n").expect("install.sh looks whether it is fresh");
+    let to = from + install[from..].find("done\n").unwrap() + "done\n".len();
+    assert!(from < install.find("mkdir -p \"$LIVE/bin\"").unwrap(), "before anything is made");
+    let write_line = install.lines().find(|l| l.contains("welcome.json\"")).expect("install.sh writes welcome.json");
+    let script = format!("set -eu\nROOT=\"$1\"\nLIVE=\"$ROOT/live\"\n{}{write_line}\n", &install[from..to]);
+    let d = std::env::temp_dir().join(format!("live-fresh-{}", std::process::id()));
+    for (name, kept, want) in [("fresh", None, true), ("update", Some("live/live.conf"), false), ("kept", Some("library/steps/a.json"), false), ("set", Some("setlist.json"), false)] {
+        let root = d.join(name);
+        std::fs::create_dir_all(root.join("live")).unwrap();
+        if let Some(f) = kept {
+            write(&root.join(f), "x");
+        }
+        let out = Command::new("sh").args(["-c", &script, "sh"]).arg(&root).output().unwrap();
+        assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(read(&root.join("live/welcome.json")).trim(), if want { "{\"state\":\"new\"}" } else { "" }, "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}

@@ -379,6 +379,68 @@ fn a_slot_sends_to_a_bus_that_an_fx_host_takes_as_audio_in() {
 }
 
 #[test]
+fn move_slot_send_transfers_bus_without_dip_or_splash() {
+    let (sa, mut ha, _ra) = slot(HostState::Running);
+    let (sold, mut hold, _rold) = slot(HostState::Running);
+    let (snew, mut hnew, _rnew) = slot(HostState::Running);
+    let mut e = unity();
+    e.attach(SlotId(0), sa);
+    e.attach(SlotId(1), sold); // old rack on bus 2 -> moves to tail bus 10
+    e.attach(SlotId(2), snew); // spare rack takes bus 2
+    e.set_slot_gain(0, 0.0);
+    e.set_slot_send(0, 2, 1.0);
+    e.set_slot_input(1, Some(2));
+    e.set_slot_gain(2, 0.0);
+    // Prime steady state: slot 0 sends 1.0 to bus 2, old rack reads bus 2.
+    let mut ev = Vec::new();
+    let (mut il, mut ir) = (vec![0.0f32; BLOCK], vec![0.0f32; BLOCK]);
+    for _ in 0..4 {
+        render(&mut e);
+        host_runs(&mut ha, 0.5);
+        let (k, _) = hold.next_job_with_input(&mut ev, &mut il, &mut ir);
+        hold.publish(k, &il, &ir, 1);
+        host_runs(&mut hnew, 0.0);
+    }
+    // Atomic rack swap on the same block: old rack moves to bus 10, new rack takes bus 2,
+    // and slot 0's send transfers from bus 2 -> bus 10 with zero dip and zero splash.
+    e.set_slot_input(1, Some(10));
+    e.set_slot_input(2, Some(2));
+    e.set_slot_gain(2, 1.0);
+    e.move_slot_send(0, 2, 10);
+    e.set_slot_send(0, 2, 0.0);
+    e.set_slot_send(0, 10, 1.0);
+    render(&mut e);
+    let (_, f_old) = hold.next_job_with_input(&mut ev, &mut il, &mut ir);
+    assert_eq!(f_old, BLOCK);
+    assert!(il.iter().all(|&x| (x - 0.5).abs() < 1e-6), "old rack must see zero dip: {il:?}");
+    let (_, f_new) = hnew.next_job_with_input(&mut ev, &mut il, &mut ir);
+    assert_eq!(f_new, BLOCK);
+    assert!(il.iter().all(|&x| x == 0.0), "new rack must see zero splash from old sound: {il:?}");
+}
+
+#[test]
+fn silent_slot_snaps_gain_and_sends_without_50ms_fade_in() {
+    let (sa, mut ha, _ra) = slot(HostState::Running);
+    let mut e = unity();
+    e.attach(SlotId(0), sa);
+    // Slot sits muted and silent (preloaded ahead, muted by quiet_idle).
+    e.set_slot_gain(0, 0.0);
+    render(&mut e);
+    host_runs(&mut ha, 0.0);
+    render(&mut e);
+    // Unmuted on entry, and its first note starts on the next block: full level from sample 0.
+    e.set_slot_gain(0, 1.0);
+    host_runs(&mut ha, 0.5);
+    let (l, _) = render(&mut e);
+    assert!((l[0] - 0.5).abs() < 1e-6, "no 50 ms fade-in on first note: {}", l[0]);
+    // Once sounding, a subsequent gain change still ramps smoothly without a jump.
+    e.set_slot_gain(0, 0.0);
+    host_runs(&mut ha, 0.5);
+    let (l2, _) = render(&mut e);
+    assert!(l2[0] > 0.49 && l2[BLOCK - 1] < l2[0], "sounding slot still ramps: {} -> {}", l2[0], l2[BLOCK - 1]);
+}
+
+#[test]
 fn a_trim_scales_a_slot_before_its_level_and_its_sends() {
     let (sa, mut ha, _ra) = slot(HostState::Running);
     let (sb, mut hb, _rb) = slot(HostState::Running);
@@ -515,4 +577,45 @@ fn a_miss_is_heard_only_when_the_slot_was_sounding() {
     render(&mut e); // job 2... collects the latest: sounding again
     render(&mut e); // job 4 not published: a miss while sounding
     assert_eq!((e.missed(0), e.missed_heard(0)), (2, 1));
+}
+
+#[test]
+fn a_miss_on_a_silenced_slot_is_not_heard_and_a_racks_only_send_is_heard() {
+    let (s, mut h, _r) = slot(HostState::Running);
+    let mut e = unity();
+    e.attach(SlotId(0), s);
+    render(&mut e); // posts 0
+    host_runs(&mut h, 0.5);
+    render(&mut e); // plays 0 at gain 1.0 -> last_real_peak = 0.5
+    // Mute the slot (gain 0, sends 0) and let the gain ramp down to silence; even if a miss
+    // arrives before another ready block clears last_real_peak, gain == 0 cannot be heard.
+    e.set_slot_gain(0, 0.0);
+    for _ in 0..40 {
+        host_runs(&mut h, 0.0);
+        render(&mut e);
+    }
+    // Now force a sounding block at gain 1.0, then snap gain to 0 via silence and miss immediately.
+    e.set_slot_gain(0, 1.0);
+    host_runs(&mut h, 0.5);
+    render(&mut e); // plays sounding block (last_real_peak = 0.5)
+    // Simulate a racks_only slot: gain 0.0, send to bus 2 = 1.0 -> sounding via bus 2!
+    e.set_slot_gain(0, 0.0);
+    e.set_slot_send(0, 2, 1.0);
+    for _ in 0..40 {
+        host_runs(&mut h, 0.5);
+        render(&mut e);
+    }
+    let heard_before = e.missed_heard(0);
+    render(&mut e); // miss while sounding ONLY through send bus 2 (racks_only)
+    assert_eq!(e.missed_heard(0), heard_before + 1, "racks_only slot miss must count as heard");
+
+    // Now silence both gain and send (like end_rack_tail muting a spare) and settle to 0.
+    e.set_slot_send(0, 2, 0.0);
+    for _ in 0..40 {
+        host_runs(&mut h, 0.5);
+        render(&mut e);
+    }
+    let heard_muted = e.missed_heard(0);
+    render(&mut e); // miss while muted (gain 0, all sends 0)
+    assert_eq!(e.missed_heard(0), heard_muted, "fully muted slot miss must not count as heard");
 }

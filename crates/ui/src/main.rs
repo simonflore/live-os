@@ -425,7 +425,11 @@ fn plugins_dir() -> PathBuf {
 
 fn show_store(app: &ui::App) {
     THUMBS.with(|t| STORE.with(|st| ui::apply_store(app, &st.borrow(), &t.borrow())));
-    fetch_thumbs(app);
+    // The cards' pictures only while they are up: First setup installs with Get plugins closed.
+    if app.get_store_open() {
+        fetch_thumbs(app);
+    }
+    show_welcome(app);
 }
 
 /// Where catalog screenshots are kept between runs: beside the plugins, out of their list.
@@ -686,6 +690,7 @@ thread_local! {
 
 fn show_sounds(app: &ui::App) {
     SOUNDS.with(|st| ui::apply_sounds(app, &st.borrow()));
+    show_welcome(app);
 }
 
 /// Free bytes where the library is (or would be: its nearest folder that is there).
@@ -932,6 +937,127 @@ fn sounds_stop(app: &ui::App) {
         to_engine(&rig::proto::Cmd::Samples { op: rig::samples::SampleOp::Stop });
     }
     show_sounds(app);
+}
+
+// ---------------------------------------------------------------- first setup
+// The window of a fresh install (src/welcome.rs): packs put in the queues of Get plugins and Get
+// sounds, which call `show_welcome` after every change. UI thread state.
+
+thread_local! {
+    static WELCOME: RefCell<ui::welcome::Welcome> = RefCell::new(Default::default());
+}
+
+fn show_welcome(app: &ui::App) {
+    let finished = WELCOME.with(|w| STORE.with(|st| SOUNDS.with(|so| {
+        let (w, st, so) = (w.borrow(), st.borrow(), so.borrow());
+        if app.get_welcome_open() {
+            ui::apply_welcome(app, &w.view(&st, &so));
+        }
+        w.finished(&st, &so)
+    })));
+    if finished {
+        welcome_answered();
+        // Closed meanwhile: opened again it starts from what is here. Open: the result stays.
+        if !app.get_welcome_open() {
+            WELCOME.with(|w| w.borrow_mut().started = false);
+        }
+    }
+}
+
+/// Not shown at a start any more. Written once: `show_welcome` comes here often.
+fn welcome_answered() {
+    let root = common::reports::root();
+    if ui::welcome::pending(&root).is_some() {
+        if let Err(e) = ui::welcome::mark_done(&root) {
+            eprintln!("mpc-ui: first setup's answer not kept: {e}");
+        }
+    }
+}
+
+fn open_welcome(app: &ui::App) {
+    app.set_welcome_open(true);
+    WELCOME.with(|w| STORE.with(|st| SOUNDS.with(|so| {
+        let mut w = w.borrow_mut();
+        // An earlier run that ended: pick again.
+        if w.finished(&st.borrow(), &so.borrow()) {
+            w.started = false;
+        }
+    })));
+    let dir = plugins_dir();
+    STORE.with(|st| {
+        let mut st = st.borrow_mut();
+        st.refresh_installed(&dir);
+        st.free = free_bytes(&dir);
+    });
+    SOUNDS.with(|st| sounds_refresh(&mut st.borrow_mut()));
+    ensure_catalog(app);
+    ensure_sound_catalog(app);
+    show_welcome(app);
+}
+
+/// Install (or Try again): what the picked packs miss goes in the two queues.
+fn welcome_install(app: &ui::App) {
+    let missing = WELCOME.with(|w| STORE.with(|st| SOUNDS.with(|so| {
+        let mut w = w.borrow_mut();
+        w.started = true;
+        if let Err(e) = ui::welcome::mark_started(&common::reports::root(), &w) {
+            eprintln!("mpc-ui: first setup not kept: {e}");
+        }
+        w.missing(&st.borrow(), &so.borrow())
+    })));
+    // All in the queues before the first starts, so none of it looks finished halfway.
+    let plugin = STORE.with(|st| st.borrow_mut().get_all(missing.plugins));
+    let kit = SOUNDS.with(|so| so.borrow_mut().get_all(missing.kits));
+    if let Some(id) = plugin {
+        if let Err(e) = store_get(app, &id) {
+            STORE.with(|st| st.borrow_mut().status = e);
+        }
+    }
+    if let Some(id) = kit {
+        sounds_get(app, &id);
+    }
+    show_welcome(app);
+}
+
+/// Stop: the plugin and the kit coming now finish, what waits of the packs does not start.
+fn welcome_stop(app: &ui::App) {
+    let missing = WELCOME.with(|w| STORE.with(|st| SOUNDS.with(|so| {
+        let mut w = w.borrow_mut();
+        w.started = false;
+        w.missing(&st.borrow(), &so.borrow())
+    })));
+    STORE.with(|st| st.borrow_mut().queue.retain(|q| !missing.plugins.contains(q)));
+    SOUNDS.with(|so| so.borrow_mut().queue.retain(|q| !missing.kits.contains(q)));
+    show_store(app);
+    show_sounds(app);
+}
+
+fn welcome_hooks(app: &ui::App) {
+    let on = |f: fn(&ui::App)| {
+        let weak = app.as_weak();
+        move || {
+            if let Some(a) = weak.upgrade() {
+                f(&a);
+            }
+        }
+    };
+    app.on_welcome_show(on(open_welcome));
+    app.on_welcome_again(on(open_welcome));
+    app.on_welcome_install(on(welcome_install));
+    app.on_welcome_stop(on(welcome_stop));
+    app.on_welcome_answered(welcome_answered);
+    let weak = app.as_weak();
+    app.on_welcome_toggle(move |i| {
+        WELCOME.with(|w| w.borrow_mut().toggle(i.max(0) as usize));
+        if let Some(a) = weak.upgrade() {
+            show_welcome(&a);
+        }
+    });
+    // The first start after a fresh install, or one that was cut short.
+    if let Some(w) = ui::welcome::pending(&common::reports::root()) {
+        WELCOME.with(|s| *s.borrow_mut() = w);
+        open_welcome(app);
+    }
 }
 
 fn api_route(path: &str) -> &str {
@@ -1400,6 +1526,7 @@ fn run(args: &[String]) -> i32 {
 
     // Wi-Fi (src/wifi.rs): connman's calls block, so each runs on a thread of its own.
     wifi_hooks(&app);
+    welcome_hooks(&app);
     // Crash reports and feedback (src/reporting.rs): a low-priority thread sends what waits.
     reporting_hooks(&app);
     // Over-the-air updates (src/updates.rs): a low-priority thread checks and downloads.
@@ -1432,9 +1559,14 @@ fn run(args: &[String]) -> i32 {
     app.on_load_preset(|tab, name| {
         to_engine(&rig::proto::Cmd::LoadPreset { kind: ui::presets::kind_of(tab).into(), name: name.to_string() });
     });
-    app.on_try_presets(|tab, letter, name| {
+    app.on_try_presets(|tab, source, letter, name| {
         let opt = |x: &str| (!x.is_empty()).then(|| x.to_string());
-        to_engine(&rig::proto::Cmd::TryPresets { kind: ui::presets::kind_of(tab).into(), from: opt(&name), letter: opt(&letter) });
+        to_engine(&rig::proto::Cmd::TryPresets {
+            kind: ui::presets::kind_of(tab).into(),
+            from: opt(&name),
+            letter: opt(&letter),
+            source: opt(&source),
+        });
     });
     app.on_save_preset(|tab, name| {
         to_engine(&rig::proto::Cmd::SavePreset { kind: ui::presets::kind_of(tab).into(), name: Some(name.trim().to_string()) });
@@ -1448,6 +1580,22 @@ fn run(args: &[String]) -> i32 {
             let Some(app) = weak.upgrade() else { return };
             let lib = STAGE.with(|c| c.borrow().as_ref().and_then(|s| s.sound.as_ref()).and_then(|v| v.library.clone())).unwrap_or_default();
             ui::apply_presets(&app, &lib);
+            // Bind the hardware wheel so the very first click inside My presets starts auditioning
+            // the active tab/source/letter (once auditioning begins, `trying` owns the wheel).
+            if app.get_bank_open() {
+                let opt = |x: String| (!x.is_empty()).then_some(x);
+                let cmd = rig::proto::Cmd::TryPresets {
+                    kind: ui::presets::kind_of(app.get_bank_tab()).into(),
+                    from: None,
+                    letter: opt(app.get_bank_letter().to_string()),
+                    source: opt(app.get_bank_source().to_string()),
+                };
+                if let Ok(run) = serde_json::to_string(&cmd) {
+                    to_engine(&rig::proto::Cmd::Wheel { run, step: 1.0 });
+                }
+            } else {
+                to_engine(&rig::proto::Cmd::Wheel { run: String::new(), step: 0.0 });
+            }
         });
     }
     app.on_panel_set(|param, value| {

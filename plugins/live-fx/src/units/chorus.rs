@@ -112,6 +112,8 @@ pub struct Chorus {
     rate: f32,
     line: [Line; 2],
     lp: [OnePole; 2],
+    /// High-pass on the wet chorus voice (120 Hz) so bass stays punchy and avoids +3 dB low swell.
+    hp: [OnePole; 2],
     lfo: Lfo,
     dry: Smooth,
     wet: Smooth,
@@ -121,11 +123,15 @@ impl Chorus {
     pub fn new(c: &mut Carve, rate: f32, analog: bool) -> Chorus {
         let n = (0.04 * rate) as usize + 8;
         let mut lp = [OnePole::default(); 2];
+        let mut hp = [OnePole::default(); 2];
         for f in &mut lp {
             f.set(rate, if analog { 5000.0 } else { 14_000.0 });
         }
+        for f in &mut hp {
+            f.set(rate, 120.0);
+        }
         let (dry, wet) = mixers(rate);
-        Chorus { analog, rate, line: [c.line(n), c.line(n)], lp, lfo: Lfo::default(), dry, wet }
+        Chorus { analog, rate, line: [c.line(n), c.line(n)], lp, hp, lfo: Lfo::default(), dry, wet }
     }
 
     /// Knobs: rate, depth, mix.
@@ -148,6 +154,7 @@ impl Chorus {
                     let d2 = (11.0 + depth_ms * (0.5 + 0.5 * self.lfo.sin(off + 0.33))) * ms;
                     0.7 * (self.line[s].tap_cubic(pool, d1) + self.line[s].tap_cubic(pool, d2))
                 };
+                let y = self.hp[s].hp(y);
                 *x = *x * dg + y * wg;
             }
         }

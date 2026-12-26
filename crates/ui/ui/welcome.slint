@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Gigmeister
+// First setup (src/welcome.rs): the window of a fresh install. Four steps along the top (Wi-Fi,
+// pick, install, play), four packs to pick as keys, and one line and one lit key at the bottom
+// that say what is next. Closed, the installs go on. Ours (2026-12-22).
+
+import { Pointer, Palette, Label, Mono, Key, Lamp, Type, Shape } from "theme.slint";
+import { Icon } from "icons.slint";
+import { Button } from "widgets.slint";
+
+export struct PackItem {
+    name: string,
+    what: string,
+    detail: string,
+    on: bool,
+    here: bool,
+    progress: float,
+}
+
+export component WelcomeSheet inherits Rectangle {
+    in property <[PackItem]> packs;
+    // 0 looking, 1 offline, 2 pick, 3 installing, 4 done (welcome::Phase)
+    in property <int> phase;
+    in property <string> status;
+    in property <string> install-label: "Install";
+    in property <bool> can-install;
+    in property <int> failed;
+    in property <string> wifi-name;
+    callback toggle(int);
+    callback install();
+    callback stop();
+    callback wifi();
+    callback again();
+    // Close: with the setup answered (true), or only out of the way while it installs.
+    callback close(bool);
+    callback presets();
+    background: Palette.bg;
+    TouchArea { mouse-cursor: Pointer.shown ? MouseCursor.default : MouseCursor.none; }
+    Label { x: 24px; y: 18px; text: "FIRST SETUP"; color: Palette.edit; }
+    Text {
+        x: 24px;
+        y: 38px;
+        width: 1000px;
+        text: root.phase == 4 ? (root.failed == 0 ? "Ready to play" : "Not everything came") : root.phase == 3 ? "Installing. You can play meanwhile." : "Welcome to Live OS";
+        font-family: Type.face;
+        font-size: Type.sz(36px);
+        font-weight: 800;
+        color: Palette.text;
+        overflow: elide;
+    }
+    Text {
+        x: 24px;
+        y: 88px;
+        width: 1232px;
+        text: root.phase == 4 && root.failed == 0
+            ? "Try the factory presets, or start with a song of your own. More is in Get plugins and Get sounds."
+            : "Live Synth, Live Sampler, Basic Keys and 50 factory presets are here. These free packs add the rest of a stage keyboard.";
+        font-family: Type.face;
+        font-size: Type.body;
+        color: Palette.text2;
+        overflow: elide;
+    }
+    // The steps: done ones green, the one now amber.
+    for t[i] in [root.wifi-name != "" ? "WI-FI  ·  " + root.wifi-name : "WI-FI", "PICK", "INSTALL", "PLAY"]: Rectangle {
+        // Something did not come: still at Install.
+        property <int> now: root.phase <= 1 ? 0 : (root.phase == 4 && root.failed > 0) ? 2 : root.phase - 1;
+        x: 24px + i * 311px;
+        y: 130px;
+        width: 299px;
+        height: 30px;
+        Lamp { width: parent.width; y: 0; on: i <= parent.now; tone: i < parent.now || (root.phase == 4 && root.failed == 0) ? Palette.green : Palette.amber; }
+        Label {
+            y: 10px;
+            width: parent.width;
+            text: (i + 1) + "  " + t;
+            color: i == parent.now ? Palette.text : Palette.label;
+            overflow: elide;
+        }
+    }
+    if root.phase <= 1: Rectangle {
+        x: 24px;
+        y: 184px;
+        width: 1232px;
+        height: 366px;
+        border-radius: Shape.key;
+        background: Palette.card;
+        border-width: 1px;
+        border-color: Palette.border;
+        Icon { x: (parent.width - 72px) / 2; y: 60px; width: 72px; height: 72px; name: "wifi"; tint: root.phase == 0 ? Palette.amber : Palette.muted; }
+        Text {
+            y: 156px;
+            width: parent.width;
+            horizontal-alignment: center;
+            text: root.phase == 0 ? "One moment…" : (root.wifi-name != "" ? "No internet on " + root.wifi-name : "Not on Wi-Fi yet");
+            font-family: Type.face;
+            font-size: Type.big;
+            font-weight: 700;
+            color: Palette.text;
+            overflow: elide;
+        }
+        if root.phase == 1: Button {
+            x: parent.width / 2 - 296px;
+            y: 230px;
+            width: 288px;
+            height: 80px;
+            size: 22;
+            label: "Join Wi-Fi";
+            active: true;
+            accent: Palette.edit;
+            clicked => { root.wifi(); }
+        }
+        if root.phase == 1: Button {
+            x: parent.width / 2 + 8px;
+            y: 230px;
+            width: 288px;
+            height: 80px;
+            size: 22;
+            label: "Try again";
+            clicked => { root.again(); }
+        }
+    }
+    if root.phase >= 2: Rectangle {
+        x: 24px;
+        y: 184px;
+        width: 1232px;
+        height: 366px;
+        for p[i] in root.packs: Key {
+            x: mod(i, 2) * 622px;
+            y: floor(i / 2) * 189px;
+            width: 610px;
+            height: 177px;
+            lamp: true;
+            // Picked is cyan; here is green.
+            on: p.here || p.on;
+            tone: p.here ? Palette.green : Palette.edit;
+            enabled: root.phase == 2 && !p.here;
+            clicked => { root.toggle(i); }
+            Text {
+                x: 20px;
+                y: 18px;
+                width: parent.width - 84px;
+                text: p.name;
+                font-family: Type.face;
+                font-size: Type.big;
+                font-weight: 700;
+                color: p.on || p.here ? Palette.text : Palette.text2;
+                overflow: elide;
+            }
+            Rectangle {
+                x: parent.width - 52px;
+                y: 20px;
+                width: 32px;
+                height: 32px;
+                border-radius: Shape.key;
+                border-width: 2px;
+                border-color: p.here ? Palette.green : (p.on ? Palette.edit : Palette.button-border);
+                if p.here || p.on: Icon { x: 5px; y: 5px; width: 22px; height: 22px; name: "check"; tint: p.here ? Palette.green : Palette.edit; }
+            }
+            Text {
+                x: 20px;
+                y: 60px;
+                width: parent.width - 40px;
+                height: 66px;
+                wrap: word-wrap;
+                text: p.what;
+                font-family: Type.face;
+                font-size: Type.body;
+                color: Palette.text2;
+                overflow: elide;
+            }
+            Mono {
+                x: 20px;
+                y: parent.height - 40px;
+                width: parent.width - 40px;
+                text: p.detail;
+                font-size: Type.sz(16px);
+                color: p.here ? Palette.green : (p.on ? Palette.text : Palette.muted);
+                overflow: elide;
+            }
+            if root.phase == 3 && p.on && !p.here: Rectangle {
+                x: 20px;
+                y: parent.height - 12px;
+                width: parent.width - 40px;
+                height: 4px;
+                background: Palette.well;
+                Rectangle { x: 0; width: parent.width * max(0.02, min(1, p.progress)); height: parent.height; background: Palette.amber; }
+            }
+        }
+    }
+    // The bottom: a way out at the left, how it stands, and what is next at the right.
+    Button {
+        x: 24px;
+        y: 568px;
+        width: 232px;
+        height: 80px;
+        size: 20;
+        label: root.phase == 3 ? "Close and play" : root.phase == 4 ? "Start playing" : "Not now";
+        clicked => { root.close(root.phase != 3); }
+    }
+    Text {
+        x: 276px;
+        y: 568px;
+        width: 632px;
+        height: 80px;
+        wrap: word-wrap;
+        vertical-alignment: center;
+        text: root.phase == 2 && root.can-install ? root.status + ". Settings › System opens this again." : root.status;
+        font-family: Type.face;
+        font-size: Type.body;
+        color: Palette.text2;
+        overflow: elide;
+    }
+    if root.phase >= 2: Button {
+        x: 928px;
+        y: 568px;
+        width: 328px;
+        height: 80px;
+        size: 22;
+        enabled: root.phase != 2 || root.can-install;
+        active: root.phase == 4 || root.can-install;
+        accent: Palette.green;
+        label: root.phase == 3 ? "Stop" : root.phase == 4 ? (root.failed > 0 ? "Try again" : "Hear the presets") : root.install-label;
+        clicked => {
+            if (root.phase == 3) {
+                root.stop();
+            } else if (root.phase == 4 && root.failed == 0) {
+                root.presets();
+            } else {
+                root.install();
+            }
+        }
+    }
+}

@@ -68,6 +68,8 @@ pub struct Reverb {
     early: [usize; 6],
     springs: Option<[Spring; 2]>,
     spring_fb: [f32; 2],
+    /// Input high-pass (140 Hz) on the FDN tank so sub-bass piano/synth energy doesn't muddy PA subs.
+    in_hp: OnePole,
     dry: Smooth,
     wet: Smooth,
     pre_s: Smooth,
@@ -94,13 +96,15 @@ impl Reverb {
         }
         let early = std::array::from_fn(|i| ms(EARLY_MS[i] * size.max(0.3)) as usize);
         let springs = room.spring.map(|m| [Spring::new(c, rate, m), Spring::new(c, rate, m * 1.13)]);
+        let mut in_hp = OnePole::default();
+        in_hp.set(rate, 140.0);
         let mut dry = Smooth::new(1.0);
         let mut wet = Smooth::new(0.0);
         let mut pre_s = Smooth::new(ms(room.pre));
         for s in [&mut dry, &mut wet, &mut pre_s] {
             s.set_time(rate, 30.0);
         }
-        Reverb { room, rate, pre, diff, diff_len, lines, len, damp: [OnePole::default(); N], gain: [0.0; N], lfo: [Lfo { phase: 0.0 }, Lfo { phase: 0.5 }], wobble, early, springs, spring_fb: [0.0; 2], dry, wet, pre_s }
+        Reverb { room, rate, pre, diff, diff_len, lines, len, damp: [OnePole::default(); N], gain: [0.0; N], lfo: [Lfo { phase: 0.0 }, Lfo { phase: 0.5 }], wobble, early, springs, spring_fb: [0.0; 2], in_hp, dry, wet, pre_s }
     }
 
     /// Knobs: decay, tone, pre-delay, mix.
@@ -129,6 +133,8 @@ impl Reverb {
                 let a = sp[0].process(pool, m, self.spring_fb[0]);
                 let b = sp[1].process(pool, m, self.spring_fb[1]);
                 m = 0.5 * (a + b);
+            } else {
+                m = self.in_hp.hp(m);
             }
             self.pre.push(pool, m);
             let pre = self.pre_s.next(pre_target).max(1.0);

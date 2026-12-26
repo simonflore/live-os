@@ -138,6 +138,11 @@ the MPC app keeps running. What happened is in `Launchers/live-os/last-start.log
 
 ## Your instruments
 
+After a first install Live OS opens **First setup**: join Wi-Fi if the MPC isn't on it yet, leave out the packs
+you don't want, and press **Install**. It gets free pianos, an organ, synths, effects and the samples the
+factory presets play, about 1.2 GB in all, and you can play meanwhile. **Not now** skips it;
+**Settings > System > FIRST SETUP** opens it again.
+
 Live OS plays the plugins in the MPC's *VST2 Plugins* folder, the same ones the MPC app uses. More are in
 **Get plugins** inside Live OS (it needs Wi-Fi).
 

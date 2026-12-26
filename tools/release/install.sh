@@ -29,6 +29,12 @@ case "$model" in
        echo "See docs/OTHER-MODELS.md." ;;
 esac
 
+# A fresh install (no Live OS before it, nothing kept by an uninstall): First setup comes up at the first
+# start (crates/ui/src/welcome.rs). Known before anything is copied, written at the end.
+fresh=1
+for f in "$LIVE/live.conf" "$ROOT/library" "$ROOT/setlist.json"; do
+    [ ! -e "$f" ] || fresh=0
+done
 mkdir -p "$LIVE/bin" "$LIVE/plugins"
 # Every binary is copied first, then all are renamed into place: a copy that fails (a full
 # /storage) stops the install before any binary is replaced. One command per line: in a list
@@ -82,6 +88,18 @@ if [ -d "$HERE/Launchers/live-os" ]; then
 fi
 # live.conf: the example the first time; an edited one stays.
 [ -f "$LIVE/live.conf" ] || cp "$LIVE/live.conf.example" "$LIVE/live.conf"
+# Factory sound and step presets: copied only where a preset of that name is not already in the
+# player's library, so edits made on the MPC stay.
+for kind in sounds steps; do
+    if [ -d "$HERE/library/$kind" ]; then
+        mkdir -p "$ROOT/library/$kind"
+        for f in "$HERE/library/$kind"/*.json; do
+            [ -f "$f" ] || continue
+            dst="$ROOT/library/$kind/$(basename "$f")"
+            [ -e "$dst" ] || cp "$f" "$dst"
+        done
+    fi
+done
 # Basic Keys, Live Synth and Live Sampler as instruments to pick, and Live FX as the FX rack (rig::devices::DEFAULT_RACK), next to
 # the plugins installed for the stock app.
 if [ "$add_plugin" = 1 ]; then
@@ -91,6 +109,7 @@ if [ "$add_plugin" = 1 ]; then
         [ ! -d "$HERE/plugins/$p" ] || install_dir "$HERE/plugins/$p" "/storage/VST2 Plugins/Live OS - VST - $p"
     done
 fi
+[ "$fresh" = 0 ] || echo '{"state":"new"}' > "$LIVE/welcome.json"
 "$LIVE/bin/superd" "$LIVE/live.conf" --check
 # Said now rather than at the first start: on an MPC OS Live OS was not tested on, it will not start.
 sh "$LIVE/stock-check.sh" "$LIVE/stock-firmware" || echo "install.sh: installed, but Live OS will not start on this MPC OS (above)." >&2
