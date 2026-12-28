@@ -1,0 +1,36 @@
+# The tester repository's guard on "Latest" (tools/release/export.sh puts this file at
+# .github/workflows/latest.yml). Every installed Live OS, the Launcher and the installer read the update
+# feed from releases/latest/download/, so the release GitHub calls Latest must be a Live OS version.
+# Publishing the "plugins" release made that one Latest instead (16 to 21 Dec 2026): installing and
+# updating stopped for everybody with "no update feed published yet". When any other release than a
+# version is published, this gives Latest back to the newest published version that has a feed.
+name: latest
+
+on:
+  release:
+    types: [published, released, edited]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: latest
+
+jobs:
+  latest:
+    if: github.event_name == 'workflow_dispatch' || !startsWith(github.event.release.tag_name, 'v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Give Latest back to the newest Live OS version
+        run: |
+          now="$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)"
+          case "$now" in v[0-9]*) echo "Latest is $now: nothing to do"; exit 0 ;; esac
+          want="$(gh api "repos/$GH_REPO/releases?per_page=100" --jq '.[] | select((.draft or .prerelease) | not) | select(any(.assets[]; .name == "update.json")) | .tag_name' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
+          [ -n "$want" ] || { echo "::error::no published version with an update feed"; exit 1; }
+          gh release edit "$want" --latest
+          echo "Latest was $now, now $want"

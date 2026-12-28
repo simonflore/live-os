@@ -17,6 +17,12 @@ say() {
     echo "$*"
 }
 : > "$LOG" 2>/dev/null
+# On a unit whose /storage is empty after a restart (a Live III) Live OS is in /data; its
+# live-start.sh then puts that drive on /storage.
+DATA_LIVE="${LIVEOS_DATA:-/data}/mpc-live-os/live"
+if [ ! -f "$LIVE/live-start.sh" ] && [ -f "$DATA_LIVE/live-start.sh" ]; then
+    LIVE="$DATA_LIVE"
+fi
 if [ ! -f "$LIVE/live-start.sh" ]; then
     say "Live OS is not installed ($LIVE/live-start.sh is missing): install it first (docs/INSTALL.md)"
     exit 1

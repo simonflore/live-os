@@ -16,7 +16,8 @@ pub struct Msg(pub [u8; 3]);
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Parsed {
     Channel(Msg),
-    /// Seen 2026-12-07: `F0 47 7F 01 5B 00 01 vv F7`, absolute 0..=127.
+    /// Seen 2026-12-07: `F0 47 7F 01 5B 00 01 vv F7`, absolute 0..=127. Reported 2026-12-21: a Live
+    /// III says 58 where the Key 37 says 01 (its SysEx device).
     Volume(u8),
 }
 
@@ -62,7 +63,7 @@ impl Parser {
             self.have = 0;
             if ended && self.sysex_len <= SYSEX_MAX {
                 let s = &self.sysex[..self.sysex_len];
-                if s.len() == VOLUME_PREFIX.len() + 1 && s[..VOLUME_PREFIX.len()] == VOLUME_PREFIX {
+                if s.len() == VOLUME_PREFIX.len() + 1 && s[..3] == VOLUME_PREFIX[..3] && matches!(s[3], 0x01 | 0x58) && s[4..VOLUME_PREFIX.len()] == VOLUME_PREFIX[4..] {
                     return Some(Parsed::Volume(s[VOLUME_PREFIX.len()]));
                 }
             }

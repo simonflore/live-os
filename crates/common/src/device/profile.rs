@@ -60,6 +60,20 @@ pub struct SurfaceMap {
     pub pad_led_prefix: &'static [u8],
     /// How many colour indices there are (the pads first, then lit buttons with a colour).
     pub pad_leds: u8,
+    /// Lights one pad has, all shown in the pad's colour: 1, or 4 on a Live III (pad n is then
+    /// colours 4(n-1) to 4n-1).
+    pub lights_per_pad: u8,
+    /// The surface puts a pad's light out by itself (when the pad is let go): the pads' colours
+    /// are then written again a few times a second.
+    pub repaint_pads: bool,
+    /// Further notes of buttons that `buttons` already lists.
+    pub also_buttons: &'static [(Button, u8)],
+    /// The button lamps the MPC app leaves lit at rest (CC, value), where it does. Empty: a lamp
+    /// shows 0, 1 or 3 as the brain says.
+    pub backlight: &'static [(u8, u8)],
+    /// CCs that are not a button's lamp although a button has that note: first and last (the
+    /// Live III's touch strip column).
+    pub not_lamps: Option<(u8, u8)>,
     pub button_led_port: Port,
     pub pad_led_port: Port,
 }
@@ -72,7 +86,7 @@ impl SurfaceMap {
 
     /// The button that sends `note`.
     pub fn button(&self, note: u8) -> Option<Button> {
-        self.buttons.iter().find(|&&(_, n)| n == note).map(|&(b, _)| b)
+        self.buttons.iter().chain(self.also_buttons).find(|&&(_, n)| n == note).map(|&(b, _)| b)
     }
 
     /// PAD n (1-based) for `note`.
@@ -188,6 +202,20 @@ impl Profile {
             } else if std::mem::replace(&mut seen[n as usize], true) {
                 say(format!("note {n} is two buttons"));
             }
+        }
+        for &(b, n) in s.also_buttons {
+            if n > 127 || std::mem::replace(&mut seen[n as usize & 127], true) {
+                say(format!("{b:?}: second note {n} is another button's too, or past 127"));
+            }
+            if s.note(b).is_none() {
+                say(format!("{b:?} has a second note but no first"));
+            }
+        }
+        if s.lights_per_pad == 0 || s.pad_leds as u16 * s.lights_per_pad as u16 > 128 {
+            say("a pad has at least one light, and every colour index is below 128".into());
+        }
+        if s.backlight.iter().any(|&(cc, v)| cc > 127 || v > 127 || s.not_lamps.is_some_and(|(a, b)| (a..=b).contains(&cc))) {
+            say("resting lamps are CCs and values below 128, outside not_lamps".into());
         }
         for b in buttons_mapped_twice(s.buttons) {
             say(format!("{b:?} is mapped twice"));

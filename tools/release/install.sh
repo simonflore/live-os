@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Gigmeister
 # Runs on the MPC, as root, from the unpacked package: copies Live OS into /storage/mpc-live-os.
-# It writes nothing outside /storage, stops nothing and starts nothing: start it afterwards with
+# It writes nothing outside /storage (on a Live III that is /data and /nvme: live/storage.sh), stops nothing and starts nothing: start it afterwards with
 #   sh /storage/mpc-live-os/live/live-start.sh
 # usage: sh install.sh [--no-plugin]   (--no-plugin: leave /storage/VST2 Plugins alone)
 set -eu
@@ -19,7 +19,7 @@ done
 
 [ "$(uname -m)" = aarch64 ] || { echo "install.sh: not an arm64 MPC ($(uname -m))" >&2; exit 1; }
 systemctl cat acvs >/dev/null 2>&1 || { echo "install.sh: no stock MPC app (acvs) here: not an MPC?" >&2; exit 1; }
-[ -d /storage ] || { echo "install.sh: no /storage" >&2; exit 1; }
+sh "$HERE/live/storage.sh" || exit 1
 model="$(tr -d '\0' < /proc/device-tree/model 2>/dev/null || echo unknown)"
 echo "unit: $model"
 case "$model" in
@@ -50,7 +50,7 @@ for b in "$HERE"/bin/*; do
     mv "$LIVE/bin/.$n.new" "$LIVE/bin/$n"
 done
 cp "$HERE"/live/live-start.sh "$HERE"/live/live-stop.sh "$HERE"/live/live-update.sh "$HERE"/live/live.conf.example "$LIVE/"
-cp "$HERE"/live/stock-check.sh "$HERE"/live/stock-firmware "$LIVE/"
+cp "$HERE"/live/storage.sh "$HERE"/live/stock-check.sh "$HERE"/live/stock-firmware "$LIVE/"
 # Where crash reports and feedback go, if the package has it (docs/reporting.md).
 [ ! -f "$HERE/live/report.dsn" ] || cp "$HERE/live/report.dsn" "$LIVE/"
 install_dir() {

@@ -499,6 +499,7 @@ fn surface_out_thread(dev: String, mut public: MidiOut, mut private: MidiOut, le
             let sent = match state.update(led, &mut bytes) {
                 Some(Port::Public) => public.send(&bytes),
                 Some(Port::Private) => private.send(&bytes),
+                Some(Port::Both) => public.send(&bytes).and_then(|()| private.send(&bytes)),
                 None => Ok(()),
             };
             if let Err(e) = sent {

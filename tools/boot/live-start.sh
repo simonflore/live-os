@@ -21,6 +21,10 @@ while [ $# -gt 0 ]; do
         *) echo "usage: live-start.sh [--net MIN]" >&2; exit 2 ;;
     esac
 done
+# On a unit whose /storage is empty after a restart (a Live III), this script was started from
+# /data/mpc-live-os/live: the internal drive goes on /storage first (storage.sh). Never where Live OS
+# is in /storage already: nothing new may keep a Key 37 from starting.
+[ -d "$LIVE/bin" ] || sh "$(dirname "$0")/storage.sh"
 if systemctl is-active -q mpc-live; then
     echo "mpc-live is already running"
     exit 0

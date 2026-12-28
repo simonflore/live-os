@@ -10,7 +10,12 @@ pub trait Remote {
     fn run(&mut self, cmd: &str, stdin: Option<&[u8]>, out: &mut dyn FnMut(&str)) -> Result<i32, String>;
 }
 
-pub const ROOT: &str = "/storage/mpc-live-os";
+/// Puts the internal drive on /storage where it is not (a Live III): run before the package is copied
+/// there. The package's own scripts carry the same file.
+pub const STORAGE: &str = include_str!("../../tools/boot/storage.sh");
+/// Sets `$L` to the installed Live OS's `live` folder: on a Live III that was restarted it is still in
+/// /data, and its scripts put the drive on /storage themselves.
+const FIND: &str = "L=/storage/mpc-live-os/live; [ -d \"$L\" ] || [ ! -d /data/mpc-live-os/live ] || L=/data/mpc-live-os/live";
 /// Where the package is copied to, and unpacked beside.
 pub const UPLOAD: &str = "/storage/.liveos-installer.tar.gz";
 
@@ -56,8 +61,9 @@ pub fn install_label(installed: Option<&str>, latest: Option<&str>) -> String {
 pub const PROBE: &str = r#"[ "$(uname -m)" = aarch64 ] || { echo "error=This is not an MPC (not arm64)."; exit 3; }
 systemctl cat acvs >/dev/null 2>&1 || { echo "error=No MPC app (acvs) here: is this an MPC?"; exit 3; }
 echo "model=$(tr -d '\0' < /proc/device-tree/model 2>/dev/null)"
-if [ -f /storage/mpc-live-os/live/VERSION ]; then echo "installed=$(cat /storage/mpc-live-os/live/VERSION)"
-elif [ -f /storage/mpc-live-os/live/bin/lived ]; then echo "installed=development"; fi
+L=/storage/mpc-live-os/live; [ -d "$L" ] || L=/data/mpc-live-os/live
+if [ -f "$L/VERSION" ]; then echo "installed=$(cat "$L/VERSION")"
+elif [ -f "$L/bin/lived" ]; then echo "installed=development"; fi
 systemctl is-active -q mpc-live && echo running=1
 exit 0"#;
 
@@ -90,6 +96,9 @@ pub fn package_dir(file: &str) -> Option<String> {
 /// Copies the package in, unpacks it next to it, runs its install.sh, and removes both again.
 pub fn install(r: &mut dyn Remote, file: &str, package: &[u8], out: &mut dyn FnMut(&str)) -> Result<(), String> {
     let dir = package_dir(file).ok_or_else(|| format!("{file} is not a Live OS package (live-os-<version>-aarch64.tar.gz)."))?;
+    if r.run("sh -s", Some(STORAGE.as_bytes()), &mut |l| out(l))? != 0 {
+        return Err("The MPC's internal drive cannot be written to. The lines above say why.".into());
+    }
     out(&format!("Copying {file} to the MPC ({} MB)…", package.len() / 1_000_000));
     // Moved into place only whole: a connection that drops mid-copy ends `cat` like a finished one.
     let cmd = format!(
@@ -120,7 +129,7 @@ pub fn install(r: &mut dyn Remote, file: &str, package: &[u8], out: &mut dyn FnM
 /// app back (live-start.sh --net is for development only). When it runs
 /// already, it is restarted (a fresh install only runs after a restart).
 pub fn start(r: &mut dyn Remote, out: &mut dyn FnMut(&str)) -> Result<(), String> {
-    let cmd = format!("systemctl stop mpc-live 2>/dev/null; sh {ROOT}/live/live-start.sh");
+    let cmd = format!("systemctl stop mpc-live 2>/dev/null; {FIND}; sh \"$L/live-start.sh\"");
     match r.run(&cmd, None, &mut |l| out(l))? {
         0 => Ok(()),
         c => Err(format!("Live OS did not start ({c}). The lines above say why.")),
@@ -129,7 +138,7 @@ pub fn start(r: &mut dyn Remote, out: &mut dyn FnMut(&str)) -> Result<(), String
 
 /// Back to the MPC app.
 pub fn stop(r: &mut dyn Remote, out: &mut dyn FnMut(&str)) -> Result<(), String> {
-    match r.run(&format!("sh {ROOT}/live/live-stop.sh"), None, &mut |l| out(l))? {
+    match r.run(&format!("{FIND}; sh \"$L/live-stop.sh\""), None, &mut |l| out(l))? {
         0 => Ok(()),
         c => Err(format!("Stopping failed ({c}).")),
     }
@@ -137,7 +146,7 @@ pub fn stop(r: &mut dyn Remote, out: &mut dyn FnMut(&str)) -> Result<(), String>
 
 /// Removes Live OS; `all` also removes sounds, presets and samples.
 pub fn uninstall(r: &mut dyn Remote, all: bool, out: &mut dyn FnMut(&str)) -> Result<(), String> {
-    let cmd = format!("sh {ROOT}/live/uninstall.sh{}", if all { " --all" } else { "" });
+    let cmd = format!("{FIND}; sh \"$L/uninstall.sh\"{}", if all { " --all" } else { "" });
     match r.run(&cmd, None, &mut |l| out(l))? {
         0 => Ok(()),
         c => Err(format!("Removing failed ({c}).")),
@@ -192,21 +201,29 @@ mod tests {
 
     #[test]
     fn install_copies_then_runs_the_packages_installer_and_cleans_up() {
-        let mut f = fake(vec![("cat >", vec![], 0), ("install.sh", vec!["installed Live OS 0.2.0 in /storage/mpc-live-os"], 0)]);
+        let mut f = fake(vec![("sh -s", vec![], 0), ("cat >", vec![], 0), ("install.sh", vec!["installed Live OS 0.2.0 in /storage/mpc-live-os"], 0)]);
         let mut log = Vec::new();
         install(&mut f, "live-os-0.2.0-aarch64.tar.gz", &[1, 2, 3], &mut |l| log.push(l.to_string())).unwrap();
-        assert_eq!(f.asked[0].1, 3, "the package goes as the first command's input");
-        assert!(f.asked[0].0.contains("-eq 3 ] && mv"), "a copy cut short is not moved into place: {}", f.asked[0].0);
-        assert!(f.asked[1].0.contains("tar xzf /storage/.liveos-installer.tar.gz && sh 'live-os-0.2.0-aarch64/install.sh'"));
-        assert!(f.asked[1].0.contains("rm -rf '/storage/live-os-0.2.0-aarch64' /storage/.liveos-installer.tar.gz"));
+        assert_eq!(f.asked[0], ("sh -s".to_string(), STORAGE.len()), "the internal drive first");
+        assert_eq!(f.asked[1].1, 3, "the package goes as the first command's input");
+        assert!(f.asked[1].0.contains("-eq 3 ] && mv"), "a copy cut short is not moved into place: {}", f.asked[1].0);
+        assert!(f.asked[2].0.contains("tar xzf /storage/.liveos-installer.tar.gz && sh 'live-os-0.2.0-aarch64/install.sh'"));
+        assert!(f.asked[2].0.contains("rm -rf '/storage/live-os-0.2.0-aarch64' /storage/.liveos-installer.tar.gz"));
         assert!(log.iter().any(|l| l.contains("installed Live OS 0.2.0")));
     }
 
     #[test]
+    fn nothing_is_copied_when_the_drive_cannot_be_written() {
+        let mut f = fake(vec![("sh -s", vec!["Live OS cannot write to /storage"], 1)]);
+        assert!(install(&mut f, "live-os-0.2.0-aarch64.tar.gz", b"x", &mut |_| {}).unwrap_err().contains("internal drive"));
+        assert_eq!(f.asked.len(), 1);
+    }
+
+    #[test]
     fn a_failing_step_says_so() {
-        let mut f = fake(vec![("cat >", vec![], 1)]);
+        let mut f = fake(vec![("sh -s", vec![], 0), ("cat >", vec![], 1)]);
         assert!(install(&mut f, "live-os-0.2.0-aarch64.tar.gz", b"x", &mut |_| {}).unwrap_err().contains("storage full"));
-        let mut f = fake(vec![("cat >", vec![], 0), ("install.sh", vec!["install.sh: not an arm64 MPC"], 1)]);
+        let mut f = fake(vec![("sh -s", vec![], 0), ("cat >", vec![], 0), ("install.sh", vec!["install.sh: not an arm64 MPC"], 1)]);
         assert!(install(&mut f, "live-os-0.2.0-aarch64.tar.gz", b"x", &mut |_| {}).unwrap_err().contains("stopped"));
     }
 
@@ -215,11 +232,11 @@ mod tests {
         let mut f = fake(vec![("live-start.sh", vec![], 0)]);
         start(&mut f, &mut |_| {}).unwrap();
         assert!(f.asked[0].0.starts_with("systemctl stop mpc-live"));
-        assert!(f.asked[0].0.ends_with("live-start.sh"), "no --net: a timer would stop a healthy Live OS");
+        assert!(f.asked[0].0.ends_with("live-start.sh\""), "no --net: a timer would stop a healthy Live OS");
         let mut f = fake(vec![("uninstall.sh", vec![], 0), ("live-stop.sh", vec![], 0)]);
         uninstall(&mut f, true, &mut |_| {}).unwrap();
         stop(&mut f, &mut |_| {}).unwrap();
-        assert!(f.asked[0].0.ends_with("uninstall.sh --all"));
+        assert!(f.asked[0].0.ends_with("uninstall.sh\" --all"));
     }
 
     #[test]
@@ -239,10 +256,10 @@ mod tests {
     #[test]
     fn failed_upload_cleans_up_part_file() {
         // Non-zero exit from upload command: both inline cleanup and fallback rm -f run.
-        let mut f = fake(vec![("cat >", vec![], 1), ("rm -f", vec![], 0)]);
+        let mut f = fake(vec![("sh -s", vec![], 0), ("cat >", vec![], 1), ("rm -f", vec![], 0)]);
         assert!(install(&mut f, "live-os-0.2.0-aarch64.tar.gz", b"abc", &mut |_| {}).is_err());
-        assert!(f.asked[0].0.contains(&format!("rm -f {UPLOAD}.part")), "inline cleanup missing: {}", f.asked[0].0);
-        assert_eq!(f.asked.get(1).map(|(c, _)| c.as_str()), Some(format!("rm -f {UPLOAD}.part").as_str()));
+        assert!(f.asked[1].0.contains(&format!("rm -f {UPLOAD}.part")), "inline cleanup missing: {}", f.asked[1].0);
+        assert_eq!(f.asked.get(2).map(|(c, _)| c.as_str()), Some(format!("rm -f {UPLOAD}.part").as_str()));
 
         // Transport error during upload: fallback rm -f still runs.
         struct FailFirst {
@@ -251,7 +268,7 @@ mod tests {
         impl Remote for FailFirst {
             fn run(&mut self, cmd: &str, _stdin: Option<&[u8]>, _out: &mut dyn FnMut(&str)) -> Result<i32, String> {
                 self.asked.push(cmd.to_string());
-                if self.asked.len() == 1 {
+                if self.asked.len() == 2 {
                     Err("connection reset".into())
                 } else {
                     Ok(0)
@@ -260,6 +277,6 @@ mod tests {
         }
         let mut ff = FailFirst { asked: Vec::new() };
         assert_eq!(install(&mut ff, "live-os-0.2.0-aarch64.tar.gz", b"abc", &mut |_| {}).unwrap_err(), "connection reset");
-        assert_eq!(ff.asked.get(1).map(String::as_str), Some(format!("rm -f {UPLOAD}.part").as_str()));
+        assert_eq!(ff.asked.get(2).map(String::as_str), Some(format!("rm -f {UPLOAD}.part").as_str()));
     }
 }

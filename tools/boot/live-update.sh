@@ -31,7 +31,7 @@ LIVE="$ROOT/live"
 U="$ROOT/update"
 PREV="$U/previous"
 # What a version is, besides bin/: these files of live/ and the plugins Live OS ships (Basic Keys, Live FX).
-FILES="live-start.sh live-stop.sh live-update.sh live.conf.example uninstall.sh VERSION"
+FILES="storage.sh live-start.sh live-stop.sh live-update.sh live.conf.example uninstall.sh VERSION"
 from=none
 to=none
 
@@ -247,6 +247,8 @@ recover() {
     fi
 }
 
+# In the stock app on a Live III after a restart: the internal drive is not on /storage yet.
+[ -d "$ROOT" ] || [ ! -f "$(dirname "$0")/storage.sh" ] || sh "$(dirname "$0")/storage.sh" || exit 1
 case "${1:-}" in
     apply) apply "${2:?usage: live-update.sh apply STAGED_DIR}" ;;
     install) install "${2:?usage: live-update.sh install STAGED_DIR}" ;;

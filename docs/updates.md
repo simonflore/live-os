@@ -24,7 +24,9 @@ updates are off", so it is never replaced by a public release.
 
 1. **Look.** mpc-ui's update thread (nice 19) reads `update.json` and `update.json.sig` from the feed: the
    latest *published* release of the repository the build came from (`LIVEOS_UPDATE_FEED`, set by the release
-   workflow, like the source address). Drafts and pre-releases are never "latest", so publishing a release on
+   workflow, like the source address). The release GitHub marks Latest must
+   be a Live OS version: `.github/workflows/latest.yml` there (docs/release/latest.yml) gives the mark back
+   when another release, such as `plugins`, takes it. Drafts and pre-releases are never "latest", so publishing a release on
    GitHub is what sends it out. First look 3 minutes after the start, then every 6 hours; after a failure, 30
    minutes. Plain GETs: apart from the count (Counting units) the unit sends nothing about itself.
 2. **Verify the feed.** `update.json.sig` is an ed25519 signature over a fixed prefix and the feed's bytes.

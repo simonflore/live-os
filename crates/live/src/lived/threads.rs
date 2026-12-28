@@ -187,23 +187,53 @@ pub(super) fn private_of(public: &str) -> String {
     }
 }
 
+/// How often pads are written again on a surface that puts them out by itself (Ours).
+const REPAINT: Duration = Duration::from_millis(400);
+
+fn send_to(port: Port, bytes: &[u8], public: &mut MidiOut, private: &mut MidiOut) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    match port {
+        Port::Public => public.send(bytes),
+        Port::Private => private.send(bytes),
+        Port::Both => public.send(bytes).and_then(|()| private.send(bytes)),
+    }
+}
+
 pub(super) fn surface_out_thread(dev: String, mut public: MidiOut, mut private: MidiOut, leds: &'static LedRing) {
     let surface = profile().surface;
     let mut state = Leds::new(surface);
     let mut bytes = Vec::with_capacity(16);
     let every = engine::surface::heartbeat_every(surface);
     let mut next_hb = Instant::now() + every;
+    let mut next_paint = Instant::now() + REPAINT;
+    let mut fresh = true;
     loop {
+        if std::mem::take(&mut fresh) {
+            bytes.clear();
+            let port = state.at_rest(&mut bytes);
+            if let Err(e) = send_to(port, &bytes, &mut public, &mut private) {
+                eprintln!("lived: {dev}: lights: {e}");
+            }
+        }
         while let Some(led) = leds.pop() {
             bytes.clear();
             let sent = match state.update(led, &mut bytes) {
-                Some(Port::Public) => public.send(&bytes),
-                Some(Port::Private) => private.send(&bytes),
+                Some(port) => send_to(port, &bytes, &mut public, &mut private),
                 None => Ok(()),
             };
             if let Err(e) = sent {
                 eprintln!("lived: {dev}: lights: {e}");
             }
+        }
+        if Instant::now() >= next_paint {
+            bytes.clear();
+            if let Some(port) = state.repaint(&mut bytes) {
+                // A port that is gone shows at the next heartbeat, which opens it again.
+                let _ = send_to(port, &bytes, &mut public, &mut private);
+            }
+            next_paint = Instant::now() + REPAINT;
         }
         if Instant::now() >= next_hb {
             if let Err(e) = public.send(surface.heartbeat) {
@@ -212,6 +242,7 @@ pub(super) fn surface_out_thread(dev: String, mut public: MidiOut, mut private: 
                 public = reopen(&dev, Duration::MAX, MidiOut::open).expect("retries for ever");
                 private = reopen(&private_of(&dev), Duration::MAX, MidiOut::open).expect("retries for ever");
                 state = Leds::new(surface);
+                fresh = true;
             }
             next_hb += every;
         }

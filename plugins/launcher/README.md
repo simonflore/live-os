@@ -35,6 +35,9 @@ Then add it as a plugin instrument on any track: **External Plugins > Live OS > 
 Ours: a second tap counts within 8 s. Reported (Open MPC Plugin Manager notes): one tap on a Gen2 screen can arrive as two presses up to 140 ms
 apart, so presses of the same button within 300 ms count once.
 
+On a unit whose `/storage` is no drive (a Live III, Reported 2026-12-21) the Live OS folder is
+`/data/mpc-live-os`; install.sh and live-start.sh put `/data` on `/storage` (tools/boot/storage.sh).
+
 Without AUTOSTART, nothing is written outside `/storage/mpc-live-os` (and `/storage/VST2 Plugins/Live OS - VST - Basic
 Keys`, which the package's install.sh adds) and `/run/live-launcher` (Start's log). No network
 traffic until INSTALL or UPDATE is pressed; nothing is counted.

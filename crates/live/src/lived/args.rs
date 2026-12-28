@@ -10,6 +10,8 @@ pub(super) struct Args {
     pub(super) periods: usize,
     pub(super) alsa_out: Option<String>,
     pub(super) alsa_in: Option<String>,
+    /// The codec channels (from 0) of the line in, left and right.
+    pub(super) line_channels: (usize, usize),
     pub(super) midi_in: Vec<String>,
     pub(super) surface_out: Option<String>,
     pub(super) din_out: Option<String>,
@@ -38,6 +40,7 @@ pub(super) fn parse(argv: &[String]) -> Result<Args, String> {
         periods: 3,
         alsa_out: None,
         alsa_in: None,
+        line_channels: (0, 1),
         midi_in: Vec::new(),
         surface_out: None,
         din_out: None,
@@ -64,6 +67,14 @@ pub(super) fn parse(argv: &[String]) -> Result<Args, String> {
             "--periods" => a.periods = val()?.parse().map_err(|_| "--periods: a number")?,
             "--alsa-out" => a.alsa_out = Some(val()?),
             "--alsa-in" => a.alsa_in = Some(val()?),
+            // Counted from 1: "1,2" is the first pair; "1,1" puts a mono source on both sides.
+            "--line-channels" => {
+                let v = val()?;
+                a.line_channels = v
+                    .split_once(',')
+                    .and_then(|(l, r)| Some((l.trim().parse::<usize>().ok()?.checked_sub(1)?, r.trim().parse::<usize>().ok()?.checked_sub(1)?)))
+                    .ok_or_else(|| format!("--line-channels {v}: want two channels from 1, e.g. 1,2"))?;
+            }
             "--midi-in" => a.midi_in.push(val()?),
             "--surface-out" => a.surface_out = Some(val()?),
             "--din-out" => a.din_out = Some(val()?),

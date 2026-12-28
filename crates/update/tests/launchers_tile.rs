@@ -57,6 +57,9 @@ fn run(name: &str, active: &[&str], installed: bool) -> (bool, String, String) {
     std::fs::copy(tile().join("start.sh"), t.join("start.sh")).unwrap();
     if installed {
         std::fs::write(live.join("live-start.sh"), "").unwrap();
+    } else if name == "live3" {
+        std::fs::create_dir_all(d.join("data/mpc-live-os/live")).unwrap();
+        std::fs::write(d.join("data/mpc-live-os/live/live-start.sh"), "").unwrap();
     }
     let calls = d.join("calls");
     let fake = |n: &str, body: &str| {
@@ -74,6 +77,7 @@ fn run(name: &str, active: &[&str], installed: bool) -> (bool, String, String) {
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .env("AZ0X_SCRIPT_SRCDIR", &t)
         .env("LIVEOS_LIVE", &live)
+        .env("LIVEOS_DATA", d.join("data"))
         .output()
         .unwrap();
     let c = std::fs::read_to_string(&calls).unwrap_or_default();
@@ -106,6 +110,12 @@ fn without_live_os_installed_it_says_so_and_starts_nothing() {
     let (ok, calls, log) = run("missing", &[], false);
     assert!(!ok && !calls.contains("systemd-run") && !calls.contains("sync"), "{calls}");
     assert!(log.contains("not installed"), "{log}");
+}
+
+#[test]
+fn on_a_live_iii_after_a_restart_it_starts_the_one_in_data() {
+    let (ok, calls, log) = run("live3", &[], false);
+    assert!(ok && calls.contains("data/mpc-live-os/live/live-start.sh"), "{calls}{log}");
 }
 
 #[test]

@@ -38,6 +38,9 @@ const BUTTONS: usize = Button::ALL.len();
 const AUTOSTART: usize = 4;
 /// Where Live OS lives on the MPC, and where Start leaves its log.
 const ROOT: &str = "/storage/mpc-live-os";
+/// The same on a unit whose /storage is no drive (a Live III, Reported 2026-12-21): what install.sh
+/// and live-start.sh then put on /storage (tools/boot/storage.sh).
+const DATA_ROOT: &str = "/data/mpc-live-os";
 const RUN: &str = "/run/live-launcher";
 /// Open MPC's add-ins folder: Addin Restore loads every add-in here at power-on.
 const ADDINS: &str = "/data/mpc-addins";
@@ -47,6 +50,16 @@ const CHUNK: &[u8; 4] = b"LvL1";
 const TICK: Duration = Duration::from_millis(50);
 /// At most one redraw request this often (each one rebuilds the MPC's plugin screen).
 const REDRAW_EVERY: Duration = Duration::from_millis(250);
+
+/// Where Live OS is or goes, from `/proc/mounts`: /storage where that is a drive (the Key 37 G2, and
+/// a Live III once Live OS has run since the last restart), else /data where that is a writable one.
+fn root_in(mounts: &str) -> &'static str {
+    let mounted = |at: &str| mounts.lines().filter_map(|l| l.split_whitespace().nth(1).zip(l.split_whitespace().nth(3))).rfind(|(p, _)| *p == at).map(|(_, o)| o);
+    match (mounted("/storage"), mounted("/data")) {
+        (None, Some(o)) if o.split(',').any(|o| o == "rw") => DATA_ROOT,
+        _ => ROOT,
+    }
+}
 
 fn now_ms() -> u64 {
     static T0: OnceLock<Instant> = OnceLock::new();
@@ -70,7 +83,7 @@ struct Shared {
 impl Shared {
     fn launcher(&self) -> &Arc<Launcher> {
         self.launcher.get_or_init(|| {
-            let root = std::env::var_os("LIVEOS_LAUNCHER_ROOT").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(ROOT));
+            let root = std::env::var_os("LIVEOS_LAUNCHER_ROOT").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(root_in(&std::fs::read_to_string("/proc/mounts").unwrap_or_default())));
             let run = std::env::var_os("LIVEOS_LAUNCHER_RUN").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(RUN));
             let feed = update::Layout::new(&root).feed_url();
             static ANY_JOB: OnceLock<Arc<AtomicBool>> = OnceLock::new();
@@ -265,3 +278,19 @@ impl Plugin for LiveOsLauncher {
 }
 
 export!(LiveOsLauncher);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_os_goes_where_the_internal_drive_is() {
+        // Seen 2026-12-09 on the Key 37 G2 (trimmed).
+        assert_eq!(root_in("/dev/mmcblk0p12 /data ext4 rw,relatime 0 0\n/dev/loop0p1 /storage exfat rw,relatime 0 0\n"), ROOT);
+        // Reported 2026-12-21 on a Live III, before and after storage.sh.
+        let live3 = "/dev/dm-0 / ext4 ro,relatime 0 0\n/dev/mmcblk0p11 /data ext4 rw,relatime 0 0\n/dev/nvme0n1p2 /nvme exfat rw,relatime 0 0\n";
+        assert_eq!(root_in(live3), DATA_ROOT);
+        assert_eq!(root_in(&format!("{live3}/dev/mmcblk0p11 /storage ext4 rw,relatime 0 0\n")), ROOT);
+        assert_eq!(root_in(""), ROOT);
+    }
+}

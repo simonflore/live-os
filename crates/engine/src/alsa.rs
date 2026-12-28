@@ -328,12 +328,17 @@ pub struct Capture {
     pcm: *mut Pcm,
     block: usize,
     xruns: u64,
+    /// Channels the codec hands over (a Live III has 26), and the two that are the line in.
+    channels: usize,
+    pair: (usize, usize),
+    wide: Vec<i32>,
 }
 
 unsafe impl Send for Capture {}
 
 impl Capture {
-    pub fn open(device: &str, block: usize, periods: usize) -> Result<Capture, String> {
+    /// `pair`: the codec channels (from 0) heard as line in left and right.
+    pub fn open(device: &str, block: usize, periods: usize, pair: (usize, usize)) -> Result<Capture, String> {
         let l = lib()?;
         let name = CString::new(device).map_err(|_| "device name has a NUL".to_string())?;
         unsafe {
@@ -348,11 +353,12 @@ impl Capture {
                 (l.pcm_close)(pcm);
                 return Err(err(l, &format!("{device} capture: hw_params_malloc"), rc));
             }
+            let mut ch: std::os::raw::c_uint = 2;
             let steps: [(&str, c_int); 7] = [
                 ("hw_params_any", (l.hw_any)(pcm, hp)),
                 ("access RW interleaved", (l.hw_set_access)(pcm, hp, SND_PCM_ACCESS_RW_INTERLEAVED)),
                 ("format S32_LE", (l.hw_set_format)(pcm, hp, SND_PCM_FORMAT_S32_LE)),
-                ("2 channels", (l.hw_set_channels)(pcm, hp, 2)),
+                ("channels", (l.hw_set_channels_near)(pcm, hp, &mut ch)),
                 ("44100 Hz", (l.hw_set_rate)(pcm, hp, 44100, 0)),
                 ("period size", (l.hw_set_period_size)(pcm, hp, block as c_ulong, 0)),
                 ("buffer size", (l.hw_set_buffer_size)(pcm, hp, (block * periods.max(4)) as c_ulong)),
@@ -368,8 +374,14 @@ impl Capture {
                 (l.pcm_close)(pcm);
                 return Err(err(l, &format!("{device} capture: hw_params"), rc));
             }
+            let channels = ch as usize;
+            if pair.0 >= channels || pair.1 >= channels {
+                (l.pcm_close)(pcm);
+                return Err(format!("{device} capture: {channels} channel(s), line in pair out of range"));
+            }
+            eprintln!("{device} capture: {channels} channels, line in from {} and {}", pair.0 + 1, pair.1 + 1);
             (l.start)(pcm);
-            Ok(Capture { pcm, block, xruns: 0 })
+            Ok(Capture { pcm, block, xruns: 0, channels, pair, wide: vec![0; block * channels] })
         }
     }
 
@@ -385,16 +397,19 @@ impl Capture {
             return false;
         };
         let n = loop {
-            let r = unsafe { (l.readi)(self.pcm, frames.as_mut_ptr() as *mut c_void, self.block as c_ulong) };
+            let r = unsafe { (l.readi)(self.pcm, self.wide.as_mut_ptr() as *mut c_void, self.block as c_ulong) };
             if r != -(libc::EINTR as c_long) {
                 break r;
             }
         };
-        if n == self.block as c_long {
-            return true;
-        }
         if n > 0 {
-            frames[n as usize * 2..].fill(0);
+            let got = (n as usize).min(self.block);
+            frames.fill(0);
+            for f in 0..got {
+                let at = f * self.channels;
+                frames[2 * f] = self.wide[at + self.pair.0];
+                frames[2 * f + 1] = self.wide[at + self.pair.1];
+            }
             return true;
         }
         frames.fill(0);

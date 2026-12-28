@@ -13,6 +13,8 @@ for a in "$@"; do
         *) echo "usage: uninstall.sh [--all]" >&2; exit 2 ;;
     esac
 done
+# On a Live III after a restart the internal drive is not on /storage yet (storage.sh).
+[ -d "$ROOT" ] || sh "$(dirname "$0")/storage.sh"
 if systemctl is-active -q mpc-live 2>/dev/null; then
     systemctl stop mpc-live || true
 fi

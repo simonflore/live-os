@@ -535,7 +535,7 @@ fn run(args: Args, argv: Vec<String>) -> Result<u8, String> {
     }
     let mut capture = match &args.alsa_in {
         None => None,
-        Some(dev) => match Capture::open(dev, block, args.periods) {
+        Some(dev) => match Capture::open(dev, block, args.periods, args.line_channels) {
             Ok(c) => Some(c),
             Err(e) => {
                 eprintln!("lived: line in {dev}: {e} (no line in this run)");

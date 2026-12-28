@@ -60,6 +60,11 @@ pub const SURFACE: SurfaceMap = SurfaceMap {
     heartbeat_ms: 4000,
     pad_led_prefix: &[0xF0, 0x47, 0x7F, 0x01, 0x65, 0x00, 0x04],
     pad_leds: 17,
+    lights_per_pad: 1,
+    repaint_pads: false,
+    also_buttons: &[],
+    backlight: &[],
+    not_lamps: None,
     button_led_port: Port::Private,
     pad_led_port: Port::Public,
 };

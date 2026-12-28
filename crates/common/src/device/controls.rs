@@ -36,4 +36,6 @@ impl Button {
 pub enum Port {
     Public,
     Private,
+    /// Both, for a light nobody has pinned to one port yet.
+    Both,
 }

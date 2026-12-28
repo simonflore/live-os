@@ -58,12 +58,13 @@ the SysEx the surface needs at start-up and as a heartbeat; how a pad's colour i
 These need code, not only data. Each is a good first contribution for the owner of such a unit.
 
 - A surface that is not USB MIDI. Reported 2026-12-10: the Live III and XL have a new surface
-  board ("RP Board"). If it shows no "MPC …" card in `/proc/asound/cards`, Live OS plays on
+  board ("RP Board"); the Live III's is USB MIDI (Reported 2026-12-21), the XL's is not known. If it shows no "MPC …" card in `/proc/asound/cards`, Live OS plays on
   without it; reading it needs its own reader beside `engine::midi`, feeding the same
   `engine::controls::Event`s.
 - More than 4 Q-Links (XL: 16, with OLEDs) or 16 pads. The brain and the screen use 4 and 16
   today (`MAX_QLINKS`, `MAX_PADS` in `profile.rs`; the profile test refuses more).
-- The touch strip (Live III, XL) and the XL's Q-Link OLEDs.
+- The touch strip, the 16 step buttons and << >> of the Live III (their notes are in `live3.rs`),
+  and the XL's Q-Link OLEDs.
 - Outputs beyond MAIN OUT: the mix plays on one pair (`audio.main_out`); sends or a cue on other
   pairs are not routed.
 - The MAIN VOLUME message (`engine::midi`, Seen as `F0 47 7F 01 5B …` on the Key 37) and the

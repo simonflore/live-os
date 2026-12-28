@@ -144,10 +144,10 @@ fn cards(text: &str) -> impl Iterator<Item = Card<'_>> {
 }
 
 /// The MPC's own control surface among `/proc/asound/cards`: the first USB-Audio card named
-/// "MPC …" (Seen on ours: card 1, "MPC Key 37"). Ours: the other Gen 2 surfaces are assumed to
-/// name themselves the same way ("MPC One", "MPC Live III"); not seen.
+/// "MPC …" (Seen on ours: card 1, "MPC Key 37"; its card 0 is the codec, not a USB card). Reported
+/// 2026-12-21: on a Live III it is card 0, "MPC LIVE III", which is the codec too.
 pub fn surface_card(cards_text: &str) -> Option<u32> {
-    cards(cards_text).filter(|c| c.number > 0 && c.driver == "USB-Audio" && c.name.starts_with("MPC")).map(|c| c.number).min()
+    cards(cards_text).filter(|c| c.driver == "USB-Audio" && c.name.starts_with("MPC")).map(|c| c.number).min()
 }
 
 /// `dev` with the surface's card put in: `hw:SURFACE,0,1` becomes `hw:1,0,1`, and so does the
@@ -178,8 +178,8 @@ mod tests {
 
     // Seen 2026-12-10 on the Key 37 G2 (trimmed).
     const KEY37: &str = " 0 [ACVR2          ]: simple-card - ACVR2\n                      ACVR2\n 1 [M37            ]: USB-Audio - MPC Key 37\n                      Akai Pro MPC Key 37 at usb-xhci-hcd.0.auto-1, full speed\n 3 [UAC2Gadget     ]: UAC2_Gadget - UAC2_Gadget\n                      UAC2_Gadget 0\n";
-    // Ours: what a Live III might show (not seen).
-    const LIVE3: &str = " 0 [ACVG           ]: simple-card - ACVG\n 1 [MPCLiveIII     ]: USB-Audio - MPC Live III\n 2 [mini3          ]: USB-Audio - MPK mini 3\n";
+    // Reported 2026-12-21 by an owner: the sound and the surface are one card, 0 (the ids are ours).
+    const LIVE3: &str = " 0 [III            ]: USB-Audio - MPC LIVE III\n                      Akai Professional MPC LIVE III at usb-xhci-hcd.0.auto-1, high speed\n 1 [fmidi          ]: MIDI Gadget - f_midi\n 2 [mini3          ]: USB-Audio - MPK mini 3\n";
 
     #[test]
     fn models() {
@@ -264,7 +264,7 @@ mod tests {
     #[test]
     fn surface_by_name() {
         assert_eq!(surface_card(KEY37), Some(1));
-        assert_eq!(surface_card(LIVE3), Some(1), "an MPK is not the surface");
+        assert_eq!(surface_card(LIVE3), Some(0), "an MPK is not the surface");
         assert_eq!(surface_card(" 0 [ACVR2 ]: simple-card - ACVR2\n"), None);
     }
 
@@ -277,8 +277,8 @@ mod tests {
 
     #[test]
     fn resolve_finds_another_models_surface() {
-        assert_eq!(resolve("hw:M37,0,1", LIVE3), "hw:1,0,1");
-        assert_eq!(resolve("hw:SURFACE,0,0", LIVE3), "hw:1,0,0");
+        assert_eq!(resolve("hw:M37,0,1", LIVE3), "hw:0,0,1");
+        assert_eq!(resolve("hw:SURFACE,0,0", LIVE3), "hw:0,0,0");
         assert_eq!(resolve("hw:mini3,0", LIVE3), "hw:mini3,0");
         assert_eq!(resolve("hw:M37,0,1", ""), "hw:M37,0,1", "no cards: left for the open to report");
     }

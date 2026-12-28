@@ -1,7 +1,9 @@
 # Live OS on other Gen 2 MPCs
 
-Status: 2026-12-14. Minimal support built and tested on the Mac and in the cloud (unit and brain
-tests). Nothing here was seen on a model other than the Key 37 G2: we have no other unit. Gen 1
+Status: 2026-12-28. Minimal support built and tested on the Mac and in the cloud (unit and brain
+tests). We have no unit other than the Key 37 G2. Reported 2026-12-21: an owner ran 0.4.0 with their own
+patches on a Live III and measured it (the public repository's issue 5); those facts are in its profile
+now, not yet tried there as built here. Gen 1
 (32-bit) is out of scope.
 
 ## What "minimal" means
@@ -12,15 +14,16 @@ control maps come from the people who own them.
 
 | Part | Key 37 G2 | Other Gen 2 models |
 |---|---|---|
-| Install, Launcher, updates | Seen | Ours: same build, nothing in them checks the model |
-| Stock check | Seen (3.10.1 md5 in `tools/boot/stock-firmware`) | Ours: passes only if `/usr/bin/MPC` is the same file. Seen 10 Dec: the 3.10.1 image on our unit carries the model codes of every Gen 2 unit, so one shared image is likely; not verified. If it differs, Live OS does not start and says so |
-| Control surface | card id `M37`, Seen | found by name: the first USB-Audio card called "MPC …" (`common::device`). Not seen: the Live III and XL have a newer surface board, which may not be USB MIDI at all |
+| Install, Launcher, updates | Seen | Ours: same build, nothing in them checks the model. Reported 2026-12-21, Live III: `/storage` is an empty folder on the read-only system, so Live OS goes to `/data/mpc-live-os` and `tools/boot/storage.sh` puts `/data` on `/storage` until the next restart |
+| Stock check | Seen (3.10.1 md5 in `tools/boot/stock-firmware`) | Ours: passes only if `/usr/bin/MPC` is the same file. Seen 10 Dec: the 3.10.1 image on our unit carries the model codes of every Gen 2 unit, so one shared image is likely. Reported 2026-12-21: the Live III's 3.11.0.12 is the same file as the Key 37's. If it differs, Live OS does not start and says so |
+| Control surface | card id `M37`, Seen | found by name: the first USB-Audio card called "MPC …" (`common::device`). Reported 2026-12-21: the Live III's is card 0, "MPC LIVE III", the codec's card too. The XL's is not known |
 | Surface missing | lived stops, superd starts it again | lived plays on without it (touch, USB and DIN keyboards) |
 | Device profile | `models/key37_g2.rs`, Seen | `models/one_g2.rs`, `live3.rs`, `xl.rs` in `crates/common/src/device/`: Reported facts, guesses marked, a `todo` list each (docs/DEVICES.md). An MPC no profile names gets `OTHER` |
-| Buttons, pads, Q-Links | Seen map (`docs/HARDWARE.md`) | the Key 37 map is used as a guess; a button may do the wrong thing |
+| Buttons, pads, Q-Links | Seen map (`docs/HARDWARE.md`) | Live III: its own map, lamps and pad colours (Reported 2026-12-21). One G2 and XL: the Key 37 map is used as a guess; a button may do the wrong thing |
 | Unknown controls | ignored | logged: up to 500 `lived: … unmapped control [..]` lines in the journal per run |
 | Keys | its keybed | none on One, Live and XL: a USB keyboard plugged in gets KEYS (plays the sounds) and CTRL by default, until the player sets its roles |
 | Audio out | `hw:0,0`, 2 channels, Seen | if the codec does not take 2 channels, its nearest count; the mix plays on outputs 1-2 |
+| Line in | 2 channels, Seen | the codec's own count (26 on a Live III, Reported 2026-12-21), the first two heard; `--line-channels L,R` (from 1) in `live.conf` picks others |
 | Screen | portrait 800x1280, turned 270° | turned only when the panel is portrait; a landscape panel is drawn upright. The screen is laid out for 1280x800 |
 | Touch | as on the Key 37 | as the panel sits; else set `swap`, `flipx`, `flipy` or `landscape` (comma separated) in `/storage/mpc-live-os/live/touch` (or `MPC_UI_TOUCH`) |
 | Notice | none | Settings shows "<model>: untested …"; it is also the first message on the Perform line |
